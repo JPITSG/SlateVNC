@@ -44,7 +44,8 @@ target_include_directories(rfb PUBLIC src)
 target_link_libraries(rfb PUBLIC Threads::Threads vncauth zlib-ng::zlibstatic)
 if(WIN32)
   target_link_libraries(rfb PUBLIC ws2_32 bcrypt)
-  add_library(slate_update STATIC src/windows/release.cpp src/windows/download.cpp src/windows/install.cpp)
+  add_library(slate_update STATIC src/windows/release.cpp src/windows/download.cpp src/windows/install.cpp
+      src/windows/update_errors.cpp)
   target_include_directories(slate_update PUBLIC src)
   target_compile_definitions(slate_update PUBLIC
     SLATE_VERSION_NUMBERS=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH})

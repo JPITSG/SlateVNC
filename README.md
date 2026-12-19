@@ -52,6 +52,7 @@ Choose **App updates** in the title bar to compare your version with the latest 
 - **Install and restart** replaces the executable and reopens Slate VNC with sharing stopped. Your saved settings stay in place. Select **Reopen App updates after restart** to see the result.
 - **Ignore this version** skips automatic offers for that version. A manual check still offers it and can **Reinstall and restart** the current version. Slate VNC refuses downgrades.
 - **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
+- **Check installation** checks the running copy without installing anything. If a check fails, the dialog explains why and shows **What to do**. Use **Copy details** to share the versions and the explanation. If an automatic download fails, click **Check failed** in the title bar to see the reason.
 
 Keep the filename `SlateVNC.exe`. Run portable copies as a standard user in a writable folder. Updating an installation in `Program Files\SlateVNC` requires Windows administrator approval. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).
 

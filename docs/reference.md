@@ -30,11 +30,19 @@ For `Program Files\SlateVNC`, Slate VNC checks the folder and executable **befor
 
 ### If an update is blocked
 
-Versions 1.0.3 and 1.0.4 could show **Windows denied the update** even when Slate VNC stopped the update before requesting approval. Version 1.0.5 distinguishes the following cases.
+Open **App updates**. If the last automatic check failed, use **Check failed** in the title bar to read the error. **Check now** contacts GitHub again. **Check installation** runs local checks without writing files, changing permissions or asking for administrator approval. It checks the filename, how a portable copy was launched, and the owner and permissions of a Program Files installation. It cannot predict whether Windows will approve the update or allow a later file replacement.
+
+Slate VNC runs those local checks before showing the installation button. After correcting a problem, click **Check installation** again. If a verified download is still available, the installation button will reappear. You must still click it to start the update.
+
+Versions 1.0.3 and 1.0.4 could show **Windows denied the update** even when Slate VNC stopped the update before requesting approval. For a blocked update, follow the instructions under **What to do**.
 
 - **Portable copy running as administrator.** Exit Slate VNC from the tray. Open `SlateVNC.exe` normally from a writable folder in your profile, such as `%LOCALAPPDATA%\Programs\SlateVNC`. Avoid **Run as administrator**.
-- **Untrusted owner or unsafe permissions.** Have an administrator check **Properties → Security → Advanced** on both the application and its folder. If necessary, have them create a fresh SlateVNC folder under Program Files and copy the verified executable into it. Keep the inherited permissions. Do not give Users write access to Program Files.
-- **Windows blocked administrator approval.** Ask an administrator to review the elevation policy or install the verified release manually.
+- **File ownership.** Check **Properties → Security → Advanced → Owner** on `SlateVNC.exe`. If the folder passes but the file fails, exit from the tray and ask an administrator to install a fresh, verified file owned by Administrators in the existing folder. Keep inherited permissions.
+- **Folder ownership or unsafe permissions.** Check the item named in the error. Have an administrator restore the protected Program Files permissions or create a fresh SlateVNC folder owned by Administrators and install a verified copy there. Do not give Users write access to Program Files.
+- **Administrator approval was blocked.** Ask an administrator to review the elevation policy or install the verified release manually.
+- **Download or verification failure.** Check the network advice and any HTTP or WinHTTP code. If a file differs from the signed release, wait a moment and retry. Slate VNC discards the rejected download.
+
+**Copy details** places the installed version, available version if known, error and recovery steps on the clipboard. It omits local paths, account names, server settings and the activity log. Nothing is sent to support automatically.
 
 If the old updater cannot install the fix, exit from the tray and use the [latest executable](../dist/SlateVNC.exe) after checking its [SHA-256 checksum](../dist/SHA256SUMS). Keep the name `SlateVNC.exe`. The same Windows account retains its saved profile. If you change folders, update **Start at sign-in** too.
 

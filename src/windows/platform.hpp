@@ -27,7 +27,7 @@ bool darkTheme();
 void setDark(bool);
 std::vector<std::string> addresses();
 std::vector<Display> displays();
-void setText(HWND, const Text&);
+bool setText(HWND, const Text&);
 std::optional<std::string> clipboardText(HWND);
 class Input {
     std::mutex guard;

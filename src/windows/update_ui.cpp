@@ -5,8 +5,8 @@
 namespace slate::update {
 namespace {
 constexpr wchar_t key[] = L"Software\\SlateVNC";
-enum { CheckNow = 500, Automatic, Reopen, Ignore, Apply, Exit };
-constexpr int width = 584, footer = 268, height = footer + 60;
+enum { CheckNow = 500, Automatic, Reopen, Ignore, Apply, Exit, Inspect, CopyDetails };
+constexpr int width = 584, normalFooter = 268, maxHeight = 440, footerHeight = 60;
 } // namespace
 
 void Dialog::init(HWND parent, bool restored) {
@@ -48,8 +48,34 @@ void Dialog::shutdown() {
 void Dialog::status(Text title, Text detail, Tone style) {
     heading = std::move(title);
     message = std::move(detail);
+    advice.clear();
     tone = style;
     refresh();
+}
+
+void Dialog::fail(Problem problem) {
+    heading = std::move(problem.title);
+    message = std::move(problem.reason);
+    advice = std::move(problem.action);
+    tone = Tone::Error;
+    refresh();
+}
+
+// Read-only. Installation repeats the checks, including in the elevated helper.
+void Dialog::inspect(bool manual) {
+    auto result = checkInstallation();
+    blocked = result != ERROR_SUCCESS;
+    if (blocked) return fail(installProblem(result));
+    if (manual)
+        status(L"Local installation checks passed",
+               ready ? L"The download is ready. Windows may still require approval during installation."
+                     : L"No files were changed. Click Check now to check GitHub for updates.",
+               Tone::Success);
+    else
+        status(newer ? L"A Slate VNC update is ready" : L"Slate VNC is up to date",
+               L"Slate VNC will restart with sharing stopped. Your saved settings will be kept. "
+               L"Windows may ask for approval.",
+               newer ? Tone::Normal : Tone::Success);
 }
 
 void Dialog::hourly() {
@@ -60,7 +86,7 @@ void Dialog::hourly() {
 
 void Dialog::start(bool automaticCheck) {
     if (checking() || applying) return;
-    ready = newer = reopen = false;
+    ready = newer = reopen = blocked = unreadFailure = false;
     available.clear();
 #ifdef SLATE_UI_TEST
     status(L"Preview mode", L"App updates are disabled in this preview.");
@@ -73,7 +99,10 @@ void Dialog::start(bool automaticCheck) {
         worker = std::async(std::launch::async, check, std::ref(*request));
     } catch (const std::exception&) {
         request.reset();
-        status(L"Could not start the update check", L"Try again in a moment.", Tone::Error);
+        unreadFailure = automaticCheck;
+        caption = automaticCheck ? L"Check failed" : L"App updates";
+        fail({L"Could not start the update check", L"Slate VNC could not start the background download task.",
+              L"Wait a moment and click Check now. If the problem persists, restart Slate VNC."});
         return;
     }
     caption = L"Checking…";
@@ -103,19 +132,19 @@ void Dialog::poll() {
         caption = L"App updates";
         if (request->cancel)
             status(L"Check cancelled", L"The download was discarded.");
-        else if (!request->error.empty())
-            status(L"Could not check for updates", request->error, Tone::Error);
-        else {
+        else if (request->error) {
+            if (request->available.size) available = request->available.version.text();
+            unreadFailure = request->automatic;
+            if (unreadFailure) caption = L"Check failed";
+            fail(std::move(request->error));
+        } else {
             auto version = request->available.version;
             available = version.text();
             newer = version > current;
             ready = !request->package.empty();
             pending = ready && request->automatic;
             if (ready)
-                status(newer ? L"A Slate VNC update is ready" : L"Slate VNC is up to date",
-                       L"Slate VNC will restart with sharing stopped. Your saved settings will be kept. "
-                       L"Windows may ask for approval.",
-                       newer ? Tone::Normal : Tone::Success);
+                inspect(false);
             else if (!request->automatic)
                 status(L"This copy is newer", L"Slate VNC cannot install an older release.");
             else
@@ -135,7 +164,11 @@ void Dialog::click() {
         cancel();
         return;
     }
-    if (!pending) start(false);
+    if (unreadFailure) {
+        unreadFailure = false;
+        caption = L"App updates";
+    } else if (!pending)
+        start(false);
     show();
 }
 
@@ -158,7 +191,7 @@ void Dialog::show() {
         cancel();
     else
         request.reset();
-    ready = newer = false;
+    ready = newer = blocked = false;
 }
 
 void Dialog::action(int id) {
@@ -172,32 +205,49 @@ void Dialog::action(int id) {
             cancel();
         else
             start(false);
+    } else if (id == Inspect && !checking()) {
+#ifndef SLATE_UI_TEST
+        inspect(true);
+#endif
+    } else if (id == CopyDetails && !advice.empty()) {
+        // Use the main window as clipboard owner so this text isn't forwarded to viewers.
+        Text details = L"Slate VNC " + current.text();
+        if (!available.empty()) details += L" (available " + available + L")";
+        details += L"\r\n" + heading + L"\r\n" + message + L"\r\n" + advice;
+        SetWindowTextW(GetDlgItem(window, CopyDetails), setText(owner, details) ? L"Copied" : L"Retry copy");
     } else if (id == Automatic) {
         DWORD value = !automatic;
 #ifndef SLATE_UI_TEST
         if (RegSetKeyValueW(HKEY_CURRENT_USER, key, L"AutoCheckForUpdates", REG_DWORD, &value,
                             sizeof(value)) != ERROR_SUCCESS)
-            return status(L"Could not save your preference", L"Check your Windows account permissions.",
-                          Tone::Error);
+            return fail({L"Could not save automatic update settings",
+                         L"Windows could not save the setting for this account.",
+                         L"Check your account permissions. You can still check for updates manually."});
 #endif
         automatic = value != 0;
         refresh();
-    } else if (id == Reopen && ready) {
+    } else if (id == Reopen && ready && !blocked) {
         reopen = !reopen;
         refresh();
     } else if (id == Ignore && ready && newer) {
 #ifndef SLATE_UI_TEST
         if (RegSetKeyValueW(HKEY_CURRENT_USER, key, L"IgnoredUpdateVersion", REG_SZ, available.c_str(),
                             DWORD((available.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
-            return status(L"Could not save your preference", L"This release may appear again.", Tone::Error);
+            return fail({L"Could not ignore this release",
+                         L"Windows could not save your preference for this account.",
+                         L"Check your account permissions. This release may appear again."});
 #endif
         ignored = available;
         EndDialog(window, Ignore);
-    } else if (id == Apply && ready && request && !checking()) {
+    } else if (id == Apply && ready && !blocked && request && !checking()) {
 #ifndef SLATE_UI_TEST
-        if (locked || server.stats().viewers)
-            return status(L"Sharing is active",
-                          L"Unlock the desktop and disconnect viewers before installing.", Tone::Error);
+        if (locked)
+            return fail({L"The desktop is locked", L"Slate VNC only installs updates on an unlocked desktop.",
+                         L"Unlock Windows and try again."});
+        if (server.stats().viewers)
+            return fail({L"Viewers are still connected",
+                         L"Restarting Slate VNC would disconnect active viewers.",
+                         L"Wait for viewers to leave or disconnect them before installing."});
         applying = true;
         status(L"Preparing restart…", L"Checking the downloaded file before replacing Slate VNC.");
         UpdateWindow(window);
@@ -207,71 +257,60 @@ void Dialog::action(int id) {
             return;
         }
         applying = false;
-        switch (result) {
-        case portableAdmin:
-            return status(L"Portable copy running as administrator",
-                          L"Exit from the tray. Open SlateVNC.exe normally in a folder you can write to, "
-                          L"then try again.",
-                          Tone::Error);
-        case unsafeFolderOwner:
-        case unsafeFileOwner:
-            return status(result == unsafeFolderOwner ? L"Untrusted owner of the SlateVNC folder"
-                                                      : L"Untrusted owner of SlateVNC.exe",
-                          L"Ask an administrator to reinstall in a fresh SlateVNC folder under Program Files "
-                          L"or run a portable copy in your own folder.",
-                          Tone::Error);
-        case unsafeFolderPermissions:
-        case unsafeFilePermissions:
-            return status(result == unsafeFolderPermissions ? L"Unsafe permissions on the SlateVNC folder"
-                                                            : L"Unsafe permissions on SlateVNC.exe",
-                          L"Ask an administrator to restore Program Files permissions. Only administrators "
-                          L"and trusted system accounts should have write access.",
-                          Tone::Error);
-        case cannotInspectInstall:
-            return status(L"Could not verify the installation",
-                          L"Check that the SlateVNC folder in Program Files is not a link and that you can "
-                          L"read its permissions.",
-                          Tone::Error);
-        case ERROR_BAD_PATHNAME:
-            return status(L"Unexpected application path",
-                          L"Use the name SlateVNC.exe and run the actual file instead of a symbolic link.",
-                          Tone::Error);
-        case ERROR_CANCELLED:
+        if (result == ERROR_CANCELLED)
             return status(L"Update cancelled",
                           L"Windows approval was cancelled. Your current copy is unchanged.");
-        case approvalDenied:
-        case ERROR_ELEVATION_REQUIRED:
-            return status(
-                L"Windows blocked administrator approval",
-                L"Ask your administrator to check the elevation policy or install the update manually.",
-                Tone::Error);
-        case cannotVerifyParent:
-        case cannotRestartAsUser:
-            return status(result == cannotVerifyParent ? L"Could not verify the running copy"
-                                                       : L"Could not prepare a restart as your account",
-                          L"Exit from the tray and reopen Slate VNC normally. If this keeps happening, "
-                          L"install the update manually.",
-                          Tone::Error);
-        default:
-            return status(L"Could not prepare the update",
-                          L"Windows error " + std::to_wstring(result) +
-                              L". Check folder permissions and try again.",
-                          Tone::Error);
-        }
+        fail(installProblem(result));
 #endif
     }
 }
 
 void Dialog::layout() {
+    const int optionsHeight = ready && !blocked ? 77 : 55;
+    int nextFooter = normalFooter;
+    if (!advice.empty()) {
+        // Use the same font and line wrapping as paint(), including at fractional DPI.
+        HDC dc = GetDC(window);
+        auto old = SelectObject(dc, fonts->font[Body]);
+        auto lines = [&](const Text& text) {
+            RECT r{0, 0, fonts->px(560) - fonts->px(24), 0};
+            DrawTextW(dc, text.c_str(), -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            return fonts->dip(r.bottom);
+        };
+        actionTop = 147 + lines(message) + 16;
+        nextFooter = actionTop + 25 + lines(advice) + 20 + optionsHeight;
+        SelectObject(dc, old);
+        ReleaseDC(window, dc);
+    }
+    if (footer != nextFooter) {
+        HWND anchorWindow = footer ? window : owner;
+        RECT anchor{};
+        GetWindowRect(anchorWindow, &anchor);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(anchorWindow, MONITOR_DEFAULTTONEAREST), &mi);
+        auto area = mi.rcWork;
+        if (!footer && IsIconic(owner)) anchor = area;
+        int w = fonts->px(width), h = fonts->px(nextFooter + footerHeight);
+        auto x =
+            std::clamp((anchor.left + anchor.right - w) / 2, area.left, std::max(area.left, area.right - w));
+        auto y =
+            std::clamp((anchor.top + anchor.bottom - h) / 2, area.top, std::max(area.top, area.bottom - h));
+        footer = nextFooter;
+        SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     auto move = [&](int id, int x, int y, int w, int h = 32) {
         MoveWindow(GetDlgItem(window, id), fonts->px(x), fonts->px(y), fonts->px(w), fonts->px(h), TRUE);
     };
     move(Exit, width - 47, 1, 46, 42);
-    move(Automatic, 22, 191, 460);
-    move(Reopen, 22, 223, 445);
+    move(Inspect, 416, 68, 144);
+    const int optionsTop = advice.empty() ? 191 : footer - optionsHeight;
+    move(CopyDetails, 432, optionsTop, 128);
+    move(Automatic, 22, optionsTop, 396);
+    move(Reopen, 22, optionsTop + 32, 445);
     move(CheckNow, 20, footer + 14, 122);
     move(Ignore, 147, footer + 14, 124);
-    move(IDCANCEL, ready ? 276 : 464, footer + 14, 100);
+    move(IDCANCEL, ready && !blocked ? 276 : 464, footer + 14, 100);
     move(Apply, 384, footer + 14, 180);
 }
 
@@ -286,8 +325,11 @@ void Dialog::refresh() {
         EnableWindow(button(id), !applying);
     EnableWindow(button(IDCANCEL), !applying);
     EnableWindow(button(CheckNow), !applying && !(checking() && request->cancel));
-    ShowWindow(button(Reopen), ready ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(button(Apply), ready ? SW_SHOWNA : SW_HIDE);
+    EnableWindow(button(Inspect), !applying && !checking());
+    SetWindowTextW(button(CopyDetails), L"Copy details");
+    ShowWindow(button(CopyDetails), advice.empty() ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(button(Reopen), ready && !blocked ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(button(Apply), ready && !blocked ? SW_SHOWNA : SW_HIDE);
     ShowWindow(button(Ignore), ready && newer ? SW_SHOWNA : SW_HIDE);
     layout();
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -299,22 +341,29 @@ void Dialog::paint() {
     SetBkMode(dc, TRANSPARENT);
     const auto& t = palette();
     Draw g{dc, *fonts, t};
-    g.box({0, 0, width, height}, 0, t.base, t.edge);
+    g.box({0, 0, width, footer + footerHeight}, 0, t.base, t.edge);
     g.label({24, 9, 465, 28}, L"App updates", Heading, t.text);
     g.line(1, 43, width - 2, t.line);
-    g.label({24, 62, 220, 18}, L"Installed Slate VNC", Small, t.subtle);
-    g.label({300, 62, 240, 18}, L"Available on GitHub", Small, t.subtle);
-    g.label({24, 83, 220, 28}, current.text(), Heading, t.text);
-    g.label({300, 83, 240, 28}, available.empty() ? L"—" : available, Heading, t.text);
+    g.label({24, 62, 176, 18}, L"Installed Slate VNC", Small, t.subtle);
+    g.label({214, 62, 188, 18}, L"Available on GitHub", Small, t.subtle);
+    g.label({24, 83, 176, 28}, current.text(), Heading, t.text);
+    g.label({214, 83, 188, 28}, available.empty() ? L"—" : available, Heading, t.text);
     g.label({24, 122, 536, 21}, heading, Strong,
             tone == Tone::Error     ? t.red
             : tone == Tone::Success ? t.green
                                     : t.text);
-    RECT paragraph{g.px(24), g.px(147), g.px(560), g.px(190)};
-    SelectObject(dc, fonts->font[Body]);
-    SetTextColor(dc, t.subtle);
-    DrawTextW(dc, message.c_str(), -1, &paragraph, DT_WORDBREAK | DT_NOPREFIX);
-    g.box({1, footer, width - 2, height - footer - 1}, 0, t.panel);
+    auto paragraph = [&](int top, int bottom, const Text& text) {
+        RECT area{g.px(24), g.px(top), g.px(560), g.px(bottom)};
+        SelectObject(dc, fonts->font[Body]);
+        SetTextColor(dc, t.subtle);
+        DrawTextW(dc, text.c_str(), -1, &area, DT_WORDBREAK | DT_NOPREFIX);
+    };
+    paragraph(147, advice.empty() ? 190 : actionTop, message);
+    if (!advice.empty()) {
+        g.label({24, actionTop, 536, 21}, L"What to do", Strong, t.text);
+        paragraph(actionTop + 25, footer - 54, advice);
+    }
+    g.box({1, footer, width - 2, footerHeight - 1}, 0, t.panel);
     g.line(1, footer, width - 2, t.line);
     EndPaint(window, &ps);
 }
@@ -346,7 +395,10 @@ void Dialog::drawButton(DRAWITEMSTRUCT& item) {
     } else {
         auto fill = primary ? (down ? t.subtle : t.button) : (down ? t.hover : t.base);
         g.box({0, 0, w, h}, 7, fill, focus ? t.focus : primary ? fill : t.edge);
-        auto icon = primary ? Download : id == CheckNow ? (stop ? Stop : Refresh) : None;
+        auto icon = primary             ? Download
+                    : id == CheckNow    ? (stop ? Stop : Refresh)
+                    : id == CopyDetails ? Copy
+                                        : None;
         if (icon != None) {
             int x = (w - g.width(text, Medium) - 22) / 2;
             g.icon(icon, x, (h - 16) / 2, 16, fg);
@@ -362,29 +414,23 @@ INT_PTR CALLBACK Dialog::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         self = reinterpret_cast<Dialog*>(lp);
         SetWindowLongPtrW(hwnd, DWLP_USER, lp);
         self->window = hwnd;
+        self->footer = 0;
         self->fonts = std::make_unique<Fonts>();
-        SetWindowTextW(hwnd, L"Slate VNC · App updates");
-        RECT ownerRect{};
-        GetWindowRect(self->owner, &ownerRect);
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(MonitorFromWindow(self->owner, MONITOR_DEFAULTTONEAREST), &mi);
-        auto area = mi.rcWork;
-        if (IsIconic(self->owner)) ownerRect = area;
-        auto& fonts = *self->fonts;
-        int dpi = dpiFor(self->owner);
-        fonts.reset(std::min(
-            {dpi, int(area.right - area.left) * 96 / width, int(area.bottom - area.top) * 96 / height}));
-        int w = fonts.px(width), h = fonts.px(height);
-        auto x = std::clamp((ownerRect.left + ownerRect.right - w) / 2, area.left, area.right - w);
-        auto y = std::clamp((ownerRect.top + ownerRect.bottom - h) / 2, area.top, area.bottom - h);
-        SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        const auto area = mi.rcWork;
+        self->fonts->reset(std::min({dpiFor(self->owner), int(area.right - area.left) * 96 / width,
+                                     int(area.bottom - area.top) * 96 / maxHeight}));
+        SetWindowTextW(hwnd, L"Slate VNC · App updates");
         auto button = [&](int id, const wchar_t* name) {
             CreateWindowExW(0, L"BUTTON", name,
                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | (id == Exit ? 0 : WS_TABSTOP), 0, 0, 0, 0,
                             hwnd, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
         };
         button(Exit, L"Close");
+        button(Inspect, L"Check installation");
+        button(CopyDetails, L"Copy details");
         button(Automatic, L"Check automatically at startup and every hour");
         button(Reopen, L"Reopen App updates after restart");
         button(CheckNow, L"Check now");

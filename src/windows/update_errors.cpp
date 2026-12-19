@@ -1,0 +1,166 @@
+#include "update.hpp"
+#include <winhttp.h>
+
+namespace slate::update {
+Problem networkProblem(bool image, DWORD error, DWORD httpStatus) {
+    const auto title = image ? L"Could not download SlateVNC.exe" : L"Could not get the release information";
+    if (httpStatus) {
+        auto reason = L"GitHub returned HTTP " + std::to_wstring(httpStatus);
+        switch (httpStatus) {
+        case 404:
+            return {title, reason + L". The requested file is missing.",
+                    L"Try again after the release files are published."};
+        case 407:
+            return {title, L"The network proxy requires sign-in (HTTP 407).",
+                    L"Check your Windows proxy settings or contact your network administrator."};
+        case 429:
+            return {title, reason + L" because too many requests were made.",
+                    L"Wait a few minutes before checking again."};
+        default:
+            return {title, reason + L" instead of the requested file.",
+                    httpStatus >= 500
+                        ? L"Try again later. The download service may be unavailable."
+                        : L"Check that your network allows access to raw.githubusercontent.com."};
+        }
+    }
+    const auto code = L" (WinHTTP " + std::to_wstring(error) + L").";
+    switch (error) {
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        return {title, L"Windows could not resolve the server name" + code,
+                L"Check your connection and DNS settings for raw.githubusercontent.com."};
+    case ERROR_WINHTTP_TIMEOUT:
+        return {title, L"The request timed out" + code, L"Check your connection and try again."};
+    case ERROR_WINHTTP_SECURE_FAILURE:
+        return {title, L"Windows could not verify the secure connection" + code,
+                L"Check the date and time on this PC. If they are correct, ask your administrator to check "
+                L"HTTPS access."};
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+        return {title, L"Windows could not connect to the server" + code,
+                L"Check that your network or proxy allows HTTPS access to raw.githubusercontent.com."};
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+        return {title, L"The connection was interrupted" + code,
+                L"Check your connection, then click Check now to start a fresh download."};
+    default:
+        return {title, L"The Windows network request failed" + code,
+                L"Check your network and proxy settings. Include the error number if you ask for help."};
+    }
+}
+
+Problem installProblem(DWORD status) {
+    switch (status) {
+    case ERROR_SUCCESS:
+        return {};
+    case portableAdmin:
+        return {L"Portable copy running as administrator",
+                L"Slate VNC blocks updates to portable copies running with administrator rights.",
+                L"Exit from the tray. Open SlateVNC.exe normally in a writable folder in your profile."};
+    case unsafeFileOwner:
+    case unsafeFolderOwner:
+        return {
+            status == unsafeFileOwner ? L"SlateVNC.exe failed the ownership check"
+                                      : L"The SlateVNC folder failed the ownership check",
+            L"Slate VNC checks ownership before asking Windows for approval. In Program Files, "
+            L"the owner must be Administrators, SYSTEM or TrustedInstaller.",
+            status == unsafeFileOwner
+                ? L"Check Properties → Security → Advanced on SlateVNC.exe. Exit from the tray and ask an "
+                  L"administrator to install a fresh, verified copy owned by Administrators."
+                : L"Exit from the tray. Ask an administrator to create a new SlateVNC folder under Program "
+                  L"Files "
+                  L"owned by Administrators and install a verified copy there."};
+    case unsafeFilePermissions:
+    case unsafeFolderPermissions:
+        return {status == unsafeFilePermissions ? L"SlateVNC.exe has unsafe permissions"
+                                                : L"The SlateVNC folder has unsafe permissions",
+                L"Slate VNC requires restricted access in Program Files. Another account could change the "
+                L"installation or its permissions.",
+                L"Ask an administrator to restore inherited Program Files permissions. Only Administrators, "
+                L"SYSTEM and TrustedInstaller should have write access."};
+    case cannotInspectFolder:
+    case cannotInspectFile:
+    case cannotInspectInstall:
+        return {
+            status == cannotInspectFile ? L"Could not check permissions on SlateVNC.exe"
+                                        : L"Could not verify the SlateVNC folder",
+            status == cannotInspectInstall
+                ? L"The Program Files installation folder is missing, inaccessible or a link."
+                : L"Slate VNC could not read or interpret all Windows access rules.",
+            L"Ask an administrator to check Properties → Security → Advanced and verify the installation."};
+    case ERROR_BAD_PATHNAME:
+        return {L"Unexpected application path", L"Only a regular file named SlateVNC.exe can update itself.",
+                L"Exit from the tray. Keep the original filename and launch the file directly."};
+    case approvalDenied:
+    case ERROR_ELEVATION_REQUIRED:
+        return {L"Administrator approval was blocked",
+                L"Windows did not allow the update helper to run with administrator rights.",
+                L"Ask your administrator to review the elevation policy or install the verified release "
+                L"manually."};
+    case cannotVerifyParent:
+        return {L"Could not verify the running copy",
+                L"The update helper could not confirm which Slate VNC process started the update.",
+                L"Exit from the tray, reopen Slate VNC normally and try again."};
+    case cannotRestartAsUser:
+        return {
+            L"Could not prepare to restart Slate VNC",
+            L"The helper could not restart the app under your Windows account. Slate VNC stopped the update.",
+            L"Reopen Slate VNC normally and try again. If this persists, install the update manually."};
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+        return {L"Not enough disk space", L"Windows ran out of space while preparing the update.",
+                L"Free space on the drive containing SlateVNC.exe and try again."};
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return {L"An update file is in use", L"Windows reported a file lock in the Slate VNC folder.",
+                L"Close other copies of Slate VNC or programs using the file, then try again."};
+    case ERROR_ACCESS_DENIED:
+        return {L"Windows denied file access",
+                L"The update helper could not read or write a file in the application folder.",
+                L"Check folder permissions and Windows Security protection history. For a portable copy, use "
+                L"a writable folder."};
+    case ERROR_CANNOT_MAKE:
+    case cannotCreateStage:
+    case cannotWriteStage:
+        return {status == ERROR_CANNOT_MAKE ? L"Could not create the update helper"
+                                            : L"Could not save the new executable",
+                L"Windows could not write the temporary file beside SlateVNC.exe.",
+                L"Check free disk space and folder permissions. For a portable copy, use a writable folder "
+                L"in your profile."};
+    case cannotReadStage:
+        return {L"Could not read the saved update",
+                L"Slate VNC could not read back the temporary file to verify it.",
+                L"Check the drive and Windows Security protection history, then try again."};
+    case stageMismatch:
+    case wrongVersion:
+    case ERROR_INVALID_DATA:
+        return {L"Update verification failed",
+                status == wrongVersion
+                    ? L"The saved file's version or original filename did not match the release."
+                : status == stageMismatch
+                    ? L"The file written to disk did not match the signed release."
+                    : L"Slate VNC could not verify the signed update before installation.",
+                L"Click Check now to download a fresh copy. Do not run the rejected file."};
+    case backupExists:
+        return {L"Backup file already exists", L"Slate VNC stopped to avoid overwriting a backup.",
+                L"Keep the backup and click Check now to begin a new attempt."};
+    case ERROR_PROCESS_ABORTED:
+        return {
+            L"The update helper could not start", L"Windows could not launch the temporary update process.",
+            L"Check Windows Security protection history or ask an administrator to review app restrictions."};
+    case ERROR_INVALID_HANDLE:
+        return {L"Could not pass the update to the helper",
+                L"Slate VNC could not establish a private connection between the app and the update helper.",
+                L"Exit from the tray and reopen Slate VNC. If this persists, install the update manually."};
+    case ERROR_TIMEOUT:
+        return {L"The update helper timed out",
+                L"Slate VNC did not receive confirmation that the helper was ready.",
+                L"Wait a moment and try again. Check whether Windows blocked the update helper."};
+    case cannotCreateId:
+        return {L"Could not start a secure update", L"Windows could not generate a unique update identifier.",
+                L"Restart Slate VNC and try again."};
+    default:
+        return {L"Could not prepare the update",
+                L"The update stopped before replacing SlateVNC.exe. Error code " + std::to_wstring(status) +
+                    L".",
+                L"Try again. If the problem persists, copy the details and include them in your report."};
+    }
+}
+} // namespace slate::update

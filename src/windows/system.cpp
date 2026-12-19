@@ -230,19 +230,21 @@ std::vector<Display> displays() {
     }
     return list;
 }
-void setText(HWND owner, const Text& value) {
-    if (!OpenClipboard(owner)) return;
+bool setText(HWND owner, const Text& value) {
+    if (!OpenClipboard(owner)) return false;
+    bool copied = false;
     size_t size = (value.size() + 1) * sizeof(wchar_t);
     HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, size);
     if (data) {
         if (auto p = GlobalLock(data)) {
             std::memcpy(p, value.c_str(), size);
             GlobalUnlock(data);
-            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) data = nullptr;
+            copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
         }
-        if (data) GlobalFree(data);
+        if (!copied) GlobalFree(data);
     }
     CloseClipboard();
+    return copied;
 }
 std::optional<std::string> clipboardText(HWND owner) {
     if (GetClipboardOwner() == owner || !IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(owner))

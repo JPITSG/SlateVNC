@@ -1,5 +1,6 @@
 #include "windows/update.hpp"
 #include <sddl.h>
+#include <winhttp.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -45,7 +46,31 @@ int main(int argc, char** argv) {
     CHECK(permissions(L"O:BAD:(A;;FW;;;BU)", true) == unsafeFolderPermissions);
     CHECK(permissions(L"O:BAD:(A;;WD;;;WD)", false) == unsafeFilePermissions);
     CHECK(permissions(L"O:BAD:(A;;FA;;;S-1-5-80-0)", false) == unsafeFilePermissions);
-    CHECK(checkPermissions(nullptr, nullptr, false) == unsafeFileOwner);
+    CHECK(checkPermissions(nullptr, nullptr, false) == cannotInspectFile);
+    CHECK(checkPermissions(nullptr, nullptr, true) == cannotInspectFolder);
+    CHECK(!installProblem(ERROR_SUCCESS));
+    auto fileOwner = installProblem(permissions(L"O:BUD:(A;;FRFX;;;BU)", false));
+    CHECK(fileOwner.title.find(filename) != std::wstring::npos);
+    CHECK(fileOwner.reason.find(L"TrustedInstaller") != std::wstring::npos);
+    CHECK(fileOwner.action.find(L"Administrators") != std::wstring::npos);
+    CHECK(fileOwner.action != installProblem(unsafeFolderOwner).action);
+    CHECK(fileOwner.title != installProblem(approvalDenied).title);
+    CHECK(installProblem(unsafeFilePermissions).title != installProblem(unsafeFolderPermissions).title);
+    CHECK(installProblem(ERROR_DISK_FULL).title != installProblem(ERROR_ACCESS_DENIED).title);
+    CHECK(installProblem(wrongVersion).reason != installProblem(stageMismatch).reason);
+    for (DWORD code = portableAdmin; code <= backupExists; ++code) {
+        auto problem = installProblem(code);
+        CHECK(problem && !problem.reason.empty() && !problem.action.empty());
+        CHECK(problem.title != installProblem(99999).title);
+    }
+    CHECK(installProblem(99999).reason.find(L"99999") != std::wstring::npos);
+    CHECK(networkProblem(false, 0, 404).reason.find(L"404") != std::wstring::npos);
+    CHECK(networkProblem(true, 0, 503).title.find(filename) != std::wstring::npos);
+    CHECK(networkProblem(true, 0, 429).action != networkProblem(true, 0, 404).action);
+    auto timeout = networkProblem(true, ERROR_WINHTTP_TIMEOUT);
+    CHECK(timeout.reason.find(std::to_wstring(ERROR_WINHTTP_TIMEOUT)) != std::wstring::npos);
+    CHECK(timeout.reason != networkProblem(true, ERROR_WINHTTP_SECURE_FAILURE).reason);
+    CHECK(checkInstallation() == ERROR_BAD_PATHNAME); // The test executable is not SlateVNC.exe.
     auto ticket = readFile(argv[1]), image = readFile(argv[2]);
     Release release{};
     CHECK(ticket.size() == ticketSize);

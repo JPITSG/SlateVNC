@@ -13,11 +13,15 @@ class Dialog {
     std::unique_ptr<Request> request;
     std::future<void> worker;
     bool automatic = true, pending = false, ready = false, newer = false, reopen = false, applying = false;
-    Text ignored, available, heading, message, caption = L"App updates";
+    bool blocked = false, unreadFailure = false;
+    int footer{}, actionTop{};
+    Text ignored, available, heading, message, advice, caption = L"App updates";
     enum class Tone { Normal, Error, Success } tone{};
     const Theme& palette() const { return night ? dark : light; }
     void refresh();
     void status(Text title, Text detail, Tone style = Tone::Normal);
+    void fail(Problem problem);
+    void inspect(bool manual);
     void cancel();
     void start(bool automaticCheck);
     void show();

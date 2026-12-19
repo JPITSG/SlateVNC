@@ -60,21 +60,23 @@ bool trustedOwner(PSID sid) {
 } // namespace
 
 DWORD checkPermissions(PSID owner, PACL acl, bool folder) {
-    if (!owner || !IsValidSid(owner) || !trustedOwner(owner))
-        return folder ? unsafeFolderOwner : unsafeFileOwner;
-    if (!acl || !IsValidAcl(acl)) return folder ? unsafeFolderPermissions : unsafeFilePermissions;
+    const DWORD unreadable = folder ? cannotInspectFolder : cannotInspectFile;
+    if (!owner || !IsValidSid(owner)) return unreadable;
+    if (!trustedOwner(owner)) return folder ? unsafeFolderOwner : unsafeFileOwner;
+    if (!acl) return folder ? unsafeFolderPermissions : unsafeFilePermissions;
+    if (!IsValidAcl(acl)) return unreadable;
     // Inspect every grant, including grants to individual user accounts.
     constexpr DWORD modify = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA |
                              FILE_DELETE_CHILD | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
                              WRITE_OWNER;
     for (DWORD i = 0; i < acl->AceCount; ++i) {
         void* entry = nullptr;
-        if (!GetAce(acl, i, &entry)) return cannotInspectInstall;
+        if (!GetAce(acl, i, &entry)) return unreadable;
         auto ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
         if (ace->Header.AceFlags & INHERIT_ONLY_ACE || ace->Header.AceType == ACCESS_DENIED_ACE_TYPE)
             continue;
-        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
-            ((ace->Mask & modify) && !trustedOwner(&ace->SidStart)))
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) return unreadable;
+        if ((ace->Mask & modify) && !trustedOwner(&ace->SidStart))
             return folder ? unsafeFolderPermissions : unsafeFilePermissions;
     }
     return ERROR_SUCCESS;
@@ -88,7 +90,7 @@ DWORD inspectPermissions(wstring path, bool folder) {
     if (GetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT,
                               OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl,
                               nullptr, &sd) != ERROR_SUCCESS)
-        return cannotInspectInstall;
+        return folder ? cannotInspectFolder : cannotInspectFile;
     DWORD status = checkPermissions(owner, acl, folder);
     LocalFree(sd);
     return status;
@@ -113,11 +115,18 @@ bool sourceProcess(HANDLE process, const wstring& path) {
     DWORD n = 32768;
     return QueryFullProcessImageNameW(process, 0, file, &n) && same(path, file);
 }
+wstring targetPath(const wstring& file) {
+    return file.substr(0, file.find_last_of(L'\\') + 1) + filename;
+}
+DWORD checkLocation(const wstring& file, bool managed) {
+    if (!same(file, targetPath(file)) || !regular(file)) return ERROR_BAD_PATHNAME;
+    return checkInstall(managed);
+}
 
 struct Handoff {
     wstring id, target, helper, base;
     Handoff(const wstring& file, const wstring& nonce) : id(nonce) {
-        target = file.substr(0, file.find_last_of(L'\\') + 1) + filename;
+        target = targetPath(file);
         helper = target + L"." + id + L".apply.exe";
         base = L"Local\\SlateVNC." + id;
     }
@@ -145,7 +154,9 @@ bool launch(const wstring& path, const wstring& args, Handle& process, HANDLE to
         if (!CreateEnvironmentBlock(&env, token, FALSE)) return false;
         ok = CreateProcessWithTokenW(token, 0, path.c_str(), line.data(), CREATE_UNICODE_ENVIRONMENT, env,
                                      dir.c_str(), &si, &pi);
+        DWORD error = ok ? ERROR_SUCCESS : GetLastError();
         DestroyEnvironmentBlock(env);
+        if (!ok) SetLastError(error);
     } else {
         ok = CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si,
                             &pi);
@@ -158,20 +169,35 @@ bool launch(const wstring& path, const wstring& args, Handle& process, HANDLE to
 
 // Copy from the original user's shared memory into private memory before
 // checking the signature. Never accept a path or a digest from the caller.
-bool unpack(const Handoff& h, Bytes& data, Release& r) {
+DWORD unpack(const Handoff& h, Bytes& data, Release& r) {
     Handle map(OpenFileMappingW(FILE_MAP_READ, FALSE, h.name(L".data").c_str()));
-    if (!map) return false;
+    if (!map) return ERROR_INVALID_HANDLE;
     View header{MapViewOfFile(map.value, FILE_MAP_READ, 0, 0, ticketSize)};
-    if (!header.p) return false;
+    if (!header.p) return ERROR_INVALID_HANDLE;
     uint8_t record[ticketSize];
     memcpy(record, header.p, sizeof(record));
-    if (!readRelease(record, r)) return false;
+    if (!readRelease(record, r)) return ERROR_INVALID_DATA;
     data.resize(sizeof(record) + r.size);
     View all{MapViewOfFile(map.value, FILE_MAP_READ, 0, 0, data.size())};
-    if (!all.p) return false;
+    if (!all.p) return ERROR_INVALID_HANDLE;
     memcpy(data.data(), all.p, data.size());
     // The complete copy may differ from the first view. Authenticate that exact copy.
-    return verifyPackage(data, r);
+    return verifyPackage(data, r) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+// Preserve actionable Windows errors across the helper process boundary.
+DWORD fileError(DWORD fallback) {
+    DWORD code = GetLastError();
+    switch (code) {
+    case ERROR_ACCESS_DENIED:
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return code;
+    default:
+        return fallback;
+    }
 }
 
 struct Staged {
@@ -180,21 +206,23 @@ struct Staged {
     ~Staged() {
         if (created) DeleteFileW(path.c_str());
     }
-    bool write(const Bytes& data, const Release& r) {
+    DWORD write(const Bytes& data, const Release& r) {
         Handle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                 FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (!file) return false;
+        if (!file) return fileError(cannotCreateStage);
         created = true;
         DWORD n = 0;
-        if (!WriteFile(file.value, data.data() + ticketSize, r.size, &n, nullptr) || n != r.size ||
-            !FlushFileBuffers(file.value) || SetFilePointer(file.value, 0, nullptr, FILE_BEGIN) != 0)
-            return false;
+        if (!WriteFile(file.value, data.data() + ticketSize, r.size, &n, nullptr) ||
+            !FlushFileBuffers(file.value))
+            return fileError(cannotWriteStage);
+        if (n != r.size) return cannotWriteStage;
+        if (SetFilePointer(file.value, 0, nullptr, FILE_BEGIN) != 0) return cannotReadStage;
         Bytes verify(r.size);
-        if (!ReadFile(file.value, verify.data(), r.size, &n, nullptr) || n != r.size ||
-            !verifyImage(r, verify))
-            return false;
+        if (!ReadFile(file.value, verify.data(), r.size, &n, nullptr)) return fileError(cannotReadStage);
+        if (n != r.size) return cannotReadStage;
+        if (!verifyImage(r, verify)) return stageMismatch;
         file.reset();
-        return versionMatches(path, r);
+        return versionMatches(path, r) ? ERROR_SUCCESS : DWORD(wrongVersion);
     }
 };
 
@@ -203,7 +231,8 @@ struct Staged {
 DWORD prepare(const Handoff& h, DWORD pid, bool reopen) {
     Handle ready(OpenEventW(SYNCHRONIZE, FALSE, h.name(L".ready").c_str()));
     Handle worker;
-    if (!ready || !CopyFileW(h.target.c_str(), h.helper.c_str(), TRUE)) return ERROR_CANNOT_MAKE;
+    if (!ready) return ERROR_INVALID_HANDLE;
+    if (!CopyFileW(h.target.c_str(), h.helper.c_str(), TRUE)) return fileError(ERROR_CANNOT_MAKE);
     if (!launch(h.helper, h.args(reopen ? L"apply-open" : L"apply", pid), worker)) {
         DeleteFileW(h.helper.c_str());
         return ERROR_PROCESS_ABORTED;
@@ -216,11 +245,11 @@ DWORD prepare(const Handoff& h, DWORD pid, bool reopen) {
         DeleteFileW(h.helper.c_str());
         if (GetExitCodeProcess(worker.value, &code) && code) return code;
     }
-    return status == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_INVALID_DATA;
+    return status == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_INVALID_HANDLE;
 }
 
-void notice(const wchar_t* message) {
-    MessageBoxW(nullptr, message, L"Slate VNC update", MB_OK | MB_ICONERROR);
+void notice(const wstring& message) {
+    MessageBoxW(nullptr, message.c_str(), L"Slate VNC update", MB_OK | MB_ICONERROR);
 }
 
 DWORD apply(const Handoff& h, HANDLE parent, bool reopen) {
@@ -240,14 +269,19 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen) {
     Release release{};
     Staged stage{h.target + L"." + h.id + L".new"};
     wstring backup = h.target + L"." + h.id + L".bak";
-    if (!unpack(h, data, release) || !stage.write(data, release) ||
-        GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES)
-        return ERROR_INVALID_DATA;
+    if (auto status = unpack(h, data, release)) return status;
+    if (auto status = stage.write(data, release)) return status;
+    if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES) return backupExists;
     // A slow helper must never replace a file after the UI has already reported a timeout.
-    if (!SetEvent(ready.value) || WaitForSingleObject(approved.value, 30000) != WAIT_OBJECT_0 ||
-        WaitForSingleObject(parent, 120000) != WAIT_OBJECT_0)
+    if (!SetEvent(ready.value) || WaitForSingleObject(approved.value, 30000) != WAIT_OBJECT_0)
         return ERROR_TIMEOUT;
+    if (WaitForSingleObject(parent, 120000) != WAIT_OBJECT_0) {
+        notice(L"Slate VNC did not finish closing. The installed file is unchanged. Exit from the tray and "
+               L"try again.");
+        return ERROR_TIMEOUT;
+    }
     Handle app;
+    wstring reason;
     if (ReplaceFileW(h.target.c_str(), stage.path.c_str(), backup.c_str(), 0, nullptr, nullptr)) {
         stage.created = false;
         if (launch(h.target, h.args(reopen ? L"finish-open" : L"finish", GetCurrentProcessId()), app,
@@ -259,22 +293,34 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen) {
                 return 0;
             }
             if (status != WAIT_OBJECT_0 + 1) {
-                notice(L"Startup was not confirmed. The backup is still in the Slate VNC folder.");
+                notice(L"The new version did not confirm startup. Keep the .bak file in the SlateVNC folder "
+                       L"until you verify that the app works.");
                 return ERROR_TIMEOUT;
             }
-        }
+            reason = L"The new version closed before it confirmed startup.";
+        } else
+            reason =
+                L"Windows could not start the new version (error " + std::to_wstring(GetLastError()) + L").";
         if (!ReplaceFileW(h.target.c_str(), backup.c_str(), nullptr, 0, nullptr, nullptr)) {
-            notice(L"Windows could not restore Slate VNC. Keep the .bak file in the Slate VNC folder.");
+            notice(reason + L"\n\nWindows could not restore the previous version (error " +
+                   std::to_wstring(GetLastError()) + L"). Keep the .bak file in the SlateVNC folder.");
             return ERROR_GEN_FAILURE;
         }
-    } else if (!regular(h.target) && !MoveFileW(backup.c_str(), h.target.c_str())) {
-        notice(L"Windows could not replace Slate VNC. Check the backup in its folder.");
-        return ERROR_GEN_FAILURE;
+    } else {
+        DWORD error = GetLastError();
+        reason = L"Windows could not replace SlateVNC.exe (error " + std::to_wstring(error) + L").";
+        if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION)
+            reason += L" Close other programs using the file before retrying.";
+        if (!regular(h.target) && !MoveFileW(backup.c_str(), h.target.c_str())) {
+            notice(reason + L"\n\nWindows could not restore the original file. Keep any .bak file in the "
+                            L"SlateVNC folder.");
+            return ERROR_GEN_FAILURE;
+        }
     }
     if (launch(h.target, L"--update-restored", app, token.value))
-        notice(L"Update failed. The previous version has been restarted.");
+        notice(reason + L"\n\nThe previous version has been restarted.");
     else
-        notice(L"Update failed. Start the previous version of Slate VNC again.");
+        notice(reason + L"\n\nWindows could not restart the previous version. Open SlateVNC.exe manually.");
     return ERROR_GEN_FAILURE;
 }
 
@@ -282,13 +328,18 @@ wstring finishId;
 bool openAfter = false;
 } // namespace
 
+DWORD checkInstallation() {
+    const auto file = module();
+    return checkLocation(file, installed(file));
+}
+
 DWORD install(HWND owner, const Bytes& package, bool reopen) {
     Release r{};
     if (!verifyPackage(package, r)) return ERROR_INVALID_DATA;
     uint8_t bytes[16];
     wchar_t id[32];
     if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
-        return ERROR_GEN_FAILURE;
+        return cannotCreateId;
     constexpr wchar_t hex[] = L"0123456789abcdef";
     for (size_t i = 0; i < sizeof(bytes); ++i) {
         id[2 * i] = hex[bytes[i] >> 4];
@@ -296,9 +347,8 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
     }
     wstring file = module();
     Handoff h(file, wstring(id, id + 32));
-    if (!same(file, h.target) || !regular(file)) return ERROR_BAD_PATHNAME;
     const bool managed = installed(file);
-    if (auto status = checkInstall(managed)) return status;
+    if (auto status = checkLocation(file, managed)) return status;
     Handle map(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, (DWORD)package.size(),
                                   h.name(L".data").c_str()));
     if (!map || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_INVALID_HANDLE;

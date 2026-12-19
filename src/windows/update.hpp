@@ -35,18 +35,23 @@ inline bool shouldDownload(Version installed, Version available, bool automatic,
     if (!automatic) return available >= installed;
     return available > installed && available.text() != ignored;
 }
+struct Problem {
+    std::wstring title, reason, action;
+    explicit operator bool() const { return !title.empty(); }
+};
 struct Request {
     bool automatic{};
     std::wstring ignored;
     std::atomic<bool> cancel{};
     std::atomic<int> progress{-1};
     // Access the result only after joining the worker.
-    std::wstring error;
+    Problem error;
     Release available{};
     Bytes package;
 };
 
 void check(Request& request);
+Problem networkProblem(bool image, DWORD error, DWORD httpStatus = 0);
 // Application errors survive the helper process exit code without colliding with Win32 errors.
 enum InstallError : DWORD {
     portableAdmin = APPLICATION_ERROR_MASK + 1,
@@ -57,9 +62,20 @@ enum InstallError : DWORD {
     cannotInspectInstall,
     approvalDenied,
     cannotVerifyParent,
-    cannotRestartAsUser
+    cannotRestartAsUser,
+    cannotInspectFolder,
+    cannotInspectFile,
+    cannotCreateStage,
+    cannotWriteStage,
+    cannotReadStage,
+    stageMismatch,
+    wrongVersion,
+    cannotCreateId,
+    backupExists
 };
+Problem installProblem(DWORD status);
 DWORD checkPermissions(PSID owner, PACL acl, bool folder);
+DWORD checkInstallation();
 DWORD install(HWND owner, const Bytes& package, bool reopen);
 bool command(const wchar_t* line, DWORD& result);
 bool finish(bool& reopen);
