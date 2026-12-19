@@ -1,0 +1,70 @@
+#pragma once
+#include "platform.hpp"
+
+namespace slate {
+using Color = COLORREF;
+struct Theme {
+    Color base, panel, line, edge, text, subtle, muted, hover, button, onButton, green, amber, red, focus;
+};
+constexpr Theme light{RGB(255, 255, 255), RGB(248, 248, 250), RGB(229, 229, 232), RGB(214, 214, 219),
+                      RGB(12, 12, 15),    RGB(82, 82, 91),    RGB(120, 120, 130), RGB(242, 242, 245),
+                      RGB(24, 24, 27),    RGB(255, 255, 255), RGB(22, 163, 74),   RGB(180, 83, 9),
+                      RGB(210, 38, 38),   RGB(79, 70, 229)};
+constexpr Theme dark{RGB(12, 12, 14),    RGB(18, 18, 21),    RGB(38, 38, 43),    RGB(54, 54, 61),
+                     RGB(247, 247, 248), RGB(179, 179, 188), RGB(133, 133, 145), RGB(30, 30, 35),
+                     RGB(244, 244, 245), RGB(12, 12, 15),    RGB(74, 222, 128),  RGB(251, 191, 36),
+                     RGB(248, 113, 113), RGB(148, 155, 255)};
+enum Icon {
+    None,
+    Monitor,
+    LayoutIcon,
+    Refresh,
+    Help,
+    Sun,
+    Moon,
+    Check,
+    Chevron,
+    Up,
+    Down,
+    Copy,
+    Trash,
+    Start,
+    Stop,
+    Close,
+    Minimize,
+    Maximize,
+    Restore,
+    Network,
+    Lock,
+    Unplug,
+    Speed,
+    Info,
+    Sliders,
+    Arrow,
+    Hide
+};
+enum Font { Body, Small, Medium, Strong, Heading, Mono, Tag, Field, FontCount };
+struct Fonts {
+    HFONT font[FontCount]{};
+    HANDLE files[4]{};
+    HICON icon{};
+    int dpi = 96;
+    Fonts();
+    ~Fonts();
+    void reset(int);
+    int px(int logical) const { return MulDiv(logical, dpi, 96); }
+    int dip(int physical) const { return MulDiv(physical, 96, dpi); }
+};
+struct Draw {
+    HDC dc;
+    Fonts& fonts;
+    const Theme& t;
+    int px(int logical) const { return fonts.px(logical); }
+    void box(Rect r, int radius, Color fill, Color edge = CLR_INVALID);
+    void line(int x, int y, int w, Color);
+    void dot(int x, int y, Color);
+    void icon(Icon i, int x, int y, int size, Color);
+    void label(Rect r, const Text&, Font, Color, UINT align = DT_LEFT);
+    int width(const Text&, Font);
+};
+} // namespace slate

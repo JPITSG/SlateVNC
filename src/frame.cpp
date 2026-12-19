@@ -1,0 +1,162 @@
+#include "frame.hpp"
+#include <cstring>
+#include <stdexcept>
+
+namespace slate {
+Rect intersect(Rect a, Rect b) {
+    int x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+    return {x, y, std::max(0, std::min(a.right(), b.right()) - x),
+            std::max(0, std::min(a.bottom(), b.bottom()) - y)};
+}
+Rect unite(Rect a, Rect b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    int x = std::min(a.x, b.x), y = std::min(a.y, b.y);
+    return {x, y, std::max(a.right(), b.right()) - x, std::max(a.bottom(), b.bottom()) - y};
+}
+
+bool Layout::valid() const {
+    return !displays.empty() && !bounds.empty() && bounds.w <= 65535 && bounds.h <= 65535 &&
+           std::int64_t(bounds.w) * bounds.h <= 40000000;
+}
+bool Layout::allows(int x, int y) const {
+    return std::any_of(displays.begin(), displays.end(), [&](auto& d) { return d.bounds.contains(x, y); });
+}
+Layout selectDisplays(const std::vector<Display>& active, const Selection& selected) {
+    Layout result;
+    for (auto& d : active) {
+        if (d.id.empty() || !selected.count(d.id) || d.bounds.empty()) continue;
+        if (std::count_if(active.begin(), active.end(), [&](auto& a) { return a.id == d.id; }) != 1) continue;
+        result.displays.push_back(d);
+        result.bounds = unite(result.bounds, d.bounds);
+    }
+    return result;
+}
+
+Rect Cursor::bounds() const {
+    if (!shape) return {};
+    return {x - shape->hotX, y - shape->hotY, shape->w, shape->h};
+}
+
+void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
+    for (int y = r.y; y < r.bottom(); ++y) {
+        Pixel* row = out + (y - r.y) * r.w;
+        for (int x = r.x; x < r.right();) {
+            const Tile& t = *tiles[(y / tileSize) * columns + x / tileSize];
+            int n = std::min(tileSize - x % tileSize, r.right() - x);
+            std::memcpy(row + x - r.x, t.data + (y % tileSize) * tileSize + x % tileSize, n * sizeof(Pixel));
+            x += n;
+        }
+    }
+    if (!paintCursor || !cursor.shape) return;
+    Rect c = cursor.bounds(), clip = intersect(c, r);
+    for (int y = clip.y; y < clip.bottom(); ++y)
+        for (int x = clip.x; x < clip.right(); ++x) {
+            Pixel p = cursor.shape->pixels[(y - c.y) * c.w + x - c.x];
+            unsigned a = p >> 24;
+            if (!a) continue;
+            Pixel& bg = out[(y - r.y) * r.w + x - r.x];
+            Pixel mixed = 0;
+            for (int shift : {0, 8, 16})
+                mixed |= ((((p >> shift) & 255) * a + ((bg >> shift) & 255) * (255 - a) + 127) / 255)
+                         << shift;
+            bg = mixed;
+        }
+}
+
+Composer::Composer(const Layout& l, std::uint64_t epoch) {
+    if (!l.valid()) throw std::invalid_argument("Invalid display layout");
+    frame.layout = l;
+    frame.epoch = epoch;
+    frame.columns = (l.bounds.w + tileSize - 1) / tileSize;
+    frame.tiles.resize(frame.columns * ((l.bounds.h + tileSize - 1) / tileSize));
+    pixels.resize(l.bounds.w * l.bounds.h);
+    dirty.resize(frame.tiles.size(), true);
+}
+
+void Composer::blit(Rect r, const void* source, int pitch) {
+    if (r.empty() || intersect(frame.layout.screen(), r) != r || pitch < r.w * 4)
+        throw std::invalid_argument("Invalid capture region");
+    const auto* src = static_cast<const Byte*>(source);
+    for (int y = 0; y < r.h; ++y)
+        std::memcpy(pixels.data() + (r.y + y) * frame.layout.bounds.w + r.x, src + y * pitch, r.w * 4);
+    for (int ty = r.y / tileSize; ty <= (r.bottom() - 1) / tileSize; ++ty)
+        for (int tx = r.x / tileSize; tx <= (r.right() - 1) / tileSize; ++tx)
+            dirty[ty * frame.columns + tx] = true;
+}
+
+std::shared_ptr<const Frame> Composer::publish(Cursor cursor) {
+    bool changed = first || cursor != frame.cursor;
+    frame.cursor = std::move(cursor);
+    first = false;
+    const auto screen = frame.layout.screen();
+    for (int i = 0; i < int(dirty.size()); ++i) {
+        if (!dirty[i]) continue;
+        dirty[i] = false;
+        auto& old = frame.tiles[i];
+        const int x = (i % frame.columns) * tileSize, y = (i / frame.columns) * tileSize;
+        const int h = std::min(tileSize, screen.h - y), bytes = 4 * std::min(tileSize, screen.w - x);
+        const Pixel* data = pixels.data() + y * screen.w + x;
+        int line = 0;
+        if (old)
+            while (line < h && !std::memcmp(data + line * screen.w, old->data + line * tileSize, bytes))
+                ++line;
+        if (line == h) continue;
+        auto t = std::make_shared_for_overwrite<Tile>();
+        t->stamp = ++serial;
+        for (int row = 0; row < h; ++row)
+            std::memcpy(t->data + row * tileSize, data + row * screen.w, bytes);
+        old = std::move(t);
+        changed = true;
+    }
+    return changed ? std::make_shared<const Frame>(frame) : nullptr;
+}
+
+std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softwareCursor) {
+    if (epoch != f.epoch || seen.size() != f.tiles.size()) {
+        seen.assign(f.tiles.size(), {});
+        epoch = f.epoch;
+        previous = {};
+    }
+    Cursor current = softwareCursor ? f.cursor : Cursor{};
+    if (previous != current) {
+        // Invalidate both footprints, even outside this update request.
+        for (Rect box : {previous.bounds(), current.bounds()}) {
+            auto r = intersect(box, f.layout.screen());
+            if (!r.empty())
+                for (int y = r.y / tileSize; y <= (r.bottom() - 1) / tileSize; ++y)
+                    for (int x = r.x / tileSize; x <= (r.right() - 1) / tileSize; ++x)
+                        seen[y * f.columns + x] = {};
+        }
+        previous = current;
+    }
+    std::vector<Rect> runs;
+    area = intersect(area, f.layout.screen());
+    if (area.empty()) return runs;
+    for (int ty = area.y / tileSize; ty <= (area.bottom() - 1) / tileSize; ++ty) {
+        for (int tx = area.x / tileSize; tx <= (area.right() - 1) / tileSize; ++tx) {
+            auto i = ty * f.columns + tx;
+            auto& cache = seen[i];
+            auto stamp = f.tiles[i]->stamp;
+            Rect r = intersect(area, {tx * tileSize, ty * tileSize, tileSize, tileSize});
+            if (!force && cache.stamp == stamp && intersect(cache.area, r) == r) continue;
+            cache = {stamp, r};
+            if (!runs.empty() && runs.back().y == r.y && runs.back().right() == r.x)
+                runs.back().w += r.w;
+            else
+                runs.push_back(r);
+        }
+    }
+    std::vector<Rect> result;
+    for (Rect r : runs) {
+        if (!result.empty() && result.back().x == r.x && result.back().w == r.w &&
+            result.back().bottom() == r.y)
+            result.back().h += r.h;
+        else
+            result.push_back(r);
+    }
+    // Bound rectangle count for fragmented updates and extreme aspect ratios.
+    if (result.size() > 4096) return {area};
+    return result;
+}
+} // namespace slate

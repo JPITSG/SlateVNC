@@ -1,0 +1,347 @@
+#include "platform.hpp"
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <mmsystem.h>
+#include <chrono>
+#include <stdexcept>
+
+namespace slate {
+using Microsoft::WRL::ComPtr;
+using namespace std::chrono_literals;
+namespace {
+struct Bitmap {
+    HDC dc{};
+    HBITMAP image{};
+    HGDIOBJ old{};
+    Pixel* pixels{};
+    bool create(HDC compatible, int w, int h) {
+        dc = CreateCompatibleDC(compatible);
+        if (!dc) return false;
+        BITMAPINFO info{};
+        auto& b = info.bmiHeader;
+        b.biSize = sizeof(b);
+        b.biWidth = w;
+        b.biHeight = -h;
+        b.biPlanes = 1;
+        b.biBitCount = 32;
+        b.biCompression = BI_RGB;
+        image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&pixels), nullptr, 0);
+        if (!image) return false;
+        old = SelectObject(dc, image);
+        return old != nullptr;
+    }
+    ~Bitmap() {
+        if (old) SelectObject(dc, old);
+        if (image) DeleteObject(image);
+        if (dc) DeleteDC(dc);
+    }
+};
+
+struct Source {
+    Display display;
+    Rect target;
+    bool ready = false, overlay = true;
+    Source(const Display& d, const Layout& l) : display(d), target(l.local(d.bounds)) {}
+    virtual ~Source() = default;
+    virtual bool grab(Composer&) = 0;
+};
+struct Gdi final : Source {
+    HDC dc{};
+    Bitmap surface;
+    using Source::Source;
+    ~Gdi() override {
+        if (dc) DeleteDC(dc);
+    }
+    bool open() {
+        dc = CreateDCW(display.device.c_str(), display.device.c_str(), nullptr, nullptr);
+        return dc && GetDeviceCaps(dc, HORZRES) == target.w && GetDeviceCaps(dc, VERTRES) == target.h &&
+               surface.create(dc, target.w, target.h);
+    }
+    bool grab(Composer& out) override {
+        if (!BitBlt(surface.dc, 0, 0, target.w, target.h, dc, 0, 0, SRCCOPY | CAPTUREBLT)) return false;
+        GdiFlush();
+        out.blit(target, surface.pixels, target.w * 4);
+        ready = true;
+        return true;
+    }
+};
+struct Duplication final : Source {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIOutputDuplication> duplicator;
+    ComPtr<ID3D11Texture2D> staging;
+    std::vector<Rect> regions;
+    std::vector<RECT> dirty;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
+    using Source::Source;
+
+    bool open() {
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+        for (UINT ai = 0;; ++ai) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory->EnumAdapters1(ai, adapter.GetAddressOf()))) return false;
+            for (UINT oi = 0;; ++oi) {
+                ComPtr<IDXGIOutput> output;
+                if (FAILED(adapter->EnumOutputs(oi, output.GetAddressOf()))) break;
+                DXGI_OUTPUT_DESC d{};
+                if (FAILED(output->GetDesc(&d)) || !d.AttachedToDesktop || display.device != d.DeviceName)
+                    continue;
+                auto r = d.DesktopCoordinates;
+                if (d.Rotation != DXGI_MODE_ROTATION_IDENTITY || r.left != display.bounds.x ||
+                    r.top != display.bounds.y || r.right - r.left != target.w || r.bottom - r.top != target.h)
+                    return false;
+                ComPtr<IDXGIOutput1> output1;
+                return SUCCEEDED(output.As(&output1)) &&
+                       SUCCEEDED(D3D11CreateDevice(
+                           adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                           D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED, nullptr, 0,
+                           D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, context.GetAddressOf())) &&
+                       SUCCEEDED(output1->DuplicateOutput(device.Get(), duplicator.GetAddressOf()));
+            }
+        }
+    }
+
+    bool damage(UINT bytes) {
+        regions.clear();
+        if (!ready || !bytes || bytes > 262144) return false;
+        UINT used = 0;
+        moves.resize(bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT) + 1);
+        if (FAILED(duplicator->GetFrameMoveRects(bytes, moves.data(), &used))) return false;
+        auto add = [&](RECT r) {
+            Rect area = intersect({int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)},
+                                  {0, 0, target.w, target.h});
+            if (!area.empty()) regions.push_back(area);
+        };
+        // The acquired texture already contains the result of every move.
+        for (UINT i = 0; i < used / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i)
+            add(moves[i].DestinationRect);
+        dirty.resize(bytes / sizeof(RECT) + 1);
+        if (FAILED(duplicator->GetFrameDirtyRects(bytes, dirty.data(), &used))) return false;
+        for (UINT i = 0; i < used / sizeof(RECT); ++i)
+            add(dirty[i]);
+        return !regions.empty() && regions.size() <= 192;
+    }
+
+    bool grab(Composer& out) override {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> resource;
+        HRESULT hr = duplicator->AcquireNextFrame(0, &info, resource.GetAddressOf());
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return true;
+        if (FAILED(hr)) return false;
+        struct Lease {
+            IDXGIOutputDuplication* d;
+            ~Lease() { d->ReleaseFrame(); }
+        } lease{duplicator.Get()};
+        if (info.LastMouseUpdateTime.QuadPart) overlay = info.PointerPosition.Visible != 0;
+        if (ready && !info.LastPresentTime.QuadPart) return true;
+        ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(resource.As(&texture))) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (int(desc.Width) != target.w || int(desc.Height) != target.h ||
+            desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+            return false;
+        if (!staging) {
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.MiscFlags = 0;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()))) return false;
+        }
+        if (!damage(info.TotalMetadataBufferSize)) regions = {{0, 0, target.w, target.h}};
+        for (auto r : regions) {
+            D3D11_BOX box{UINT(r.x), UINT(r.y), 0, UINT(r.right()), UINT(r.bottom()), 1};
+            context->CopySubresourceRegion(staging.Get(), 0, r.x, r.y, 0, texture.Get(), 0, &box);
+        }
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+        for (auto r : regions) {
+            auto src = static_cast<Byte*>(map.pData) + r.y * map.RowPitch + r.x * 4;
+            out.blit({target.x + r.x, target.y + r.y, r.w, r.h}, src, int(map.RowPitch));
+        }
+        context->Unmap(staging.Get(), 0);
+        ready = true;
+        return true;
+    }
+};
+
+struct Pointer {
+    HCURSOR cached{};
+    std::shared_ptr<CursorShape> shape;
+    void read(HCURSOR cursor) {
+        ICONINFO ii{};
+        if (!GetIconInfo(cursor, &ii)) return;
+        BITMAP bits{};
+        GetObjectW(ii.hbmColor ? ii.hbmColor : ii.hbmMask, sizeof(bits), &bits);
+        int w = bits.bmWidth, h = bits.bmHeight / (ii.hbmColor ? 1 : 2);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (w <= 0 || h <= 0 || w > 256 || h > 256) return;
+        // Render over black and white to recover transparency for color and mask cursors.
+        Bitmap black, white;
+        if (!black.create(nullptr, w, h) || !white.create(nullptr, w, h)) return;
+        std::fill_n(black.pixels, w * h, 0u);
+        std::fill_n(white.pixels, w * h, 0xffffffu);
+        if (!DrawIconEx(black.dc, 0, 0, cursor, w, h, 0, nullptr, DI_NORMAL) ||
+            !DrawIconEx(white.dc, 0, 0, cursor, w, h, 0, nullptr, DI_NORMAL))
+            return;
+        GdiFlush();
+        auto s = std::make_shared<CursorShape>();
+        s->w = w;
+        s->h = h;
+        s->hotX = int(ii.xHotspot);
+        s->hotY = int(ii.yHotspot);
+        for (int i = 0; i < w * h; ++i) {
+            Pixel k = black.pixels[i], v = white.pixels[i];
+            unsigned a = std::min(255u, 255u + (k & 255) - (v & 255));
+            Pixel p = a << 24;
+            if (a)
+                for (int b : {0, 8, 16})
+                    p |= std::min(255u, ((k >> b) & 255) * 255 / a) << b;
+            s->pixels.push_back(p);
+        }
+        cached = cursor;
+        shape = std::move(s);
+    }
+    Cursor get(const Layout& l, const std::vector<std::unique_ptr<Source>>& sources) {
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return {};
+        int x = ci.ptScreenPos.x, y = ci.ptScreenPos.y;
+        for (auto& src : sources)
+            if (src->overlay && src->display.bounds.contains(x, y)) {
+                if (cached != ci.hCursor) {
+                    shape.reset();
+                    read(ci.hCursor);
+                }
+                return {x - l.bounds.x, y - l.bounds.y, shape};
+            }
+        return {};
+    }
+};
+bool interactive() {
+    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) return false;
+    wchar_t name[64]{};
+    DWORD needed = 0;
+    bool ok = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) &&
+              !_wcsicmp(name, L"Default");
+    CloseDesktop(desktop);
+    return ok;
+}
+} // namespace
+Capture::~Capture() {
+    worker.request_stop();
+    if (worker.joinable()) worker.join();
+}
+void Capture::wake() {
+    std::lock_guard lock(idle);
+    arrival.notify_all();
+}
+void Capture::pause() {
+    worker.request_stop();
+    server.layout({}, ++epoch, true);
+}
+void Capture::configure(const Layout& l, bool hardware, int fps) {
+    worker.request_stop();
+    server.layout(l, ++epoch);
+    if (worker.joinable()) worker.join();
+    accelerated = -1;
+    if (server.running() && l.valid()) {
+        worker = std::jthread([this, l, hardware, fps, id = epoch](std::stop_token stop) {
+            try {
+                loop(stop, l, id, hardware, fps);
+            } catch (...) {
+                events.log("Capture unavailable. Restart the server to retry.");
+                server.disconnect();
+            }
+        });
+    }
+}
+void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardware, int fps) {
+    using Clock = std::chrono::steady_clock;
+    const auto interval = std::chrono::microseconds(1000000 / fps);
+    while (!stop.stop_requested()) {
+        {
+            std::unique_lock lock(idle);
+            if (!arrival.wait(lock, stop, [&] { return server.stats().viewers > 0; })) return;
+        }
+        Selection ids;
+        for (auto& d : l.displays)
+            ids.insert(d.id);
+        if (!interactive() || selectDisplays(displays(), ids) != l) {
+            if (stop.stop_requested()) return;
+            server.disconnect();
+            std::this_thread::sleep_for(50ms);
+            continue;
+        }
+        struct Timer {
+            Timer() { timeBeginPeriod(1); }
+            ~Timer() { timeEndPeriod(1); }
+        } timer;
+        Composer canvas(l, id);
+        Pointer pointer;
+        std::vector<std::unique_ptr<Source>> sources;
+        int gpu = 0;
+        for (auto& d : l.displays) {
+            if (hardware) {
+                auto src = std::make_unique<Duplication>(d, l);
+                if (src->open()) {
+                    sources.push_back(std::move(src));
+                    ++gpu;
+                    continue;
+                }
+            }
+            auto src = std::make_unique<Gdi>(d, l);
+            if (!src->open()) break;
+            sources.push_back(std::move(src));
+        }
+        accelerated = gpu;
+        auto start = Clock::now();
+        bool failed = sources.size() != l.displays.size();
+        while (!failed && !stop.stop_requested() && server.stats().viewers) {
+            auto next = Clock::now() + interval;
+            if (!interactive()) {
+                failed = true;
+                break;
+            }
+            bool ready = true;
+            for (auto& src : sources) {
+                if (!src->grab(canvas) || (!src->ready && Clock::now() - start > 800ms)) {
+                    if (!dynamic_cast<Duplication*>(src.get())) {
+                        failed = true;
+                        break;
+                    }
+                    // A device name can be reused after a topology change. Check
+                    // the physical target before opening a fresh desktop DC.
+                    if (stop.stop_requested() || selectDisplays(displays(), ids) != l) {
+                        failed = true;
+                        break;
+                    }
+                    auto fallback = std::make_unique<Gdi>(src->display, l);
+                    if (!fallback->open() || !fallback->grab(canvas)) {
+                        failed = true;
+                        break;
+                    }
+                    src = std::move(fallback);
+                    accelerated = --gpu;
+                }
+                ready = ready && src->ready;
+            }
+            if (ready && !failed && !stop.stop_requested()) {
+                auto f = canvas.publish(pointer.get(l, sources));
+                if (f) server.publish(std::move(f));
+            }
+            std::this_thread::sleep_until(next);
+        }
+        if (failed && !stop.stop_requested()) {
+            events.log("Desktop unavailable or locked. Viewers disconnected.");
+            server.disconnect();
+        }
+        accelerated = -1;
+        if (!stop.stop_requested()) server.publish(nullptr);
+    }
+}
+} // namespace slate

@@ -1,0 +1,467 @@
+#include "platform.hpp"
+#include <iphlpapi.h>
+#include <wincrypt.h>
+#include <cstring>
+#include <array>
+#include <stdexcept>
+#include <vector>
+
+namespace slate {
+namespace {
+constexpr auto keyPath = L"Software\\SlateVNC";
+constexpr auto runKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+struct Registry {
+    HKEY key = nullptr;
+    explicit Registry(const wchar_t* path) {
+        RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+    }
+    ~Registry() {
+        if (key) RegCloseKey(key);
+    }
+};
+struct Secret {
+    DATA_BLOB blob{};
+    ~Secret() {
+        if (blob.pbData) {
+            SecureZeroMemory(blob.pbData, blob.cbData);
+            LocalFree(blob.pbData);
+        }
+    }
+};
+Text startupCommand() {
+    wchar_t path[32768]{};
+    DWORD n = GetModuleFileNameW(nullptr, path, 32768);
+    if (!n || n >= 32768) return {};
+    return L"\"" + Text(path) + L"\" --startup";
+}
+} // namespace
+
+bool autoStart() {
+    wchar_t cmd[32768]{};
+    DWORD len = sizeof(cmd);
+    return RegGetValueW(HKEY_CURRENT_USER, runKey, L"SlateVNC", RRF_RT_REG_SZ, nullptr, cmd, &len) ==
+               ERROR_SUCCESS &&
+           *cmd && startupCommand() == cmd;
+}
+bool autoStart(bool enabled) {
+    Registry r(runKey);
+    if (!r.key) return false;
+    if (!enabled) {
+        auto rc = RegDeleteValueW(r.key, L"SlateVNC");
+        return rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND;
+    }
+    Text cmd = startupCommand();
+    return !cmd.empty() && cmd.size() <= 260 &&
+           RegSetValueExW(r.key, L"SlateVNC", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                          DWORD((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+bool darkTheme() {
+    DWORD value = 0, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, keyPath, L"Dark", RRF_RT_REG_DWORD, nullptr, &value, &size) ==
+        ERROR_SUCCESS)
+        return value != 0;
+    return RegGetValueW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS &&
+           !value;
+}
+void setDark(bool dark) {
+    Registry r(keyPath);
+    DWORD v = dark;
+    if (r.key) RegSetValueExW(r.key, L"Dark", 0, REG_DWORD, reinterpret_cast<BYTE*>(&v), sizeof(v));
+}
+
+// Write the whole profile as one per-user DPAPI blob to avoid partially updated settings.
+bool save(const Preferences& p) {
+    Registry r(keyPath);
+    if (!r.key || !p.settings.password.valid()) return false;
+    Text plain = L"1\n" + widen(p.settings.address) + L"\n" + std::to_wstring(p.settings.port) + L"\n" +
+                 std::to_wstring(p.fps) + L"\n" + (p.acceleration ? L"1" : L"0") +
+                 (p.settings.viewOnly ? L"1" : L"0") + (p.settings.clipboard ? L"1\n" : L"0\n");
+    for (auto& id : p.selected)
+        plain += id + L"\n";
+    plain.reserve(plain.size() + 8);
+    for (Byte b : p.settings.password.value)
+        plain.push_back(b);
+    DATA_BLOB data{DWORD(plain.size() * 2), reinterpret_cast<BYTE*>(plain.data())};
+    Secret secret;
+    bool encrypted = CryptProtectData(&data, L"Slate VNC", nullptr, nullptr, nullptr,
+                                      CRYPTPROTECT_UI_FORBIDDEN, &secret.blob);
+    SecureZeroMemory(data.pbData, data.cbData);
+    return encrypted && RegSetValueExW(r.key, L"Profile", 0, REG_BINARY, secret.blob.pbData,
+                                       secret.blob.cbData) == ERROR_SUCCESS;
+}
+bool load(Preferences& target) {
+    Bytes raw(65536);
+    DWORD size = DWORD(raw.size());
+    if (RegGetValueW(HKEY_CURRENT_USER, keyPath, L"Profile", RRF_RT_REG_BINARY, nullptr, raw.data(), &size) !=
+        ERROR_SUCCESS)
+        return false;
+    DATA_BLOB data{size, raw.data()};
+    Secret s;
+    if (!CryptUnprotectData(&data, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &s.blob) ||
+        s.blob.cbData % 2)
+        return false;
+    std::wstring_view rest(reinterpret_cast<wchar_t*>(s.blob.pbData), s.blob.cbData / 2);
+    auto line = [&] {
+        auto i = rest.find(L'\n');
+        if (i == rest.npos) throw std::invalid_argument("Missing field");
+        Text result(rest.substr(0, i));
+        rest.remove_prefix(i + 1);
+        return result;
+    };
+    try {
+        Preferences p;
+        if (line() != L"1") return false;
+        Text addr = line();
+        p.settings.address.assign(addr.begin(), addr.end());
+        p.settings.port = std::stoi(line());
+        p.fps = std::stoi(line());
+        if (p.fps != 30 && p.fps != 60 && p.fps != 90 && p.fps != 120 && p.fps != 144) return false;
+        auto flags = line();
+        if (flags.size() != 3 || flags.find_first_not_of(L"01") != Text::npos) return false;
+        p.acceleration = flags[0] == '1';
+        p.settings.viewOnly = flags[1] == '1';
+        p.settings.clipboard = flags[2] == '1';
+        while (rest.size() > 8) {
+            auto id = line();
+            if (id.empty()) return false;
+            p.selected.insert(id);
+        }
+        if (rest.size() != 8) return false;
+        for (int i = 0; i < 8; ++i)
+            p.settings.password.value[i] = Byte(rest[i]);
+        if (!p.settings.password.valid()) return false;
+        target = p;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+std::vector<std::string> addresses() {
+    std::vector<std::string> ip = {"127.0.0.1", "::1", "0.0.0.0", "::"};
+    ULONG len = 16384;
+    Bytes buf(len);
+    for (int tries = 0; tries < 3; ++tries) {
+        auto list = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        ULONG rc = GetAdaptersAddresses(
+            AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, nullptr,
+            list, &len);
+        if (rc == ERROR_BUFFER_OVERFLOW) {
+            buf.resize(len);
+            continue;
+        }
+        if (rc != NO_ERROR) break;
+        for (auto a = list; a; a = a->Next)
+            if (a->OperStatus == IfOperStatusUp) {
+                for (auto u = a->FirstUnicastAddress; u; u = u->Next) {
+                    auto p = u->Address.lpSockaddr;
+                    auto v6 = reinterpret_cast<sockaddr_in6*>(p);
+                    if (p->sa_family == AF_INET6 && v6->sin6_scope_id) continue;
+                    char name[INET6_ADDRSTRLEN]{};
+                    void* v = p->sa_family == AF_INET ? (void*)&reinterpret_cast<sockaddr_in*>(p)->sin_addr
+                                                      : (void*)&v6->sin6_addr;
+                    if (inet_ntop(p->sa_family, v, name, sizeof(name)) &&
+                        std::find(ip.begin(), ip.end(), name) == ip.end())
+                        ip.emplace_back(name);
+                }
+            }
+        break;
+    }
+    return ip;
+}
+
+std::vector<Display> displays() {
+    std::vector<Display> list;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR mon, HDC, LPRECT, LPARAM ctx) -> BOOL {
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            if (!GetMonitorInfoW(mon, &info)) return TRUE;
+            auto r = info.rcMonitor;
+            Display d;
+            d.device = info.szDevice;
+            d.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            d.bounds = {int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)};
+            // A cloned desktop is a single view. Remember the entire set of targets.
+            std::set<Text> ids;
+            for (DWORD i = 0;; ++i) {
+                DISPLAY_DEVICEW dd{};
+                dd.cb = sizeof(dd);
+                if (!EnumDisplayDevicesW(info.szDevice, i, &dd, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+                if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) && *dd.DeviceID) {
+                    ids.insert(dd.DeviceID);
+                    if (d.name.empty()) d.name = dd.DeviceString;
+                }
+            }
+            for (const auto& id : ids)
+                d.id += id + L"|";
+            if (d.name.empty()) d.name = L"Display";
+            reinterpret_cast<std::vector<Display>*>(ctx)->push_back(std::move(d));
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&list));
+    std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.device < b.device; });
+    // Resolve the friendly EDID name using the source's GDI device name.
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np && nm) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) ==
+            ERROR_SUCCESS)
+            for (unsigned i = 0; i < np; ++i) {
+                auto& p = paths[i];
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+                source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                                 p.sourceInfo.adapterId, p.sourceInfo.id};
+                DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+                target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target),
+                                 p.targetInfo.adapterId, p.targetInfo.id};
+                if (!DisplayConfigGetDeviceInfo(&source.header) &&
+                    !DisplayConfigGetDeviceInfo(&target.header))
+                    for (auto& d : list)
+                        if (d.device == source.viewGdiDeviceName) {
+                            if (*target.monitorFriendlyDeviceName) d.name = target.monitorFriendlyDeviceName;
+                            if (d.id.empty() && *target.monitorDevicePath) d.id = target.monitorDevicePath;
+                        }
+            }
+    }
+    return list;
+}
+void setText(HWND owner, const Text& value) {
+    if (!OpenClipboard(owner)) return;
+    size_t size = (value.size() + 1) * sizeof(wchar_t);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (data) {
+        if (auto p = GlobalLock(data)) {
+            std::memcpy(p, value.c_str(), size);
+            GlobalUnlock(data);
+            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) data = nullptr;
+        }
+        if (data) GlobalFree(data);
+    }
+    CloseClipboard();
+}
+std::optional<std::string> clipboardText(HWND owner) {
+    if (GetClipboardOwner() == owner || !IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(owner))
+        return {};
+    std::optional<std::string> result;
+    auto data = GetClipboardData(CF_UNICODETEXT);
+    if (data && GlobalSize(data) <= 2 * (1024 * 1024 + 1)) {
+        auto p = static_cast<const wchar_t*>(GlobalLock(data));
+        if (p) {
+            std::string out;
+            for (size_t i = 0; i < GlobalSize(data) / 2 && p[i]; ++i)
+                if (p[i] != '\r') out.push_back(p[i] > 255 ? '?' : char(p[i]));
+            result = std::move(out);
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+
+namespace {
+WORD virtualKey(std::uint32_t sym) {
+    if (sym >= 0xffbe && sym <= 0xffd5) return WORD(VK_F1 + sym - 0xffbe);
+    if (sym >= 0xffb0 && sym <= 0xffb9) return WORD(VK_NUMPAD0 + sym - 0xffb0);
+    switch (sym) {
+    case 0xff08:
+        return VK_BACK;
+    case 0xff09:
+    case 0xfe20:
+        return VK_TAB;
+    case 0xff0d:
+    case 0xff8d:
+        return VK_RETURN;
+    case 0xff13:
+        return VK_PAUSE;
+    case 0xff14:
+        return VK_SCROLL;
+    case 0xff1b:
+        return VK_ESCAPE;
+    case 0xff50:
+    case 0xff95:
+        return VK_HOME;
+    case 0xff51:
+    case 0xff96:
+        return VK_LEFT;
+    case 0xff52:
+    case 0xff97:
+        return VK_UP;
+    case 0xff53:
+    case 0xff98:
+        return VK_RIGHT;
+    case 0xff54:
+    case 0xff99:
+        return VK_DOWN;
+    case 0xff55:
+    case 0xff9a:
+        return VK_PRIOR;
+    case 0xff56:
+    case 0xff9b:
+        return VK_NEXT;
+    case 0xff57:
+    case 0xff9c:
+        return VK_END;
+    case 0xff61:
+        return VK_SNAPSHOT;
+    case 0xff63:
+    case 0xff9e:
+        return VK_INSERT;
+    case 0xff67:
+        return VK_APPS;
+    case 0xff7f:
+        return VK_NUMLOCK;
+    case 0xffaa:
+        return VK_MULTIPLY;
+    case 0xffab:
+        return VK_ADD;
+    case 0xffad:
+        return VK_SUBTRACT;
+    case 0xffae:
+        return VK_DECIMAL;
+    case 0xffaf:
+        return VK_DIVIDE;
+    case 0xffe1:
+        return VK_LSHIFT;
+    case 0xffe2:
+        return VK_RSHIFT;
+    case 0xffe3:
+        return VK_LCONTROL;
+    case 0xffe4:
+        return VK_RCONTROL;
+    case 0xffe5:
+        return VK_CAPITAL;
+    case 0xffe7:
+    case 0xffeb:
+        return VK_LWIN;
+    case 0xffe8:
+    case 0xffec:
+        return VK_RWIN;
+    case 0xffe9:
+        return VK_LMENU;
+    case 0xfe03:
+    case 0xffea:
+        return VK_RMENU;
+    case 0xffff:
+    case 0xff9f:
+        return VK_DELETE;
+    default:
+        return 0;
+    }
+}
+void injectKey(WORD vk, bool down, bool keypad = false) {
+    INPUT i{};
+    i.type = INPUT_KEYBOARD;
+    i.ki.wVk = vk;
+    i.ki.wScan = WORD(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    bool ext = keypad || (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_RCONTROL || vk == VK_RMENU ||
+               vk == VK_INSERT || vk == VK_DELETE || vk == VK_DIVIDE || vk == VK_LWIN || vk == VK_RWIN ||
+               vk == VK_APPS;
+    i.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (ext ? KEYEVENTF_EXTENDEDKEY : 0);
+    SendInput(1, &i, sizeof(i));
+}
+void unicode(std::uint32_t ch) {
+    if (ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff) || ch < 32) return;
+    INPUT input[4]{};
+    int count = 0;
+    auto add = [&](WORD w) {
+        for (int n = 0; n < 2; ++n) {
+            auto& i = input[count++];
+            i.type = INPUT_KEYBOARD;
+            i.ki.wScan = w;
+            i.ki.dwFlags = KEYEVENTF_UNICODE | (n ? KEYEVENTF_KEYUP : 0);
+        }
+    };
+    if (ch <= 0xffff)
+        add(WORD(ch));
+    else {
+        ch -= 0x10000;
+        add(WORD(0xd800 + (ch >> 10)));
+        add(WORD(0xdc00 + (ch & 1023)));
+    }
+    SendInput(count, input, sizeof(INPUT));
+}
+void buttonsChanged(Byte before, Byte after) {
+    constexpr DWORD down[] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_RIGHTDOWN};
+    constexpr DWORD up[] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP};
+    for (int b = 0; b < 7; ++b) {
+        int mask = 1 << b;
+        if (!((before ^ after) & mask)) continue;
+        INPUT i{};
+        i.type = INPUT_MOUSE;
+        if (b < 3)
+            i.mi.dwFlags = (after & mask) ? down[b] : up[b];
+        else if (after & mask) {
+            i.mi.dwFlags = b < 5 ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;
+            i.mi.mouseData = (b == 3 || b == 6) ? WHEEL_DELTA : DWORD(-WHEEL_DELTA);
+        } else
+            continue;
+        SendInput(1, &i, sizeof(i));
+    }
+}
+} // namespace
+void Input::key(ClientId id, bool down, std::uint32_t sym) {
+    std::lock_guard lock(guard);
+    auto& held = clients[id].down;
+    if (!down) {
+        auto p = held.find(sym);
+        if (p != held.end()) {
+            injectKey(p->second, false, sym == 0xff8d);
+            held.erase(p);
+        }
+        return;
+    }
+    WORD vk = virtualKey(sym);
+    if (!vk) {
+        auto c = (sym & 0xff000000) == 0x01000000 ? sym & 0xffffff : sym <= 255 ? sym : 0;
+        if (!c) return;
+        bool shortcut = false, shift = false;
+        for (auto [unused, k] : held) {
+            shortcut |= k == VK_LCONTROL || k == VK_RCONTROL || k == VK_LMENU || k == VK_RMENU ||
+                        k == VK_LWIN || k == VK_RWIN;
+            shift |= k == VK_LSHIFT || k == VK_RSHIFT;
+        }
+        SHORT key = c < 65536 ? VkKeyScanExW(wchar_t(c), GetKeyboardLayout(GetWindowThreadProcessId(
+                                                             GetForegroundWindow(), nullptr)))
+                              : -1;
+        if (key == -1 || (!shortcut && (HIBYTE(key) != int(shift) || (GetKeyState(VK_CAPITAL) & 1)))) {
+            unicode(c);
+            return;
+        }
+        vk = LOBYTE(key);
+    }
+    if (held.size() >= 256 && !held.count(sym)) return;
+    held[sym] = vk;
+    injectKey(vk, true, sym == 0xff8d);
+}
+void Input::pointer(ClientId id, Byte buttons, int x, int y) {
+    std::lock_guard lock(guard);
+    auto& old = clients[id].buttons;
+    if (SetCursorPos(x, y)) {
+        buttonsChanged(old, buttons);
+        old = buttons;
+    }
+}
+void Input::release(ClientId id) {
+    std::lock_guard lock(guard);
+    auto it = clients.find(id);
+    if (it == clients.end()) return;
+    for (auto [sym, k] : it->second.down)
+        injectKey(k, false, sym == 0xff8d);
+    buttonsChanged(it->second.buttons, 0);
+    clients.erase(it);
+}
+void Input::clear() {
+    std::lock_guard lock(guard);
+    for (auto& item : clients) {
+        for (auto [sym, k] : item.second.down)
+            injectKey(k, false, sym == 0xff8d);
+        buttonsChanged(item.second.buttons, 0);
+    }
+    clients.clear();
+}
+} // namespace slate

@@ -1,0 +1,684 @@
+#include "server.hpp"
+#include "encoding.hpp"
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace slate {
+using namespace std::chrono_literals;
+namespace {
+using Clock = std::chrono::steady_clock;
+#ifdef _WIN32
+using Socket = SOCKET;
+constexpr Socket invalid = INVALID_SOCKET;
+using Len = int;
+void closeSocket(Socket s) {
+    closesocket(s);
+}
+#else
+using Socket = int;
+constexpr Socket invalid = -1;
+using Len = socklen_t;
+void closeSocket(Socket s) {
+    close(s);
+}
+#endif
+void option(Socket s, int level, int key, int value) {
+    setsockopt(s, level, key, reinterpret_cast<const char*>(&value), sizeof(value));
+}
+void timeout(Socket s, int key, int seconds) {
+#ifdef _WIN32
+    option(s, SOL_SOCKET, key, seconds * 1000);
+#else
+    timeval t{seconds, 0};
+    setsockopt(s, SOL_SOCKET, key, &t, sizeof(t));
+#endif
+}
+struct Closed {};
+struct Wire {
+    Socket socket;
+    Clock::time_point deadline = Clock::now() + 12s;
+    std::atomic<std::uint64_t>& sent;
+    void read(void* output, size_t n) {
+        char* p = static_cast<char*>(output);
+        while (n) {
+            if (Clock::now() > deadline) throw Closed{};
+            int got = recv(socket, p, int(n), 0);
+            if (got <= 0) throw Closed{};
+            p += got;
+            n -= got;
+        }
+    }
+    Byte u8() {
+        Byte b;
+        read(&b, 1);
+        return b;
+    }
+    unsigned u16() {
+        Byte b[2];
+        read(b, 2);
+        return (b[0] << 8) | b[1];
+    }
+    std::uint32_t u32() {
+        auto hi = u16();
+        return (hi << 16) | u16();
+    }
+    void skip(size_t n) {
+        Byte scratch[512];
+        while (n) {
+            auto m = std::min(n, sizeof(scratch));
+            read(scratch, m);
+            n -= m;
+        }
+    }
+    Rect area() { return {int(u16()), int(u16()), int(u16()), int(u16())}; }
+    void write(View v) {
+        while (!v.empty()) {
+#ifdef _WIN32
+            int flags = 0;
+#else
+            int flags = MSG_NOSIGNAL;
+#endif
+            int n = send(socket, reinterpret_cast<const char*>(v.data()), int(v.size()), flags);
+            if (n <= 0) throw Closed{};
+            sent.fetch_add(n, std::memory_order_relaxed);
+            v = v.subspan(n);
+        }
+    }
+};
+struct Command {
+    int type{};
+    Format format;
+    std::vector<int> encodings;
+    Rect area;
+    std::uint32_t flags{};
+    Bytes payload;
+};
+struct Options {
+    int encoding = Raw;
+    bool cursor = false, position = false, resize = false, extended = false, continuous = false,
+         fence = false;
+    void set(const std::vector<int>& enc) {
+        auto has = [&](int e) { return std::find(enc.begin(), enc.end(), e) != enc.end(); };
+        auto best = std::find_if(enc.begin(), enc.end(), supported);
+        encoding = best == enc.end() ? Raw : *best;
+        cursor = has(RichCursor);
+        position = cursor && has(PointerPos);
+        resize = has(DesktopSize);
+        extended = has(ExtendedSize);
+        continuous = has(Continuous);
+        fence = has(Fence);
+    }
+};
+Packet sizePacket(Rect screen, bool extended, bool denied = false) {
+    Packet p;
+    p.update(1);
+    p.rect({int(denied), int(denied), screen.w, screen.h}, extended ? ExtendedSize : DesktopSize);
+    if (extended) {
+        p.u32(1u << 24); // one logical screen
+        p.u32(0);
+        p.u32(0);
+        p.u16(screen.w);
+        p.u16(screen.h);
+        p.u32(0);
+    }
+    return p;
+}
+Packet fencePacket(std::uint32_t flags, View payload) {
+    Packet p;
+    p.u32(248u << 24);
+    p.u32(flags);
+    p.u8(unsigned(payload.size()));
+    p.append(payload);
+    return p;
+}
+constexpr unsigned maxClipboard = 1024 * 1024;
+} // namespace
+
+struct Server::Impl {
+    Events& events;
+    Settings config;
+    Socket listener = invalid;
+    std::thread acceptor;
+    std::atomic<bool> closing{true};
+    std::atomic<unsigned> viewers{};
+    std::atomic<std::uint64_t> bytes{}, updates{};
+    std::mutex state, peersLock;
+    std::condition_variable wake;
+    Layout layout;
+    std::uint64_t epoch{}, clipSerial{};
+    std::shared_ptr<const Frame> frame;
+    std::string clip;
+    struct Peer {
+        Socket socket;
+        ClientId id;
+        std::string name;
+        std::thread thread;
+        std::atomic<bool> done{}, active{}, cancel{};
+        std::atomic<std::uint64_t> shown{};
+        std::deque<Command> queue;
+        void end() {
+            if (!cancel.exchange(true)) shutdown(socket, 2);
+        }
+        ~Peer() {
+            if (thread.joinable()) thread.join();
+            closeSocket(socket);
+        }
+    };
+    ClientId next = 0;
+    std::vector<std::unique_ptr<Peer>> peers;
+    std::map<std::string, std::deque<Clock::time_point>> attempts;
+    explicit Impl(Events& e) : events(e) {
+#ifdef _WIN32
+        WSADATA w{};
+        if (WSAStartup(MAKEWORD(2, 2), &w)) throw std::runtime_error("Winsock unavailable");
+#endif
+    }
+    ~Impl() {
+        stop();
+#ifdef _WIN32
+        WSACleanup();
+#endif
+    }
+    void drop(Peer* except = nullptr) {
+        std::lock_guard lock(peersLock);
+        for (auto& p : peers)
+            if (p.get() != except) p->end();
+        wake.notify_all();
+    }
+    void stop() {
+        closing = true;
+        if (acceptor.joinable()) acceptor.join();
+        if (listener != invalid) {
+            closeSocket(listener);
+            listener = invalid;
+        }
+        drop();
+        std::vector<std::unique_ptr<Peer>> old;
+        {
+            std::lock_guard lock(peersLock);
+            old.swap(peers);
+        }
+        old.clear();
+        config = Settings{};
+        std::lock_guard lock(state);
+        frame.reset();
+        clip.clear();
+    }
+    void start(const Settings& s) {
+        if (!closing) throw std::runtime_error("Server already running");
+        if (!s.password.valid()) throw std::runtime_error("Set an eight-character VNC password");
+        if (s.port < 1 || s.port > 65535) throw std::runtime_error("Port must be 1 to 65535");
+        sockaddr_storage addr{};
+        int family = s.address.find(':') == std::string::npos ? AF_INET : AF_INET6;
+        addr.ss_family = static_cast<unsigned short>(family);
+        auto& v4 = reinterpret_cast<sockaddr_in&>(addr);
+        auto& v6 = reinterpret_cast<sockaddr_in6&>(addr);
+        if (family == AF_INET)
+            v4.sin_port = htons(static_cast<unsigned short>(s.port));
+        else
+            v6.sin6_port = htons(static_cast<unsigned short>(s.port));
+        if (inet_pton(family, s.address.c_str(),
+                      family == AF_INET ? (void*)&v4.sin_addr : (void*)&v6.sin6_addr) != 1)
+            throw std::runtime_error("Enter an IPv4 or IPv6 address");
+        config = s;
+        listener = socket(family, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == invalid) throw std::runtime_error("Cannot create TCP listener");
+#ifdef _WIN32
+        option(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+        option(listener, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+        if (family == AF_INET6) option(listener, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+        if (bind(listener, reinterpret_cast<sockaddr*>(&addr), family == AF_INET ? sizeof(v4) : sizeof(v6)) ||
+            listen(listener, 8)) {
+            stop();
+            throw BindError("Address or port unavailable. Check your adapter or retry shortly.");
+        }
+        bytes = 0;
+        updates = 0;
+        closing = false;
+        try {
+            acceptor = std::thread([this] { acceptLoop(); });
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+    void acceptLoop() {
+        while (!closing) {
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(listener, &set);
+            timeval timeoutVal{0, 100000};
+            int ready = select(int(listener) + 1, &set, nullptr, nullptr, &timeoutVal);
+            if (closing) return;
+            std::lock_guard lock(peersLock);
+            std::erase_if(peers, [](auto& p) { return p->done.load(); });
+            if (ready <= 0) continue;
+            sockaddr_storage addr{};
+            Len len = sizeof(addr);
+            Socket s = accept(listener, reinterpret_cast<sockaddr*>(&addr), &len);
+            if (s == invalid) continue;
+            char host[INET6_ADDRSTRLEN]{};
+            const void* ip = addr.ss_family == AF_INET
+                                 ? (void*)&reinterpret_cast<sockaddr_in*>(&addr)->sin_addr
+                                 : (void*)&reinterpret_cast<sockaddr_in6*>(&addr)->sin6_addr;
+            inet_ntop(addr.ss_family, ip, host, sizeof(host));
+            bool allow = peers.size() < 6;
+            {
+                std::lock_guard guard(state);
+                auto now = Clock::now();
+                std::erase_if(attempts,
+                              [now](auto& it) { return it.second.empty() || it.second.back() + 60s < now; });
+                allow = allow && layout.valid() && (attempts.size() < 1024 || attempts.count(host));
+                if (allow) {
+                    auto& q = attempts[host];
+                    while (!q.empty() && q.front() + 60s < now)
+                        q.pop_front();
+                    if (q.size() >= 5)
+                        allow = false;
+                    else
+                        q.push_back(now);
+                }
+            }
+            if (!allow) {
+                closeSocket(s);
+                continue;
+            }
+            option(s, IPPROTO_TCP, TCP_NODELAY, 1);
+            option(s, SOL_SOCKET, SO_KEEPALIVE, 1);
+            option(s, SOL_SOCKET, SO_SNDBUF, 256 * 1024);
+            timeout(s, SO_SNDTIMEO, 8);
+            timeout(s, SO_RCVTIMEO, 12);
+            auto& p = *peers.emplace_back(std::make_unique<Peer>());
+            p.id = ++next;
+            p.name = host;
+            p.socket = s;
+            try {
+                p.thread = std::thread([this, &p] { session(p); });
+            } catch (...) {
+                peers.pop_back();
+            }
+        }
+    }
+    Rect handshake(Peer& peer, Wire& wire) {
+        constexpr char version[] = "RFB 003.008\n";
+        wire.write({reinterpret_cast<const Byte*>(version), 12});
+        char data[12];
+        wire.read(data, 12);
+        if (std::memcmp(data, "RFB 003.", 8) || data[11] != '\n' ||
+            !std::all_of(data + 8, data + 11, [](char c) { return c >= '0' && c <= '9'; }))
+            throw Closed{};
+        int minor = 100 * (data[8] - '0') + 10 * (data[9] - '0') + data[10] - '0';
+        if (minor < 3) throw Closed{};
+        Packet p;
+        if (minor >= 7) {
+            p.u8(1);
+            p.u8(2);
+            wire.write(p);
+            if (wire.u8() != 2) throw Closed{};
+        } else {
+            p.u32(2);
+            wire.write(p);
+        }
+        Block nonce = challenge(), received{};
+        wire.write(nonce);
+        wire.read(received.data(), received.size());
+        p.clear();
+        if (!matches(response(nonce, config.password), received)) {
+            p.u32(1);
+            if (minor >= 8) p.text("Authentication failed");
+            wire.write(p);
+            events.log("Authentication failed from " + peer.name);
+            throw Closed{};
+        }
+        p.u32(0);
+        wire.write(p);
+        bool shared = wire.u8() != 0;
+        Rect screen;
+        {
+            std::lock_guard guard(state);
+            if (!layout.valid()) throw Closed{};
+            attempts.erase(peer.name);
+            screen = layout.screen();
+        }
+        if (!shared) drop(&peer);
+        p.clear();
+        p.u16(screen.w);
+        p.u16(screen.h);
+        Format{}.describe(p);
+        p.text("Slate VNC");
+        wire.write(p);
+        timeout(peer.socket, SO_RCVTIMEO, 0);
+        wire.deadline = Clock::time_point::max();
+        return screen;
+    }
+
+    void session(Peer& peer) {
+        Wire wire{peer.socket, Clock::now() + 12s, bytes};
+        std::thread writer;
+        try {
+            Rect screen = handshake(peer, wire);
+            peer.active = true;
+            ++viewers;
+            events.connected();
+            events.log("Connected from " + peer.name + (config.viewOnly ? " (view only)" : " (interactive)"));
+            writer = std::thread([&, screen] {
+                try {
+                    writeLoop(peer, wire, screen);
+                } catch (const Closed&) {
+                } catch (const std::exception&) {
+                    events.log("Could not encode the desktop");
+                }
+                peer.end();
+                wake.notify_all();
+            });
+            while (!peer.cancel)
+                receive(peer, wire);
+        } catch (const Closed&) {
+        } catch (const std::exception& e) {
+            events.log(e.what());
+        }
+        peer.end();
+        wake.notify_all();
+        if (peer.active) events.release(peer.id);
+        if (writer.joinable()) writer.join();
+        if (peer.active) {
+            --viewers;
+            events.log("Disconnected from " + peer.name);
+        }
+        peer.done = true;
+    }
+
+    void receive(Peer& peer, Wire& w) {
+        Command c;
+        c.type = w.u8();
+        switch (c.type) {
+        case 0: {
+            w.skip(3);
+            Format& f = c.format;
+            f.bits = w.u8();
+            f.depth = w.u8();
+            f.big = w.u8() != 0;
+            f.color = w.u8() != 0;
+            f.red = w.u16();
+            f.green = w.u16();
+            f.blue = w.u16();
+            f.rs = w.u8();
+            f.gs = w.u8();
+            f.bs = w.u8();
+            w.skip(3);
+            if (!f.valid()) throw Closed{};
+            break;
+        }
+        case 1:
+            w.skip(3);
+            w.skip(w.u16() * 6);
+            return;
+        case 2: {
+            w.skip(1);
+            unsigned n = w.u16();
+            if (n > 2048) throw Closed{};
+            while (n--)
+                c.encodings.push_back(static_cast<std::int32_t>(w.u32()));
+            break;
+        }
+        case 3:
+        case 150:
+            c.flags = w.u8();
+            c.area = w.area();
+            break;
+        case 4: {
+            bool pressed = w.u8() != 0;
+            w.skip(2);
+            auto sym = w.u32();
+            if (!config.viewOnly && !peer.cancel) {
+                std::lock_guard guard(state);
+                if (peer.shown == epoch && layout.valid()) events.key(peer.id, pressed, sym);
+            }
+            return;
+        }
+        case 5: {
+            auto buttons = w.u8();
+            int x = int(w.u16()), y = int(w.u16());
+            if (!config.viewOnly && !peer.cancel) {
+                std::lock_guard guard(state);
+                x += layout.bounds.x;
+                y += layout.bounds.y;
+                if (peer.shown == epoch && layout.allows(x, y))
+                    events.pointer(peer.id, buttons, x, y);
+                else
+                    events.release(peer.id);
+            }
+            return;
+        }
+        case 6: {
+            w.skip(3);
+            unsigned len = w.u32();
+            if (len > maxClipboard) throw Closed{};
+            if (!config.clipboard || config.viewOnly) {
+                w.skip(len);
+                return;
+            }
+            std::string text(len, 0);
+            w.read(text.data(), len);
+            if (!peer.cancel) events.paste(std::move(text));
+            return;
+        }
+        case 248:
+            w.skip(3);
+            c.flags = w.u32();
+            c.payload.resize(w.u8());
+            if (c.payload.size() > 64) throw Closed{};
+            w.read(c.payload.data(), c.payload.size());
+            break;
+        case 251: {
+            w.skip(5);
+            unsigned n = w.u8();
+            w.skip(1 + n * 16);
+            break;
+        }
+        default:
+            throw Closed{};
+        }
+        {
+            std::lock_guard guard(state);
+            if (peer.queue.size() >= 256) throw Closed{};
+            peer.queue.push_back(std::move(c));
+        }
+        wake.notify_all();
+    }
+    void writeLoop(Peer& peer, Wire& wire, Rect screen) {
+        Options options;
+        Encoder encoder;
+        Damage damage;
+        Format format;
+        bool requested = false, full = false, stream = false, refreshCursor = false;
+        bool announcedStream = false, announcedFence = false;
+        Rect region{}, continuousRegion{};
+        Packet deferred;
+        Cursor last;
+        std::uint64_t lastClip = 0;
+        {
+            std::lock_guard guard(state);
+            lastClip = clipSerial;
+        }
+        std::shared_ptr<const Frame> seen;
+        while (!peer.cancel) {
+            std::deque<Command> commands;
+            std::shared_ptr<const Frame> f;
+            std::string outgoing;
+            bool newClip = false;
+            {
+                std::unique_lock lock(state);
+                wake.wait_for(lock, 1s, [&] {
+                    return peer.cancel || !peer.queue.empty() ||
+                           (config.clipboard && clipSerial != lastClip) ||
+                           ((requested || stream) && frame && frame != seen);
+                });
+                if (peer.cancel) return;
+                commands.swap(peer.queue);
+                f = frame;
+                if (config.clipboard && lastClip != clipSerial) {
+                    outgoing = clip;
+                    lastClip = clipSerial;
+                    newClip = true;
+                }
+            }
+            if (newClip) {
+                Packet p;
+                p.u32(3u << 24);
+                p.text(outgoing);
+                wire.write(p);
+            }
+            for (auto& c : commands) {
+                if (!deferred.empty()) {
+                    wire.write(deferred);
+                    deferred.clear();
+                }
+                switch (c.type) {
+                case 0:
+                    format = c.format;
+                    damage = {};
+                    refreshCursor = true;
+                    if (!format.color) {
+                        Packet p;
+                        format.palette(p);
+                        wire.write(p);
+                    }
+                    break;
+                case 2:
+                    options.set(c.encodings);
+                    refreshCursor = true;
+                    if (options.fence && !announcedFence) {
+                        wire.write(fencePacket(0x80000001u, {}));
+                        announcedFence = true;
+                    }
+                    if (options.continuous && !announcedStream) {
+                        wire.write(Bytes{150});
+                        announcedStream = true;
+                    }
+                    if (!options.continuous) stream = false;
+                    break;
+                case 3:
+                    if (stream && c.flags) break;
+                    region = requested ? unite(region, c.area) : c.area;
+                    requested = true;
+                    full = full || !c.flags;
+                    break;
+                case 150:
+                    if (options.continuous) {
+                        stream = c.flags != 0;
+                        continuousRegion = c.area;
+                        if (!stream) wire.write(Bytes{150});
+                    }
+                    break;
+                case 248:
+                    if (options.fence && (c.flags & 0x80000000u)) {
+                        auto p = fencePacket(c.flags & 7, c.payload);
+                        if (c.flags & 4)
+                            deferred = std::move(p);
+                        else
+                            wire.write(p);
+                    }
+                    break;
+                case 251:
+                    if (options.extended) wire.write(sizePacket(screen, true, true));
+                    break;
+                }
+            }
+            if (!f || (!requested && !stream) || (seen == f && commands.empty())) continue;
+            seen = f;
+            Rect next = f->layout.screen();
+            bool resized = next != screen;
+            if (resized && !options.resize && !options.extended) throw Closed{};
+            if (resized || (full && options.extended)) wire.write(sizePacket(next, options.extended));
+            if (resized) {
+                screen = next;
+                region = screen;
+                full = true;
+                if (stream) continuousRegion = screen;
+            }
+            Rect area =
+                intersect(screen, stream ? unite(continuousRegion, requested ? region : Rect{}) : region);
+            bool shape = options.cursor && (refreshCursor || full || f->cursor.shape != last.shape);
+            bool position = options.position && f->cursor.shape && (shape || last != f->cursor);
+            auto parts = damage.take(*f, area, full, !options.cursor);
+            if (!shape && !position && parts.empty() && !(requested && area.empty())) continue;
+            encoder.update(*f, parts, options.encoding, format, options.cursor, shape, position,
+                           [&](View packet) {
+                               if (peer.cancel) throw Closed{};
+                               wire.write(packet);
+                           });
+            ++updates;
+            peer.shown = f->epoch;
+            last = f->cursor;
+            refreshCursor = false;
+            requested = false;
+            full = false;
+            region = {};
+        }
+    }
+};
+
+Server::Server(Events& e) : impl(std::make_unique<Impl>(e)) {}
+Server::~Server() = default;
+void Server::start(const Settings& s) {
+    impl->start(s);
+}
+void Server::stop() {
+    impl->stop();
+}
+void Server::disconnect() {
+    impl->drop();
+}
+bool Server::running() const {
+    return !impl->closing;
+}
+Stats Server::stats() const {
+    return {impl->viewers.load(), impl->bytes.load(), impl->updates.load()};
+}
+void Server::layout(Layout l, std::uint64_t epoch, bool transient) {
+    bool unavailable = !l.valid();
+    {
+        std::lock_guard guard(impl->state);
+        impl->layout = std::move(l);
+        impl->epoch = epoch;
+        impl->frame.reset();
+    }
+    if (unavailable && !transient) impl->drop();
+    impl->wake.notify_all();
+}
+void Server::publish(std::shared_ptr<const Frame> frame) {
+    {
+        std::lock_guard guard(impl->state);
+        if (frame && (frame->epoch != impl->epoch || frame->layout != impl->layout)) return;
+        impl->frame = std::move(frame);
+    }
+    impl->wake.notify_all();
+}
+void Server::copy(std::string text) {
+    if (text.size() > maxClipboard || !impl->viewers) return;
+    {
+        std::lock_guard guard(impl->state);
+        impl->clip = std::move(text);
+        ++impl->clipSerial;
+    }
+    impl->wake.notify_all();
+}
+} // namespace slate

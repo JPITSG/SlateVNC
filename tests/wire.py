@@ -1,0 +1,270 @@
+"""RFB loopback tests. The only password in use belongs to the synthetic fixture."""
+import contextlib
+import socket
+import subprocess
+import sys
+import zlib
+from struct import pack, unpack
+from Crypto.Cipher import DES
+
+VERSION = b"RFB 003.008\n"
+KEY = bytes(int(f"{c:08b}"[::-1], 2) for c in b"Test123!")
+
+
+def read(sock, n):
+    result = bytearray()
+    while len(result) < n:
+        part = sock.recv(n - len(result))
+        assert part, ("unexpected EOF", n, len(result))
+        result.extend(part)
+    return bytes(result)
+
+
+def number(sock):
+    return unpack(">I", read(sock, 4))[0]
+
+
+@contextlib.contextmanager
+def fixture(*args):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([sys.argv[1], str(port), *args], stdin=-1, stdout=-1, text=True)
+
+    def signal(cmd):
+        proc.stdin.write(cmd + "\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "ok"
+
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        yield port, signal, proc.stdout
+    finally:
+        proc.stdin.close()
+        if proc.wait(timeout=5):
+            raise RuntimeError("fixture failed")
+
+
+def connect(port, minor=8, wrong=False, shared=True):
+    s = socket.create_connection(("127.0.0.1", port), timeout=4)
+    assert read(s, 12) == VERSION
+    s.sendall(b"RFB 003.00%d\n" % minor)
+    if minor >= 7:
+        assert read(s, 2) == b"\x01\x02"
+        s.sendall(b"\x02")
+    else:
+        assert number(s) == 2
+    answer = DES.new(KEY, DES.MODE_ECB).encrypt(read(s, 16))
+    s.sendall(bytes(16) if wrong else answer)
+    assert number(s) == int(wrong)
+    if wrong:
+        if minor == 8:
+            assert read(s, number(s)) == b"Authentication failed"
+        return s
+    s.sendall(bytes([shared]))
+    assert read(s, 4) == pack(">HH", 131, 75)
+    assert read(s, 16) == pack(">BBBBHHHBBBxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+    assert read(s, number(s)) == b"Slate VNC"
+    return s
+
+
+def enc(*ids):
+    return pack(">BxH", 2, len(ids)) + b"".join(pack(">i", e) for e in ids)
+
+
+def request(incremental=0, x=0, y=0, w=131, h=75):
+    return pack(">BBHHHH", 3, incremental, x, y, w, h)
+
+
+def header(s, count=1):
+    assert read(s, 4) == pack(">BxH", 0, count)
+    return unpack(">HHHHi", read(s, 12))
+
+
+def fence(flags, data=b""):
+    return pack(">BxxxIB", 248, flags, len(data)) + data
+
+
+def pixel(x, y):
+    return b"\x56\x34\x12" if x < 64 and y < 64 else bytes([x + y, y, x])
+
+
+def compact(s):
+    n = read(s, 1)[0]
+    if n & 128:
+        n = (n & 127) | (read(s, 1)[0] << 7)
+    if n & 16384:
+        n = (n & 16383) | (read(s, 1)[0] << 14)
+    return n
+
+
+def decode(s, encoding, stream, w, h):
+    if encoding == 0:
+        return read(s, w*h*4)
+    if encoding == 6:
+        return stream.decompress(read(s, number(s)))
+    if encoding == 7:
+        assert read(s, 1) == b"\0"
+        n = compact(s)
+        rgb = stream.decompress(read(s, n))
+        return b"".join(rgb[i:i+3][::-1]+b"\0" for i in range(0, len(rgb), 3))
+    if encoding == 16:
+        import io
+        buf = io.BytesIO(stream.decompress(read(s, number(s))))
+        take, side, size = buf.read, 64, 3
+    else:
+        take, side, size = lambda n: read(s, n), 16, 4
+    result = bytearray(w*h*4)
+    for y in range(0, h, side):
+        for x in range(0, w, side):
+            mode = take(1)[0]
+            flat = mode == (1 if encoding == 16 else 2)
+            assert flat or mode == int(encoding == 5)
+            if flat:
+                color = take(size)
+            for row in range(y, min(y+side, h)):
+                for col in range(x, min(x+side, w)):
+                    i = (row*w+col)*4
+                    result[i:i+size] = color if flat else take(size)
+    return result
+
+
+def test_protocol():
+    with fixture() as (port, signal, events):
+        for minor in (3, 7, 8):
+            with connect(port, minor, wrong=True) as s:
+                assert s.recv(1) == b""
+            with connect(port, minor) as s:
+                s.sendall(request())
+                assert header(s) == (0, 0, 131, 75, 0)
+                assert read(s, 131*75*4)[:4] == b"\x56\x34\x12\0"
+        expected = b"".join(pixel(x, y)+b"\0" for y in range(75) for x in range(131))
+        for encoding in (0, 5, 6, 7, 16):
+            with connect(port) as s:
+                stream = zlib.decompressobj()
+                s.sendall(enc(encoding))
+                for _ in range(2):
+                    s.sendall(request())
+                    assert header(s) == (0, 0, 131, 75, encoding)
+                    assert decode(s, encoding, stream, 131, 75) == expected
+        with connect(port) as s:
+            for big in (0, 1):
+                s.sendall(pack(">I4B3H3Bxxx", 0, 16, 16, big, 1, 31, 63, 31, 11, 5, 0) +
+                          request(0, 2, 3, 1, 1))
+                assert header(s) == (2, 3, 1, 1, 0)
+                assert read(s, 2) == pack(">H" if big else "<H", 0x11aa)
+            s.sendall(pack(">I4B12x", 0, 8, 8, 0, 0)+request(0, 1, 1, 1, 1))
+            assert read(s, 6) == bytes([1, 0, 0, 0, 1, 0])
+            assert read(s, 1536)[-6:] == b"\xff"*6
+            assert header(s) == (1, 1, 1, 1, 0)
+            assert read(s, 1) == b"\x05"
+            s.sendall(pack(">I4B3H3Bxxx", 0, 32, 24, 0, 1, 255, 255, 255, 250, 8, 0))
+            assert s.recv(1) == b""
+        with connect(port) as s:
+            s.sendall(enc(0, -223, -312, -313, -239, -232)+request())
+            assert read(s, 9) == fence(0x80000001)
+            assert read(s, 1) == bytes([150])
+            assert header(s, 2) == (0, 0, 0, 0, -239)
+            read(s, 12+len(expected))
+            s.sendall(fence(0x80000007, b"abc")+request(1))
+            assert read(s, 12) == fence(7, b"abc")
+            s.sendall(pack(">BBxxI", 4, 1, 65)+pack(">BBHH", 5, 1, 10, 11)+
+                      pack(">BxxxI", 6, 5)+b"hello")
+            assert events.readline().strip() == "key 1 65"
+            assert events.readline().strip() == "mouse 1 -40 31"
+            assert events.readline().strip() == "paste hello"
+            signal("copy")
+            assert read(s, 16) == pack(">BxxxI", 3, 8)+b"outbound"
+            signal("change")
+            assert header(s) == (64, 0, 64, 64, 0)
+            assert read(s, 64*64*4)[280:284] == b"\xff\xff\xff\0"
+            s.sendall(pack(">BBHHHH", 150, 1, 0, 0, 131, 75))
+            signal("cursor")
+            assert header(s, 2) == (1, 0, 2, 1, -239)
+            assert read(s, 9) == b"\x44\xbb\x22"+bytes(5)+b"\x80"
+            assert read(s, 12) == pack(">HHHHi", 33, 55, 0, 0, -232)
+            signal("resize")
+            assert header(s) == (0, 0, 90, 65, -223)
+            assert header(s, 2) == (0, 0, 0, 0, -239)
+            read(s, 12+90*65*4)
+            signal("suspend")
+            assert s.recv(1) == b""
+    with fixture("view-only") as (port, signal, events):
+        with connect(port) as s:
+            s.sendall(enc(0, -308)+request())
+            assert header(s) == (0, 0, 131, 75, -308)
+            read(s, 20)
+            assert header(s) == (0, 0, 131, 75, 0)
+            read(s, 131*75*4)
+            s.sendall(pack(">BBxxI", 4, 1, 65)+pack(">BBHH", 5, 1, 4, 5)+
+                      pack(">BxxxI", 6, 4)+b"test"+pack(">BxHHBx", 251, 5, 5, 0))
+            assert header(s) == (1, 1, 131, 75, -308)
+            read(s, 20)
+            with connect(port, shared=False) as other:
+                assert s.recv(1) == b""
+                signal("disconnect")
+                assert other.recv(1) == b""
+    with fixture() as (port, signal, _):
+        with connect(port) as s:
+            signal("large")
+            streams = [zlib.decompressobj() for _ in range(4)]
+            s.sendall(enc(7, -223))
+            for iteration in range(2):
+                s.sendall(request(0, 0, 0, 3840, 2160))
+                if not iteration:
+                    assert header(s) == (0, 0, 3840, 2160, -223)
+                assert read(s, 2) == b"\0\0"
+                n = unpack(">H", read(s, 2))[0]
+                seen = 0
+                for _ in range(n):
+                    x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
+                    assert kind == 7 and 0 < w <= 2048 and 0 < h <= 2160
+                    control = read(s, 1)[0]
+                    assert control in (0, 16, 32, 48)
+                    data = streams[control >> 4].decompress(read(s, compact(s)))
+                    assert len(data) == w*h*3
+                    for i, j in [(0, 0), (w//2, h//2), (w-1, h-1)]:
+                        p = 3*(j*w+i)
+                        r, g = x+i, y+j
+                        expected = b"\x12\x34\x56" if r < 64 and g < 64 else bytes([r&255, g&255, (r+g)&255])
+                        assert data[p:p+3] == expected
+                    seen += w*h
+                assert seen == 3840*2160
+    with fixture() as (port, signal, _):
+        with connect(port) as s:
+            s.sendall(enc(0, -223)+request())
+            assert header(s) == (0, 0, 131, 75, 0)
+            read(s, 131*75*4)
+            signal("large")
+            s.sendall(request())
+            assert header(s) == (0, 0, 3840, 2160, -223)
+            # A stalled reader must never block local disconnect or shutdown.
+            read(s, 16)
+            signal("disconnect")
+    with fixture() as (port, _, _events):
+        # The server never accepts security type None.
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+            assert read(s, 12) == VERSION
+            s.sendall(VERSION)
+            assert read(s, 2) == bytes([1, 2])
+            s.sendall(b"\x01")
+            assert s.recv(1) == b""
+        with connect(port) as first, connect(port) as second:
+            first.sendall(request(0, 0, 0, 2, 1))
+            second.sendall(enc(7) + request(0, 0, 0, 2, 1))
+            assert header(second) == (0, 0, 2, 1, 7)
+            assert read(second, 4) == b"\x80\x12\x34\x56"
+            assert header(first) == (0, 0, 2, 1, 0)
+            assert read(first, 8) == b"\x56\x34\x12\x00" * 2
+            first.sendall(pack(">BxxxI", 6, 1024*1024+1))
+            assert first.recv(1) == b""
+        for attempt in range(5):
+            with connect(port, wrong=True) as s:
+                assert s.recv(1) == b""
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as blocked:
+            assert blocked.recv(1) == b""
+    print("RFB loopback checks passed")
+
+
+if __name__ == "__main__":
+    test_protocol()

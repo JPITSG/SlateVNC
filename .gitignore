@@ -1,0 +1,9 @@
+/AGENTS.md
+/CLAUDE.md
+/build*/
+/dist/
+/out/
+/.vs/
+*.user
+*.log
+__pycache__/

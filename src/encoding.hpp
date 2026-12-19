@@ -1,0 +1,86 @@
+#pragma once
+#include "frame.hpp"
+#include <functional>
+#include <span>
+#include <zlib.h>
+
+namespace slate {
+using View = std::span<const Byte>;
+using Send = std::function<void(View)>;
+struct Packet : Bytes {
+    void u8(unsigned v) { push_back(Byte(v)); }
+    void u16(unsigned v) {
+        u8(v >> 8);
+        u8(v);
+    }
+    void u32(std::uint32_t v) {
+        u16(v >> 16);
+        u16(v);
+    }
+    void append(View s) { insert(end(), s.begin(), s.end()); }
+    void text(const std::string& str) {
+        u32(unsigned(str.size()));
+        insert(end(), str.begin(), str.end());
+    }
+    void rect(Rect r, int encoding) {
+        u16(r.x);
+        u16(r.y);
+        u16(r.w);
+        u16(r.h);
+        u32(encoding);
+    }
+    void update(int n) {
+        u16(0);
+        u16(n);
+    }
+};
+
+struct Format {
+    int bits = 32, depth = 24;
+    bool big = false, color = true;
+    unsigned red = 255, green = 255, blue = 255;
+    int rs = 16, gs = 8, bs = 0;
+    bool valid() const;
+    void describe(Packet&) const;
+    void palette(Packet&) const;
+};
+enum Encoding : int {
+    Raw = 0,
+    Hextile = 5,
+    Zlib = 6,
+    Tight = 7,
+    Zrle = 16,
+    PointerPos = -232,
+    RichCursor = -239,
+    DesktopSize = -223,
+    ExtendedSize = -308,
+    Fence = -312,
+    Continuous = -313
+};
+bool supported(int encoding);
+struct Deflater {
+    z_stream stream{};
+    Deflater() = default;
+    Deflater(const Deflater&) = delete;
+    ~Deflater();
+    void compress(View in, Bytes& out);
+};
+
+class Encoder {
+    Deflater tightStream, zrleStream, zlibStream;
+    Packet packet, data;
+    Bytes packed;
+    std::vector<Pixel> pixels;
+    struct Worker;
+    std::vector<std::unique_ptr<Worker>> workers;
+    void rectangle(Rect rect, int encoding, const Format&, int stream = 0);
+    void parallel(const Frame&, const std::vector<Rect>&, const Format&, bool, const Send&);
+    void cursor(const Cursor&, const Format&);
+
+  public:
+    Encoder();
+    ~Encoder();
+    void update(const Frame& frame, const std::vector<Rect>& areas, int encoding, const Format& fmt,
+                bool localCursor, bool shape, bool position, const Send&);
+};
+} // namespace slate

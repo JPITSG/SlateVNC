@@ -1,0 +1,1213 @@
+#include "controls.hpp"
+#include <objidl.h>
+#include <gdiplus.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+#include <wtsapi32.h>
+#include <deque>
+#include <stdexcept>
+
+namespace slate {
+namespace {
+constexpr wchar_t windowClass[] = L"SlateVNC.Main";
+constexpr UINT trayEvent = WM_APP + 10, pendingEvent = WM_APP + 11;
+enum Action {
+    Idle,
+    Identify,
+    ThemeButton,
+    RefreshButton,
+    HelpButton,
+    MinButton,
+    MaxButton,
+    CloseButton,
+    ScrollUp,
+    ScrollDown,
+    Forget,
+    Address,
+    Port,
+    Pass,
+    Addresses,
+    ViewOnly,
+    Clipboard,
+    GPU,
+    Startup,
+    Fps,
+    CopyLog,
+    ClearLog,
+    Disconnect,
+    Toggle,
+    Share = 100
+};
+struct Hit {
+    Rect area;
+    int id;
+};
+Text dimensions(Rect r) {
+    return std::to_wstring(r.w) + L" × " + std::to_wstring(r.h);
+}
+Text field(HWND h) {
+    wchar_t text[128]{};
+    GetWindowTextW(h, text, 128);
+    return text;
+}
+int dpiFor(HWND h) {
+    using Fn = UINT(WINAPI*)(HWND);
+    auto f = reinterpret_cast<Fn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+    if (f) return int(f(h));
+    HDC dc = GetDC(h);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(h, dc);
+    return dpi;
+}
+int fitDpi(int dpi, RECT work) {
+    return std::min({dpi, int(work.right - work.left) * 96 / 940, int(work.bottom - work.top) * 96 / 600});
+}
+LRESULT CALLBACK badge(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TIMER) {
+        DestroyWindow(h);
+        return 0;
+    }
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        RECT r{};
+        GetClientRect(h, &r);
+        SetDCBrushColor(dc, light.button);
+        FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, light.base);
+        HFONT font = CreateFontW(-r.bottom / 2, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
+        auto old = SelectObject(dc, font);
+        DrawTextW(dc, field(h).c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+void identify(const std::vector<Display>& monitors, int size) {
+    WNDCLASSW cls{};
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpfnWndProc = badge;
+    cls.lpszClassName = L"SlateVNC.Display";
+    RegisterClassW(&cls);
+    for (int i = 0; i < int(monitors.size()); ++i) {
+        auto r = monitors[i].bounds;
+        int n = std::min({size, r.w, r.h});
+        HWND h =
+            CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                            cls.lpszClassName, std::to_wstring(i + 1).c_str(), WS_POPUP, r.x + (r.w - n) / 2,
+                            r.y + (r.h - n) / 2, n, n, nullptr, nullptr, cls.hInstance, nullptr);
+        if (h) {
+            SetWindowRgn(h, CreateRoundRectRgn(0, 0, n, n, n / 4, n / 4), FALSE);
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            SetTimer(h, 1, 2200, nullptr);
+        }
+    }
+}
+struct UiEvent {
+    bool paste;
+    std::string text;
+};
+struct App final : Events {
+    HWND hwnd{}, edits[3]{};
+    HBRUSH fieldBrush{};
+    HICON normal{}, live{};
+    Fonts fonts;
+    Input input;
+    Server server{*this};
+    Capture capture{server, *this};
+    Preferences prefs;
+    std::vector<Display> active;
+    Layout selected;
+    std::vector<Hit> hits;
+    std::mutex pendingLock;
+    std::deque<UiEvent> pending;
+    std::deque<std::pair<Text, Text>> history;
+    int hot{}, pressed{}, focus{}, firstRow{}, maxRows = 3, logOffset = 0, logRows = 1;
+    int width = 1080, height = 724;
+    bool night = false, startup = false, trayAdded = false, blink = false, locked = false, failed = false;
+    bool changes = false, initialized = false, settingFields = false;
+    UINT taskbarCreated{};
+    unsigned ticks{}, retries{};
+    Stats stats{}, previous{};
+    Text hint, rate;
+    const Theme& palette() const { return night ? dark : light; }
+    bool running() const { return server.running(); }
+    void redraw() { InvalidateRect(hwnd, nullptr, FALSE); }
+    int px(int v) const { return fonts.px(v); }
+    int dip(int v) const { return fonts.dip(v); }
+    void queue(bool paste, std::string text) {
+        std::lock_guard lock(pendingLock);
+        if (paste) std::erase_if(pending, [](auto& e) { return e.paste; });
+        if (pending.size() < 128) {
+            pending.push_back({paste, std::move(text)});
+            PostMessageW(hwnd, pendingEvent, 0, 0);
+        }
+    }
+    void connected() override { capture.wake(); }
+    void log(std::string text) override { queue(false, std::move(text)); }
+    void paste(std::string text) override { queue(true, std::move(text)); }
+    void pointer(ClientId id, Byte b, int x, int y) override { input.pointer(id, b, x, y); }
+    void key(ClientId id, bool down, std::uint32_t sym) override { input.key(id, down, sym); }
+    void release(ClientId id) override { input.release(id); }
+    void record(const Text& message) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t time[16]{};
+        swprintf(time, 16, L"%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
+        history.emplace_back(time, message);
+        if (history.size() > 256) history.pop_front();
+        logOffset = 0;
+        redraw();
+    }
+    void drain() {
+        std::deque<UiEvent> items;
+        {
+            std::lock_guard lock(pendingLock);
+            items.swap(pending);
+        }
+        for (auto& item : items) {
+            if (!item.paste) {
+                record(widen(item.text));
+                continue;
+            }
+            if (!running() || locked || prefs.settings.viewOnly || !prefs.settings.clipboard) continue;
+            Text value;
+            for (unsigned char c : item.text) {
+                if (c == '\n') value += L'\r';
+                if (c) value += wchar_t(c);
+            }
+            setText(hwnd, value);
+        }
+        updateStats();
+    }
+    void message(const Text& text, bool error = false) {
+        hint = text;
+        failed = error;
+        if (!text.empty()) record(text);
+        redraw();
+    }
+    void cancelRetry() {
+        KillTimer(hwnd, 3);
+        retries = 0;
+    }
+    void changed() {
+        cancelRetry();
+        changes = true;
+        failed = false;
+        hint.clear();
+        redraw();
+    }
+    Text endpoint() const {
+        auto ip = widen(prefs.settings.address);
+        if (ip.find(L':') != Text::npos) ip = L"[" + ip + L"]";
+        return ip + L":" + std::to_wstring(prefs.settings.port);
+    }
+    Text status() const {
+        if (retries) return L"Waiting for network";
+        if (!running()) return L"Stopped";
+        if (locked || !selected.valid()) return L"Suspended";
+        if (!stats.viewers) return L"Listening";
+        return std::to_wstring(stats.viewers) + (stats.viewers == 1 ? L" viewer" : L" viewers");
+    }
+
+    void notification(bool remove = false) {
+        NOTIFYICONDATAW n{};
+        n.cbSize = sizeof(n);
+        n.hWnd = hwnd;
+        n.uID = 1;
+        n.uCallbackMessage = trayEvent;
+        n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        n.hIcon = blink && stats.viewers ? live : normal;
+        auto tip = L"Slate VNC · " + status() + (running() ? L" · " + endpoint() : L"");
+        lstrcpynW(n.szTip, tip.c_str(), 128);
+        if (remove) {
+            Shell_NotifyIconW(NIM_DELETE, &n);
+            trayAdded = false;
+            return;
+        }
+        if (!Shell_NotifyIconW(trayAdded ? NIM_MODIFY : NIM_ADD, &n)) {
+            trayAdded = false;
+            if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
+        } else
+            trayAdded = true;
+    }
+    void updateStats() {
+        auto now = server.stats();
+        if (stats.viewers != now.viewers) {
+            stats = now;
+            blink = stats.viewers != 0;
+            notification();
+            redraw();
+        } else
+            stats = now;
+    }
+    void tick() {
+        ++ticks;
+        updateStats();
+        if (stats.viewers) {
+            blink = !blink;
+            notification();
+        } else if (!trayAdded)
+            notification();
+        if (!(ticks % 2)) {
+            if (stats.viewers) {
+                wchar_t txt[100]{};
+                auto diff = stats.bytes - std::min(previous.bytes, stats.bytes);
+                auto frames = stats.updates - std::min(previous.updates, stats.updates);
+                swprintf(txt, 100, L"%llu updates/s  ·  %.2f MB/s", static_cast<unsigned long long>(frames),
+                         double(diff) / 1e6);
+                rate = txt;
+                redraw();
+            } else if (!rate.empty()) {
+                rate.clear();
+                redraw();
+            }
+            previous = stats;
+        }
+        if (!(ticks % 6)) scan(false);
+    }
+    void show() {
+        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+    void trayMenu() {
+        HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING, 1, L"Open Slate VNC");
+        SetMenuDefaultItem(m, 1, FALSE);
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 2, running() ? L"Stop server" : L"Start server");
+        AppendMenuW(m, MF_STRING | (stats.viewers ? 0 : MF_GRAYED), 3, L"Disconnect all viewers");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 4, L"Exit");
+        POINT pt;
+        GetCursorPos(&pt);
+        SetForegroundWindow(hwnd);
+        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        DestroyMenu(m);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if (cmd == 1) show();
+        if (cmd == 2) {
+            action(Toggle);
+            if (!running()) show();
+        }
+        if (cmd == 3) action(Disconnect);
+        if (cmd == 4) DestroyWindow(hwnd);
+    }
+
+    void theme() {
+        BOOL enabled = night;
+        if (FAILED(DwmSetWindowAttribute(hwnd, 20, &enabled, sizeof(enabled))))
+            DwmSetWindowAttribute(hwnd, 19, &enabled, sizeof(enabled));
+        Color border = palette().edge;
+        DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
+        if (fieldBrush) DeleteObject(fieldBrush);
+        fieldBrush = CreateSolidBrush(palette().base);
+        for (auto h : edits)
+            InvalidateRect(h, nullptr, TRUE);
+        redraw();
+    }
+    void scaling(int dpi) {
+        fonts.reset(dpi);
+        for (auto h : edits)
+            SendMessageW(h, WM_SETFONT, (WPARAM)fonts.font[Field], TRUE);
+    }
+    void editState() {
+        for (auto h : edits)
+            SendMessageW(h, EM_SETREADONLY, running(), 0);
+    }
+    void activateLayout() {
+        selected = selectDisplays(active, prefs.selected);
+        if (running()) {
+            capture.configure(locked ? Layout{} : selected, prefs.acceleration, prefs.fps);
+            input.clear();
+        }
+        notification();
+        redraw();
+    }
+    void scan(bool force) {
+#ifdef SLATE_UI_TEST
+        auto fresh = active;
+#else
+        auto fresh = displays();
+#endif
+        bool difference = active != fresh;
+        if (!force && !difference) return;
+        active = std::move(fresh);
+        if (difference) {
+            if (pressed >= Share) pressed = 0;
+            if (focus >= Share) focus = 0;
+        }
+        firstRow = 0;
+        if (difference || !running()) activateLayout();
+        if (difference)
+            record(selected.valid() ? L"Display layout changed. Shared view is " + dimensions(selected.bounds)
+                                    : L"Waiting for a selected display");
+        else if (force)
+            record(L"Display list refreshed");
+    }
+    void init(bool atLogon) {
+        for (int i = 0; i < 3; ++i) {
+            DWORD style = WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | (i == 2 ? ES_PASSWORD : 0) |
+                          (i == 1 ? ES_NUMBER : 0);
+            edits[i] = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 1, 1, hwnd,
+                                       (HMENU)(INT_PTR)(Address + i), GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(edits[i], EM_SETLIMITTEXT, i == 0 ? 45 : i == 1 ? 5 : 64, 0);
+        }
+        normal = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0,
+                                   LR_DEFAULTSIZE);
+        live = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), IMAGE_ICON, 0, 0,
+                                 LR_DEFAULTSIZE);
+        taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)normal);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)normal);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        scaling(fitDpi(dpiFor(hwnd), mi.rcWork));
+#ifdef SLATE_UI_TEST
+        bool loaded = false;
+        active = {{L"one", L"Studio Display", L"1", {0, 0, 2560, 1440}, true},
+                  {L"two", L"Wide Display", L"2", {2560, 0, 1920, 1080}, false},
+                  { L"three",
+                    L"Portrait Display",
+                    L"3",
+                    {-1080, -240, 1080, 1920},
+                    false }};
+        prefs.selected.insert(L"two");
+        night = wcsstr(GetCommandLineW(), L"--dark") != nullptr;
+#else
+        night = darkTheme();
+        startup = autoStart();
+        bool loaded = load(prefs);
+        active = displays();
+#endif
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!loaded)
+            for (auto& d : active)
+                if (d.primary && !d.id.empty()) prefs.selected.insert(d.id);
+        SetWindowTextW(edits[0], widen(prefs.settings.address).c_str());
+        SetWindowTextW(edits[1], std::to_wstring(prefs.settings.port).c_str());
+        theme();
+        activateLayout();
+        record(L"Slate VNC " SLATE_VERSION L"  ·  " + std::to_wstring(active.size()) +
+               (active.size() == 1 ? L" display detected" : L" displays detected"));
+        if (selected.valid())
+            record(L"Shared view  ·  " + dimensions(selected.bounds) + L"  ·  Lossless color");
+        initialized = true;
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        AddClipboardFormatListener(hwnd);
+        SetTimer(hwnd, 1, 500, nullptr);
+        if (atLogon && startup && loaded) start(true);
+        if (!atLogon || (!running() && !retries) || !trayAdded) show();
+    }
+
+    void shutdown() {
+        initialized = false;
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        cancelRetry();
+        WTSUnRegisterSessionNotification(hwnd);
+        RemoveClipboardFormatListener(hwnd);
+        server.stop();
+        capture.configure({}, false, 60);
+        notification(true);
+        if (normal) DestroyIcon(normal);
+        if (live) DestroyIcon(live);
+        if (fieldBrush) DeleteObject(fieldBrush);
+    }
+
+    void start(bool atLogon = false) {
+#ifdef SLATE_UI_TEST
+        (void)atLogon;
+        return;
+#else
+        if (running()) return;
+        if (!atLogon) cancelRetry();
+        auto ip = field(edits[0]), port = field(edits[1]);
+        Preferences next = prefs;
+        auto& s = next.settings;
+        if (ip.empty() || ip.find_first_not_of(L"0123456789ABCDEFabcdef.:") != Text::npos)
+            return message(L"Choose an adapter or enter a numeric IPv4 or IPv6 address.", true);
+        s.address.assign(ip.begin(), ip.end());
+        s.port = _wtoi(port.c_str());
+        if (port.empty() || s.port < 1 || s.port > 65535)
+            return message(L"Enter a port between 1 and 65535.", true);
+        if (GetWindowTextLengthW(edits[2])) {
+            wchar_t value[65]{};
+            bool ok = GetWindowTextW(edits[2], value, 65) == 8;
+            for (int i = 0; i < 8; ++i) {
+                if (value[i] < 32 || value[i] > 126) ok = false;
+                s.password.value[i] = Byte(value[i]);
+            }
+            SecureZeroMemory(value, sizeof(value));
+            if (!ok)
+                return message(L"Use exactly eight printable ASCII characters for the VNC password.", true);
+        }
+        if (!s.password.valid()) return message(L"Enter an eight-character VNC password.", true);
+        if (!selected.valid() && (!atLogon || prefs.selected.empty()))
+            return message(L"Select at least one display and keep the shared view under 40 megapixels.",
+                           true);
+        bool local = s.address == "::1" || s.address.rfind("127.", 0) == 0;
+        if (!local && !atLogon && (changes || !prefs.settings.password.valid())) {
+            if (MessageBoxW(
+                    hwnd,
+                    L"Classic VNC does not encrypt screen, keyboard or clipboard data.\n\n"
+                    L"Use a trusted private network or VPN. Never forward this port to the internet.\n\n"
+                    L"Start listening on the selected address?",
+                    L"Network access", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+                return;
+        }
+        try {
+            // Check authentication before opening the listener.
+            response(challenge(), s.password);
+            try {
+                server.start(s);
+            } catch (const BindError&) {
+                if (!atLogon || retries >= 24 || !SetTimer(hwnd, 3, 5000, nullptr)) throw;
+                if (++retries == 1) {
+                    message(L"Waiting for the saved address and port. Retrying for two minutes.");
+                    notification();
+                }
+                return;
+            }
+            cancelRetry();
+            if (!save(next)) {
+                server.stop();
+                if (atLogon) show();
+                return message(L"Windows could not protect and save the profile. Server stopped.", true);
+            }
+            prefs = next;
+            settingFields = true;
+            SetWindowTextW(edits[2], L"");
+            SendMessageW(edits[2], EM_EMPTYUNDOBUFFER, 0, 0);
+            settingFields = false;
+            changes = false;
+            hint.clear();
+            failed = false;
+            editState();
+            activateLayout();
+            previous = {};
+            record(L"Listening on " + endpoint() +
+                   (s.viewOnly ? L"  ·  View only" : L"  ·  Remote control enabled"));
+        } catch (const std::exception& e) {
+            cancelRetry();
+            server.stop();
+            editState();
+            notification();
+            message(widen(e.what()), true);
+            if (atLogon) show();
+        }
+#endif
+    }
+    void stop() {
+        server.stop();
+        capture.configure({}, false, 60);
+        stats = {};
+        rate.clear();
+        hint.clear();
+        failed = false;
+        editState();
+        notification();
+        record(L"Server stopped");
+    }
+
+    void popup(int action) {
+        HMENU menu = CreatePopupMenu();
+        auto ips = addresses();
+        constexpr int limits[] = {30, 60, 90, 120, 144};
+        if (action == Addresses) {
+            for (int i = 0; i < int(ips.size()); ++i) {
+                Text label = widen(ips[i]);
+                if (i < 2) label += L"   ·   Local only";
+                if (i == 2 || i == 3) label += L"   ·   All interfaces";
+                AppendMenuW(menu, MF_STRING | (field(edits[0]) == widen(ips[i]) ? MF_CHECKED : 0), i + 1,
+                            label.c_str());
+            }
+        } else
+            for (int i = 0; i < 5; ++i)
+                AppendMenuW(menu, MF_STRING | (prefs.fps == limits[i] ? MF_CHECKED : 0), i + 1,
+                            (std::to_wstring(limits[i]) + L" fps").c_str());
+        POINT pos{};
+        for (auto& hit : hits)
+            if (hit.id == action) pos = {px(hit.area.right()), px(hit.area.bottom() + 4)};
+        ClientToScreen(hwnd, &pos);
+        int result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, pos.x, pos.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+        if (result) {
+            if (action == Addresses)
+                SetWindowTextW(edits[0], widen(ips[result - 1]).c_str());
+            else
+                prefs.fps = limits[result - 1];
+            changed();
+        }
+    }
+
+    void action(int id) {
+        if (id >= Share && id < Share + int(active.size())) {
+            const auto& d = active[id - Share];
+            if (d.id.empty()) return;
+            if (!prefs.selected.erase(d.id)) prefs.selected.insert(d.id);
+            changed();
+            activateLayout();
+            record(d.name + (prefs.selected.count(d.id) ? L" added to the shared view"
+                                                        : L" removed from the shared view"));
+            if (running()) {
+                changes = !save(prefs);
+                if (changes)
+                    message(L"Selection changed for this session only. Windows could not save it.", true);
+            }
+            return;
+        }
+        if (id >= Address && id <= Pass) {
+            SetFocus(edits[id - Address]);
+            return;
+        }
+        switch (id) {
+        case MinButton:
+            ShowWindow(hwnd, SW_MINIMIZE);
+            break;
+        case MaxButton:
+            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+            break;
+        case CloseButton:
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            break;
+        case Identify:
+            identify(active, px(132));
+            break;
+        case ThemeButton:
+            night = !night;
+#ifndef SLATE_UI_TEST
+            setDark(night);
+#endif
+            theme();
+            break;
+        case HelpButton:
+            MessageBoxW(
+                hwnd,
+                L"Choose displays, then set an eight-character VNC password and start the server. "
+                L"Settings are saved when you start. Display changes apply immediately while running.\n\n"
+                L"Connect your viewer to the bind address and port. For all interfaces, use this PC’s "
+                L"network address. "
+                L"Use a VPN or SSH tunnel on untrusted networks. Classic VNC is unencrypted.\n\n"
+                L"Closing this window keeps the app in the system tray. A flashing red icon means a viewer "
+                L"is connected. "
+                L"Right-click the icon to stop sharing or exit.\n\n"
+                L"Turn off View only to allow remote input. Text clipboard shares new text with viewers. "
+                L"Start at sign-in launches the last saved profile.\n\n"
+                L"Tab moves between controls. Press Space to activate, F5 to rescan, and Esc to hide.",
+                L"Slate VNC  " SLATE_VERSION, MB_ICONINFORMATION);
+            break;
+        case RefreshButton:
+            scan(true);
+            break;
+        case ScrollUp:
+            --firstRow;
+            redraw();
+            break;
+        case ScrollDown:
+            ++firstRow;
+            redraw();
+            break;
+        case Forget:
+            std::erase_if(prefs.selected, [&](auto& key) {
+                return std::none_of(active.begin(), active.end(), [&](auto& d) { return d.id == key; });
+            });
+            changed();
+            if (running()) {
+                changes = !save(prefs);
+                if (changes) message(L"Could not save the selection.", true);
+            }
+            break;
+        case Addresses:
+        case Fps:
+            if (!running()) popup(id);
+            break;
+        case ViewOnly:
+            if (!running()) {
+                prefs.settings.viewOnly = !prefs.settings.viewOnly;
+                changed();
+            }
+            break;
+        case Clipboard:
+            if (!running()) {
+                prefs.settings.clipboard = !prefs.settings.clipboard;
+                changed();
+            }
+            break;
+        case GPU:
+            if (!running()) {
+                prefs.acceleration = !prefs.acceleration;
+                changed();
+            }
+            break;
+        case Startup:
+#ifndef SLATE_UI_TEST
+            if (!autoStart(!startup))
+                message(L"Could not update the Windows sign-in setting.", true);
+            else {
+                startup = !startup;
+                if (!startup) cancelRetry();
+                message(startup ? L"Start at sign-in enabled. The last saved profile will run."
+                                : L"Start at sign-in disabled.");
+            }
+#endif
+            break;
+        case CopyLog: {
+            Text combined;
+            for (auto& row : history)
+                combined += row.first + L"  " + row.second + L"\r\n";
+            setText(hwnd, combined);
+            break;
+        }
+        case ClearLog:
+            history.clear();
+            logOffset = 0;
+            redraw();
+            break;
+        case Disconnect:
+            server.disconnect();
+            break;
+        case Toggle:
+            if (running())
+                stop();
+            else
+                start();
+            break;
+        }
+    }
+
+    void paint(Draw& g) {
+        const auto& t = g.t;
+        auto num = [](int n) { return std::to_wstring(n); };
+        hits.clear();
+        auto hit = [&](Rect r, int id) { hits.push_back({r, id}); };
+        auto button = [&](int id, Rect r, Icon ico, const Text& text = L"", bool border = false,
+                          bool primary = false, bool enabled = true) {
+            bool over = enabled && (hot == id || pressed == id),
+                 activeFocus = focus == id && GetFocus() == hwnd;
+            Color fill = primary ? t.button : over ? t.hover : border ? t.base : CLR_INVALID;
+            Color ink = enabled ? (primary ? t.onButton : t.text) : t.muted;
+            if (id == CloseButton && over) {
+                fill = RGB(202, 40, 44);
+                ink = RGB(255, 255, 255);
+            } else if (pressed == id && over)
+                fill = primary ? t.subtle : t.edge;
+            else if (primary && over)
+                fill = night ? RGB(217, 217, 222) : RGB(56, 56, 62);
+            if (fill != CLR_INVALID || activeFocus)
+                g.box(r, id >= MinButton && id <= CloseButton ? 0 : 7, fill == CLR_INVALID ? t.base : fill,
+                      activeFocus          ? t.focus
+                      : border && !primary ? t.edge
+                                           : CLR_INVALID);
+            int size = primary ? 17 : 16, gap = text.empty() ? 0 : 7;
+            int left = r.x + (r.w - size - gap - g.width(text, Medium)) / 2;
+            g.icon(ico, left, r.y + (r.h - size) / 2, size, ink);
+            if (!text.empty())
+                g.label({left + size + gap, r.y, r.right() - left - size - gap, r.h}, text, Medium, ink);
+            if (enabled) hit(r, id);
+        };
+        auto check = [&](int id, int x, int y, int w, const Text& label, bool on, bool enabled) {
+            Color ink = enabled ? t.text : t.muted;
+            Color edge = focus == id || hot == id ? t.focus : on ? ink : t.edge;
+            g.box({x, y + 4, 16, 16}, 4, on ? ink : t.base, edge);
+            if (on) g.icon(Check, x + 1, y + 5, 14, t.base);
+            g.label({x + 24, y, w - 24, 24}, label, Small, ink);
+            if (enabled) hit({x, y, w, 24}, id);
+        };
+        int w = width, h = height;
+        auto s = status();
+        DrawIconEx(g.dc, px(14), px(13), fonts.icon, px(18), px(18), 0, nullptr, DI_NORMAL);
+        g.label({42, 0, 85, 44}, L"Slate VNC", Strong, t.text);
+        g.label({126, 0, 16, 44}, L"/", Heading, t.edge);
+        g.label({145, 0, 124, 44}, L"Server manager", Body, t.subtle);
+        g.box({264, 12, 56, 20}, 5, t.base, t.line);
+        g.label({264, 12, 56, 20}, SLATE_VERSION, Tag, t.muted, DT_CENTER);
+        button(Identify, {w - 372, 6, 104, 32}, Monitor, L"Identify", false, false, !active.empty());
+        int rhs = w - 391;
+        g.dot(rhs - g.width(s, Small) - 12, 22,
+              stats.viewers                 ? t.red
+              : !running()                  ? t.muted
+              : selected.valid() && !locked ? t.green
+                                            : t.amber);
+        g.label({rhs - 130, 0, 130, 44}, s, Small, t.subtle, DT_RIGHT);
+        button(RefreshButton, {w - 252, 6, 32, 32}, Refresh);
+        button(HelpButton, {w - 218, 6, 32, 32}, Help);
+        button(ThemeButton, {w - 184, 6, 32, 32}, night ? Moon : Sun);
+        button(MinButton, {w - 138, 0, 46, 43}, Minimize);
+        button(MaxButton, {w - 92, 0, 46, 43}, IsZoomed(hwnd) ? Restore : Maximize);
+        button(CloseButton, {w - 46, 0, 46, 43}, Close);
+        g.line(0, 43, w, t.line);
+
+        maxRows = std::max(1, (h - 508) / 68);
+        int count = int(active.size()), rows = std::min(maxRows, std::max(1, count));
+        firstRow = std::clamp(firstRow, 0, std::max(0, count - rows));
+        int bottom = 100 + 68 * rows;
+        int col2 = w * 31 / 100, col3 = w * 51 / 100, col4 = w * 68 / 100;
+        g.box({20, 62, w - 40, bottom + 46 - 62}, 10, t.panel, t.line);
+        g.label({37, 62, 200, 38}, L"Display", Small, t.muted);
+        g.label({col2, 62, 160, 38}, L"Resolution", Small, t.muted);
+        g.label({col3, 62, 128, 38}, L"Position", Small, t.muted);
+        g.label({col4, 62, 118, 38}, L"Sharing", Small, t.muted);
+        if (count > rows) {
+            g.label({w - 217, 62, 108, 38},
+                    num(firstRow + 1) + L"–" + num(firstRow + rows) + L" of " + num(count), Small, t.subtle,
+                    DT_RIGHT);
+            button(ScrollUp, {w - 98, 66, 30, 30}, Up, L"", false, false, firstRow > 0);
+            button(ScrollDown, {w - 64, 66, 30, 30}, Down, L"", false, false, firstRow + rows < count);
+        }
+        g.box({21, 100, w - 42, 68 * rows}, 0, t.base);
+        if (!count)
+            g.label({40, 100, w - 80, 68}, L"Waiting for Windows to report a display", Body, t.subtle,
+                    DT_CENTER);
+        for (int j = 0; j < rows && j < count; ++j) {
+            int idx = firstRow + j, y = 100 + 68 * j;
+            const auto& d = active[idx];
+            bool shared = prefs.selected.count(d.id) != 0;
+            g.line(21, y, w - 42, t.line);
+            g.box({37, y + 16, 36, 36}, 8, t.base, t.line);
+            g.icon(Monitor, 46, y + 25, 18, t.text);
+            g.label({85, y + 11, col2 - 100, 23}, d.name, Strong, t.text);
+            Text label = L"Display " + num(idx + 1) + (d.primary ? L" · Primary" : L" · Extended");
+            g.label({85, y + 34, col2 - 100, 22}, label, Small, t.muted);
+            g.label({col2, y, col3 - col2 - 8, 68}, dimensions(d.bounds), Heading, t.text);
+            g.label({col3, y, col4 - col3 - 8, 68}, num(d.bounds.x) + L", " + num(d.bounds.y), Mono,
+                    t.subtle);
+            g.dot(col4 + 3, y + 34, shared ? t.green : t.muted);
+            g.label({col4 + 15, y, 100, 68},
+                    d.id.empty() ? L"No ID"
+                    : shared     ? L"Included"
+                                 : L"Private",
+                    Medium, t.text);
+            button(Share + idx, {w - 143, y + 19, 106, 30}, shared ? Hide : Monitor,
+                   shared ? L"Hide" : L"Share", true, false, !d.id.empty());
+        }
+        g.line(21, bottom, w - 42, t.line);
+        g.icon(LayoutIcon, 37, bottom + 14, 18, t.subtle);
+        g.label({64, bottom, 104, 46}, L"Shared view", Medium, t.text);
+        auto summary = selected.valid()            ? dimensions(selected.bounds)
+                       : selected.displays.empty() ? L"No displays"
+                                                   : L"Size limit exceeded";
+        g.label({161, bottom, 167, 46}, summary, Mono, t.subtle);
+        // Preserve the actual orientation, origin and gaps in a scaled overview.
+        Rect desktop{};
+        for (auto& d : active)
+            desktop = unite(desktop, d.bounds);
+        if (!desktop.empty() && active.size() > 1) {
+            double scale = std::min(124.0 / desktop.w, 30.0 / desktop.h);
+            for (auto& d : active) {
+                auto r = d.bounds;
+                int x = 322 + int((r.x - desktop.x) * scale), dy = int((r.y - desktop.y) * scale);
+                Rect thumb{x, bottom + 8 + dy, std::max(3, int(r.w * scale) - 2),
+                           std::max(3, int(r.h * scale) - 2)};
+                bool on = prefs.selected.count(d.id) != 0;
+                g.box(thumb, 2, on ? t.button : t.base, on ? t.button : t.edge);
+            }
+        }
+        int unavailable = int(prefs.selected.size()) - int(selected.displays.size());
+        if (unavailable > 0) {
+            g.label({w - 455, bottom, 227, 46}, num(unavailable) + L" remembered offline", Small, t.amber,
+                    DT_RIGHT);
+            button(Forget, {w - 211, bottom + 8, 174, 30}, Trash, L"Forget unavailable", true);
+        } else {
+            g.label({w - 460, bottom, 423, 46}, L"Windows layout  ·  Unshared areas appear black", Small,
+                    t.muted, DT_RIGHT);
+        }
+
+        int y = bottom + 60, mid = w * 54 / 100;
+        g.box({20, y, mid - 27, 154}, 10, t.base, t.line);
+        g.box({mid + 7, y, w - mid - 27, 154}, 10, t.base, t.line);
+        g.label({37, y + 9, 159, 28}, L"Connection", Strong, t.text);
+        g.label({mid - 238, y + 9, 214, 28}, running() ? L"Stop the server to edit" : L"VNC authentication",
+                Small, t.muted, DT_RIGHT);
+        int portX = mid - 275, passX = mid - 185;
+        auto edit = [&](int index, int x, int width, const Text& title) {
+            HWND e = edits[index];
+            bool focused = GetFocus() == e;
+            g.label({x, y + 44, width, 20}, title, Small, t.subtle);
+            Rect r{x, y + 69, width, 33};
+            g.box(r, 7, t.base, focused ? t.focus : t.edge);
+            int textWidth = width - (index ? 19 : 45);
+            int top = px(r.y + 8), left = px(x + 10), eh = px(19);
+            RECT current{};
+            GetWindowRect(e, &current);
+            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&current), 2);
+            if (left != current.left || top != current.top || current.right - left != px(textWidth) ||
+                current.bottom - top != eh)
+                SetWindowPos(e, nullptr, left, top, px(textWidth), eh, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (!running()) hit(r, Address + index);
+            if (index == 0)
+                button(Addresses, {x + width - 32, r.y + 2, 29, 29}, Chevron, L"", false, false, !running());
+        };
+        edit(0, 37, portX - 47, L"Bind address");
+        edit(1, portX, 80, L"Port");
+        edit(2, passX, 161,
+             prefs.settings.password.valid() ? L"Password  ·  saved" : L"Password  ·  8 characters");
+        g.icon(Lock, 37, y + 119, 15, t.muted);
+        g.label({59, y + 111, mid - 87, 31}, L"Unencrypted session. Use a private network or secure tunnel.",
+                Small, t.subtle);
+        int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
+        g.label({rx, y + 9, 166, 28}, L"Session", Strong, t.text);
+        button(Fps, {w - 149, y + 10, 112, 29}, Speed, num(prefs.fps) + L" fps", true, false, !running());
+        check(ViewOnly, rx, y + 53, dx - rx - 4, L"View only", prefs.settings.viewOnly, !running());
+        check(Clipboard, dx, y + 53, w - dx - 29, L"Text clipboard", prefs.settings.clipboard, !running());
+        check(GPU, rx, y + 88, dx - rx - 4, L"GPU capture", prefs.acceleration, !running());
+        check(Startup, dx, y + 88, w - dx - 29, L"Start at sign-in", startup, true);
+        g.label({rx, y + 117, w - rx - 37, 25},
+                prefs.settings.viewOnly ? L"Viewers can’t send keyboard or mouse input."
+                                        : L"Viewers can control the Windows desktop.",
+                Small, prefs.settings.viewOnly ? t.muted : t.amber);
+
+        y += 168;
+        int logHeight = h - 78 - y;
+        g.box({20, y, w - 40, logHeight}, 10, t.panel, t.line);
+        g.box({21, y + 1, w - 42, 40}, 9, t.base);
+        g.box({21, y + 22, w - 42, 19}, 0, t.base);
+        g.label({37, y, 76, 41}, L"Activity", Strong, t.text);
+        button(CopyLog, {104, y + 5, 102, 31}, Copy, L"Copy log", false, false, !history.empty());
+        button(ClearLog, {210, y + 5, 78, 31}, Trash, L"Clear", false, false, !history.empty());
+        Text backend = L"Idle";
+        if (running()) {
+            int n = capture.accelerated;
+            backend = n < 0                                ? L"On demand"
+                      : n == 0                             ? L"GDI"
+                      : n == int(selected.displays.size()) ? L"DXGI"
+                                                           : L"DXGI + GDI";
+        }
+        g.label({300, y, w - 337, 41}, (rate.empty() ? L"" : rate + L"  ·  ") + backend + L"  ·  Lossless",
+                Mono, t.muted, DT_RIGHT);
+        g.line(21, y + 41, w - 42, t.line);
+        logRows = std::max(1, (logHeight - 55) / 19);
+        logOffset = std::clamp(logOffset, 0, std::max(0, int(history.size()) - logRows));
+        int start = std::max(0, int(history.size()) - logOffset - logRows);
+        for (int i = 0; i < logRows && start + i < int(history.size()); ++i) {
+            auto& row = history[start + i];
+            g.label({37, y + 49 + 19 * i, 73, 19}, row.first, Mono, t.muted);
+            g.label({114, y + 49 + 19 * i, w - 146, 19}, row.second, Mono, t.subtle);
+        }
+        g.line(0, h - 62, w, t.line);
+        Text note = hint;
+        if (note.empty()) {
+            if (running())
+                note = locked              ? L"Session locked"
+                       : !selected.valid() ? L"Waiting for a selected display"
+                                           : endpoint() + (prefs.settings.viewOnly ? L"  ·  View only"
+                                                                                   : L"  ·  Remote control");
+            else if (!prefs.settings.password.valid() && !GetWindowTextLengthW(edits[2]))
+                note = L"Set a VNC password to start sharing.";
+            else
+                note = changes ? L"Starting the server saves these settings."
+                               : L"Ready to start  ·  " + endpoint();
+        }
+        g.icon(Info, 21, h - 39, 16, failed ? t.red : t.muted);
+        g.label({46, h - 62, w - 380, 62}, note, Small, failed ? t.red : t.subtle);
+        if (running())
+            button(Disconnect, {w - 321, h - 48, 151, 34}, Unplug, L"Disconnect all", true, false,
+                   stats.viewers > 0);
+        button(Toggle, {w - 158, h - 48, 138, 34}, running() ? Stop : Start,
+               running() ? L"Stop server" : L"Start server", true, true);
+    }
+    void render() {
+        PAINTSTRUCT ps{};
+        HDC front = BeginPaint(hwnd, &ps);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        if (client.right && client.bottom && initialized) {
+            width = dip(client.right);
+            height = dip(client.bottom);
+            HDC dc = CreateCompatibleDC(front);
+            HBITMAP buf = CreateCompatibleBitmap(front, client.right, client.bottom);
+            auto old = SelectObject(dc, buf);
+            SetBkMode(dc, TRANSPARENT);
+            FillRect(dc, &client, fieldBrush);
+            Draw draw{dc, fonts, palette()};
+            paint(draw);
+            BitBlt(front, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(buf);
+            DeleteDC(dc);
+        }
+        EndPaint(hwnd, &ps);
+    }
+    int at(int x, int y) const {
+        for (auto it = hits.rbegin(); it != hits.rend(); ++it)
+            if (it->area.contains(dip(x), dip(y))) return it->id;
+        return Idle;
+    }
+    void tab(bool previous) {
+        std::vector<int> order;
+        for (auto& h : hits)
+            if (h.id < MinButton || h.id > CloseButton) order.push_back(h.id);
+        if (order.empty()) return;
+        int current = focus;
+        for (int i = 0; i < 3; ++i)
+            if (GetFocus() == edits[i]) current = Address + i;
+        auto it = std::find(order.begin(), order.end(), current);
+        int index = it == order.end() ? (previous ? int(order.size()) - 1 : 0)
+                                      : (int(it - order.begin()) + (previous ? -1 : 1) + int(order.size())) %
+                                            int(order.size());
+        focus = order[index];
+        if (focus >= Address && focus <= Pass)
+            action(focus);
+        else
+            SetFocus(hwnd);
+        redraw();
+    }
+    LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == taskbarCreated && taskbarCreated) {
+            trayAdded = false;
+            notification();
+            return 0;
+        }
+        switch (msg) {
+        case WM_NCCALCSIZE: {
+            auto* r = wp ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] : reinterpret_cast<RECT*>(lp);
+            RECT original = *r;
+            auto result = DefWindowProcW(hwnd, msg, wp, lp);
+            r->top = original.top + (IsZoomed(hwnd) ? r->left - original.left : 0);
+            return result;
+        }
+        case WM_NCHITTEST: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            RECT r{};
+            GetClientRect(hwnd, &r);
+            if (!PtInRect(&r, pt)) break;
+            if (!IsZoomed(hwnd) && pt.y < px(4))
+                return pt.x < px(9) ? HTTOPLEFT : pt.x >= r.right - px(9) ? HTTOPRIGHT : HTTOP;
+            if (pt.y < px(44) && !at(pt.x, pt.y)) return HTCAPTION;
+            return HTCLIENT;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+            mm->ptMinTrackSize = {px(930), px(590)};
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            auto* rect = reinterpret_cast<RECT*>(lp);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &mi);
+            if (initialized) scaling(fitDpi(HIWORD(wp), mi.rcWork));
+            SetWindowPos(hwnd, nullptr, rect->left, rect->top, rect->right - rect->left,
+                         rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_SIZE:
+            if (initialized) redraw();
+            return 0;
+        case WM_PAINT:
+            render();
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC:
+            SetTextColor((HDC)wp, palette().text);
+            SetBkColor((HDC)wp, palette().base);
+            return (LRESULT)fieldBrush;
+        case WM_COMMAND:
+            if (HIWORD(wp) == EN_CHANGE && initialized && !settingFields) changed();
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) redraw();
+            break;
+        case WM_MOUSEMOVE: {
+            int id = at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (id != hot) {
+                hot = id;
+                redraw();
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            hot = 0;
+            redraw();
+            return 0;
+        case WM_LBUTTONDOWN:
+            SetFocus(hwnd);
+            focus = 0;
+            pressed = at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (pressed) SetCapture(hwnd);
+            redraw();
+            return 0;
+        case WM_CAPTURECHANGED:
+            pressed = 0;
+            redraw();
+            return 0;
+        case WM_LBUTTONUP: {
+            int id = pressed;
+            pressed = 0;
+            ReleaseCapture();
+            redraw();
+            if (id && id == at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp))) action(id);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            int delta = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1;
+            if (dip(pt.y) < 146 + std::min(maxRows, int(active.size())) * 68)
+                firstRow -= delta;
+            else
+                logOffset += 3 * delta;
+            redraw();
+            return 0;
+        }
+        case WM_DISPLAYCHANGE:
+        case WM_DEVICECHANGE:
+            if (initialized) {
+                if (running()) {
+                    capture.pause();
+                    input.clear();
+                }
+                SetTimer(hwnd, 2, 220, nullptr);
+            }
+            return msg == WM_DEVICECHANGE ? TRUE : 0;
+        case WM_WTSSESSION_CHANGE:
+            if (wp == WTS_SESSION_LOCK || wp == WTS_CONSOLE_DISCONNECT || wp == WTS_REMOTE_DISCONNECT) {
+                locked = true;
+                activateLayout();
+            } else if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT || wp == WTS_REMOTE_CONNECT) {
+                locked = false;
+                scan(false);
+                activateLayout();
+            }
+            return 0;
+        case WM_TIMER:
+            if (wp == 1) tick();
+            if (wp == 3 && startup && retries) {
+                KillTimer(hwnd, 3);
+                start(true);
+            }
+            if (wp == 2) {
+                KillTimer(hwnd, 2);
+                auto before = active;
+                scan(false);
+                if (before == active) activateLayout();
+            }
+            return 0;
+        case WM_CLIPBOARDUPDATE:
+            if (running() && !locked && prefs.settings.clipboard && server.stats().viewers)
+                if (auto clip = clipboardText(hwnd)) server.copy(std::move(*clip));
+            return 0;
+        case pendingEvent:
+            drain();
+            return 0;
+        case trayEvent:
+            if (lp == WM_LBUTTONUP) show();
+            if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) trayMenu();
+            return 0;
+        case WM_ENDSESSION:
+            if (wp) DestroyWindow(hwnd);
+            return 0;
+        case WM_CLOSE:
+            if (trayAdded)
+                ShowWindow(hwnd, SW_HIDE);
+            else
+                DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            shutdown();
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    static LRESULT CALLBACK window(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto app = reinterpret_cast<App*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            app = static_cast<App*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            app->hwnd = h;
+            SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)app);
+        }
+        return app ? app->handle(msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+    }
+    int run(HINSTANCE mod, bool atLogon) {
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = window;
+        cls.hInstance = mod;
+        cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        cls.lpszClassName = windowClass;
+        cls.hIcon = LoadIconW(mod, MAKEINTRESOURCEW(101));
+        if (!RegisterClassW(&cls)) return 1;
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        fonts.dpi = fitDpi(dpiFor(GetDesktopWindow()), work);
+        int w = std::min(int(work.right - work.left), px(1096));
+        int h = std::min(int(work.bottom - work.top), px(732));
+        int x = work.left + (work.right - work.left - w) / 2, y = work.top + (work.bottom - work.top - h) / 2;
+        if (!CreateWindowExW(0, windowClass, L"Slate VNC", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h,
+                             nullptr, nullptr, mod, this))
+            return 1;
+        init(atLogon);
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_KEYDOWN) {
+                if (msg.wParam == 'A' && GetKeyState(VK_CONTROL) < 0 && GetFocus() != hwnd) {
+                    SendMessageW(GetFocus(), EM_SETSEL, 0, -1);
+                    continue;
+                }
+                if (msg.wParam == VK_TAB) {
+                    tab(GetKeyState(VK_SHIFT) < 0);
+                    continue;
+                }
+                if (msg.wParam == VK_F5) {
+                    scan(true);
+                    continue;
+                }
+                if (msg.wParam == VK_ESCAPE) {
+                    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+                    continue;
+                }
+                if (msg.wParam == VK_RETURN || (msg.wParam == VK_SPACE && GetFocus() == hwnd)) {
+                    if (!(msg.lParam & (1L << 30))) {
+                        if (GetFocus() == hwnd && focus)
+                            action(focus);
+                        else if (!running() && msg.wParam == VK_RETURN)
+                            start();
+                    }
+                    continue;
+                }
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return int(msg.wParam);
+    }
+};
+} // namespace
+} // namespace slate
+int WINAPI wWinMain(HINSTANCE mod, HINSTANCE, LPWSTR cmd, int) {
+    using namespace slate;
+    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\SlateVNC.UI");
+    if (instance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND h = FindWindowW(windowClass, nullptr)) {
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
+        CloseHandle(instance);
+        return 0;
+    }
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
+    int result = 1;
+    try {
+        App app;
+        result = app.run(mod, !wcscmp(cmd, L"--startup"));
+    } catch (const std::exception& e) {
+        MessageBoxA(nullptr, e.what(), "Slate VNC", MB_ICONERROR);
+    }
+    Gdiplus::GdiplusShutdown(token);
+    if (instance) CloseHandle(instance);
+    return result;
+}
