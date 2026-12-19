@@ -1,6 +1,8 @@
 #include "auth.hpp"
 #include "encoding.hpp"
 #include "windows/cadence.hpp"
+#include "windows/duplication.hpp"
+#include <cstring>
 #include <iostream>
 #include <random>
 using namespace slate;
@@ -40,6 +42,49 @@ int main() {
     CHECK(!selectDisplays({b}, {L"a", L"c"}).valid());
     CHECK(!selectDisplays({a, a}, {L"a"}).valid());
     CHECK(selectDisplays({c, b}, {L"c"}).bounds == c.bounds);
+
+    // Pointer-only acquisitions cannot start duplication. The first
+    // presentation must be copied in full, even with dirty rectangles.
+    CHECK(desktopCopy(false, 0, 0) == DesktopCopy::Skip);
+    CHECK(desktopCopy(false, 1, 16) == DesktopCopy::Full);
+    CHECK(desktopCopy(true, 0, 0) == DesktopCopy::Skip);
+    CHECK(desktopCopy(true, 2, 16) == DesktopCopy::Regions);
+    CHECK(desktopCopy(true, 3, 0) == DesktopCopy::Full);
+    CHECK(desktopCopy(true, 4, 262145) == DesktopCopy::Full);
+
+    // Switch sources with different padding, then change one pixel and
+    // finally present a genuinely black desktop.
+    {
+        auto single = selectDisplays({a}, {L"a"});
+        Rect r = single.screen();
+        Composer handoff(single, 1);
+        std::vector<Pixel> pixels(r.w * r.h, 0x123456);
+        auto present = [&] {
+            handoff.blit(r, pixels.data(), r.w * 4);
+            return handoff.publish();
+        };
+        Damage viewer;
+        auto initial = present();
+        CHECK(initial && viewer.take(*initial, r, true, false) == std::vector<Rect>{r});
+        for (auto& pixel : pixels)
+            pixel |= 0xff000000;
+        CHECK(!present());
+        // A byte pitch can put the second scanline at an odd address.
+        Byte rows[17]{};
+        std::memcpy(rows, pixels.data(), 8);
+        std::memcpy(rows + 9, pixels.data(), 8);
+        handoff.blit({63, 63, 2, 2}, rows, 9);
+        CHECK(!handoff.publish());
+        pixels[15 * r.w + 70] ^= 1;
+        auto changed = present();
+        CHECK((changed && viewer.take(*changed, r, false, false) == std::vector<Rect>{{70, 15, 1, 1}}));
+        std::fill(pixels.begin(), pixels.end(), 0);
+        auto black = present();
+        CHECK(black && viewer.take(*black, r, false, false) == std::vector<Rect>{r});
+        black->read(r, pixels.data(), false);
+        CHECK(std::all_of(pixels.begin(), pixels.end(), [](Pixel value) { return value == 0; }));
+    }
+
     Composer canvas(l, 1);
     std::vector<Pixel> source(10000, 0x123456);
     canvas.blit(l.local(a.bounds), source.data(), 400);

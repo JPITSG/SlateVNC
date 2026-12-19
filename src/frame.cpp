@@ -74,6 +74,28 @@ Composer::Composer(const Layout& l, std::uint64_t epoch) {
     staging.resize(frame.tiles.size());
 }
 
+// GDI and DXGI can supply different high bytes for identical desktop RGB.
+static bool sameRgb(Pixel a, Pixel b) {
+    return ((a ^ b) & 0xffffff) == 0;
+}
+
+static bool sameRow(const Pixel* old, const void* source, int width) {
+    if (!std::memcmp(old, source, width * sizeof(Pixel))) return true;
+    auto* bytes = static_cast<const Byte*>(source);
+    auto read = [&](int x) {
+        Pixel pixel;
+        std::memcpy(&pixel, bytes + x * sizeof(Pixel), sizeof(Pixel)); // May be unaligned.
+        return pixel;
+    };
+    // Exit early for changed tiles. The reduction handles rows of padding
+    // differences without branching on every pixel.
+    if (!sameRgb(old[0], read(0))) return false;
+    Pixel diff = 0;
+    for (int i = 1; i < width; ++i)
+        diff |= old[i] ^ read(i);
+    return !(diff & 0xffffff);
+}
+
 void Composer::blit(Rect r, const void* source, int pitch) {
     if (r.empty() || intersect(frame.layout.screen(), r) != r || pitch < r.w * 4)
         throw std::invalid_argument("Invalid capture region");
@@ -93,8 +115,7 @@ void Composer::blit(Rect r, const void* source, int pitch) {
             // identical regions alone unless an earlier write overlaps.
             if (old && dest.dirty.empty()) {
                 int row = 0;
-                while (row < part.h &&
-                       !std::memcmp(old->data + offset + row * tileSize, in + row * pitch, part.w * 4))
+                while (row < part.h && sameRow(old->data + offset + row * tileSize, in + row * pitch, part.w))
                     ++row;
                 if (row == part.h) continue;
             }
@@ -120,9 +141,7 @@ static Rect changes(Rect box, const Tile& tile, const Tile& old) {
     int x = box.x % tileSize, y = box.y % tileSize;
     const Pixel* data = tile.data + y * tileSize + x;
     const Pixel* prev = old.data + y * tileSize + x;
-    auto equal = [&](int row) {
-        return !std::memcmp(data + row * tileSize, prev + row * tileSize, box.w * sizeof(Pixel));
-    };
+    auto equal = [&](int row) { return sameRow(data + row * tileSize, prev + row * tileSize, box.w); };
     int top = 0, bottom = box.h;
     while (top < bottom && equal(top))
         ++top;
@@ -134,11 +153,11 @@ static Rect changes(Rect box, const Tile& tile, const Tile& old) {
         const auto* a = data + j * tileSize;
         const auto* b = prev + j * tileSize;
         int i = 0;
-        while (i < left && a[i] == b[i])
+        while (i < left && sameRgb(a[i], b[i]))
             ++i;
         left = i;
         i = box.w;
-        while (i > right && a[i - 1] == b[i - 1])
+        while (i > right && sameRgb(a[i - 1], b[i - 1]))
             --i;
         right = i;
     }

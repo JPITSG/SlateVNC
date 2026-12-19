@@ -1,5 +1,6 @@
 #include "platform.hpp"
 #include "cadence.hpp"
+#include "duplication.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -142,8 +143,6 @@ struct Duplication final : Source {
     }
 
     bool damage(UINT bytes) {
-        regions.clear();
-        if (!ready || !bytes || bytes > 262144) return false;
         UINT used = 0;
         moves.resize(bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT) + 1);
         if (FAILED(duplicator->GetFrameMoveRects(bytes, moves.data(), &used))) return false;
@@ -176,7 +175,8 @@ struct Duplication final : Source {
         if (FAILED(hr)) return false;
         acquired = true;
         if (info.LastMouseUpdateTime.QuadPart) overlay = info.PointerPosition.Visible != 0;
-        if (ready && !info.LastPresentTime.QuadPart) return true;
+        auto copy = desktopCopy(ready, info.LastPresentTime.QuadPart, info.TotalMetadataBufferSize);
+        if (copy == DesktopCopy::Skip) return true;
         ComPtr<ID3D11Texture2D> texture;
         if (FAILED(resource.As(&texture))) return false;
         D3D11_TEXTURE2D_DESC desc{};
@@ -191,7 +191,8 @@ struct Duplication final : Source {
             desc.MiscFlags = 0;
             if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()))) return false;
         }
-        if (!damage(info.TotalMetadataBufferSize)) regions = {{0, 0, target.w, target.h}};
+        if (copy == DesktopCopy::Full || !damage(info.TotalMetadataBufferSize))
+            regions = {{0, 0, target.w, target.h}};
         for (auto r : regions) {
             D3D11_BOX box{UINT(r.x), UINT(r.y), 0, UINT(r.right()), UINT(r.bottom()), 1};
             context->CopySubresourceRegion(staging.Get(), 0, r.x, r.y, 0, texture.Get(), 0, &box);

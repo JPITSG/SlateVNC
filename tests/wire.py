@@ -174,6 +174,22 @@ def test_probe():
             assert probe.update(131, 75, True)[2] == 20
 
 
+def test_handoff():
+    with fixture("view-only") as (port, signal, _), connect(port) as s:
+        streams = decoder(7)
+        s.sendall(enc(7) + request())
+        assert header(s) == (0, 0, 131, 75, 7)
+        assert tight_rgb(s, streams, 131, 75) == b"".join(
+            pixel(x, y)[::-1] for y in range(75) for x in range(131))
+        # A new source supplies the same desktop with different padding.
+        # The next incremental update should only contain the real change.
+        s.sendall(request(1))
+        signal("padding")
+        signal("change")
+        assert header(s) == (70, 1, 1, 1, 7)
+        assert tight_rgb(s, streams, 1, 1) == b"\xff\xff\xff"
+
+
 def test_startup():
     with fixture("trace") as (port, signal, events):
         address = ("127.0.0.1", port)
@@ -416,6 +432,7 @@ def test_protocol():
 if __name__ == "__main__":
     test_probe()
     test_startup()
+    test_handoff()
     test_initial_strips()
     test_tight_streams()
     test_protocol()

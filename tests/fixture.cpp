@@ -66,6 +66,12 @@ int main(int argc, char** argv) {
         if (cmd == "suspend") server.layout({}, ++epoch);
         if (cmd == "copy") server.copy("outbound");
         if (cmd == "disconnect") server.disconnect();
+        if (cmd == "padding") {
+            // Repaint the top-left tile with identical RGB but a different high byte.
+            std::vector<Pixel> tile(64 * 64, 0xff123456);
+            image->blit({0, 0, 64, 64}, tile.data(), 64 * 4);
+            if (auto frame = image->publish()) server.publish(std::move(frame));
+        }
         if (cmd == "change") {
             Pixel white = 0xffffff;
             image->blit({70, 1, 1, 1}, &white, 4);
