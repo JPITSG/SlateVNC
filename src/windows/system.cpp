@@ -76,14 +76,7 @@ void setDark(bool dark) {
 bool save(const Preferences& p) {
     Registry r(keyPath);
     if (!r.key || !p.settings.password.valid()) return false;
-    Text plain = L"1\n" + widen(p.settings.address) + L"\n" + std::to_wstring(p.settings.port) + L"\n" +
-                 std::to_wstring(p.fps) + L"\n" + (p.acceleration ? L"1" : L"0") +
-                 (p.settings.viewOnly ? L"1" : L"0") + (p.settings.clipboard ? L"1\n" : L"0\n");
-    for (auto& id : p.selected)
-        plain += id + L"\n";
-    plain.reserve(plain.size() + 8);
-    for (Byte b : p.settings.password.value)
-        plain.push_back(b);
+    Text plain = profileText(p);
     DATA_BLOB data{DWORD(plain.size() * 2), reinterpret_cast<BYTE*>(plain.data())};
     Secret secret;
     bool encrypted = CryptProtectData(&data, L"Slate VNC", nullptr, nullptr, nullptr,
@@ -104,40 +97,7 @@ bool load(Preferences& target) {
         s.blob.cbData % 2)
         return false;
     std::wstring_view rest(reinterpret_cast<wchar_t*>(s.blob.pbData), s.blob.cbData / 2);
-    auto line = [&] {
-        auto i = rest.find(L'\n');
-        if (i == rest.npos) throw std::invalid_argument("Missing field");
-        Text result(rest.substr(0, i));
-        rest.remove_prefix(i + 1);
-        return result;
-    };
-    try {
-        Preferences p;
-        if (line() != L"1") return false;
-        Text addr = line();
-        p.settings.address.assign(addr.begin(), addr.end());
-        p.settings.port = std::stoi(line());
-        p.fps = std::stoi(line());
-        if (p.fps != 30 && p.fps != 60 && p.fps != 90 && p.fps != 120 && p.fps != 144) return false;
-        auto flags = line();
-        if (flags.size() != 3 || flags.find_first_not_of(L"01") != Text::npos) return false;
-        p.acceleration = flags[0] == '1';
-        p.settings.viewOnly = flags[1] == '1';
-        p.settings.clipboard = flags[2] == '1';
-        while (rest.size() > 8) {
-            auto id = line();
-            if (id.empty()) return false;
-            p.selected.insert(id);
-        }
-        if (rest.size() != 8) return false;
-        for (int i = 0; i < 8; ++i)
-            p.settings.password.value[i] = Byte(rest[i]);
-        if (!p.settings.password.valid()) return false;
-        target = p;
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return parseProfile(rest, target);
 }
 std::vector<std::string> addresses() {
     std::vector<std::string> ip = {"127.0.0.1", "::1", "0.0.0.0", "::"};

@@ -16,13 +16,15 @@
 > [!WARNING]
 > Use a VPN or SSH tunnel for remote access. Slate VNC requires a password, but [classic VNC authentication](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.2.2) leaves screen, input, and clipboard traffic unencrypted. Never expose the listening port directly to the internet.
 
-1. Open `SlateVNC.exe`. On first launch, only the primary display is selected. Sharing stays off until you start the server.
+1. Run `SlateVNC.exe`, then click its icon in the Windows system tray. Check the hidden icons if needed. On first launch, only the primary display is selected and sharing is off.
 2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one and check the **Shared view** diagram.
 3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **Port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC leaves firewall rules unchanged.
 4. Set a unique password of exactly eight printable ASCII characters. Leave **View only** enabled for screen sharing. Turn it off only if you trust the viewer to control the signed-in desktop.
 5. Click **Start server**. Connect with a viewer that supports VNC password authentication. For a local test with TigerVNC Viewer, enter `127.0.0.1::5900`.
 
-Slate VNC saves your profile when you start the server. Leave the password field empty on later launches to reuse the saved password.
+Slate VNC remembers whether the server was on or off. **Exit** closes the app and keeps that choice for the next launch. Choose **Stop server** before exiting to keep sharing off next time. **Start at sign-in** launches the app in the tray with the same saved state.
+
+Upgrading from 1.0.17 or earlier? Those versions saved your profile without the server state. Click **Start server** once to enable automatic resumption. Leave the password field empty to reuse your saved password.
 
 ## While sharing
 
@@ -49,7 +51,7 @@ An unfamiliar monitor stays private. If the last selected monitor disappears or 
 
 Choose **App updates** in the title bar to compare your version with the latest signed build on GitHub. By default, Slate VNC checks at startup and every hour. It downloads an update in the background and waits until the desktop is unlocked and viewers have disconnected before offering it. Installation always requires your approval.
 
-- **Install and restart** replaces the executable and reopens Slate VNC with sharing stopped. Your saved settings stay in place. Select **Reopen App updates after restart** to see the result.
+- **Install and restart** replaces the executable and restarts Slate VNC in the tray with your saved settings and server state. Select **Reopen App updates after restart** to see the result.
 - **Ignore this version** skips automatic offers for that version. A manual check still offers it and can **Reinstall and restart** the current version. Slate VNC refuses downgrades.
 - **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
 - **Check installation** checks the running copy without installing anything. If a check fails, the dialog explains why and shows **What to do**. Use **Copy details** to share the versions and the explanation. If an automatic download fails, click **Check failed** in the title bar to see the reason.

@@ -14,9 +14,11 @@
 
 ## Tray and storage
 
-Close the window or press Esc to keep the app in the system tray. A viewer count appears in the window. The tray icon alternates between graphite and red every half second while a viewer is connected. Windows may place it in the tray overflow. Left-click to reopen and right-click to start, stop, disconnect all viewers or exit.
+Slate VNC launches in the system tray. Click the icon or run the executable again to open the window. Close the window or press Esc to hide it. Windows may place the icon in the tray overflow. If Windows cannot add the icon, Slate VNC opens the window instead. The tray icon alternates between graphite and red every half second while a viewer is connected.
 
-**Start at sign-in** registers the current executable in the current user’s Run key. It starts the last saved profile in the tray, retrying an unavailable address or port every five seconds for up to two minutes. Turning it off removes the entry. Moving the executable requires updating this setting. Stopping the server leaves the sign-in preference unchanged.
+Right-click the icon to start or stop the server, disconnect viewers or exit. A successful **Start server** saves the profile and enables sharing on subsequent launches. **Stop server** disables it until the next successful start. **Exit**, signing out and restarting after an update preserve that choice. Without a readable profile and a saved enabled state, the server stays off. Profiles from 1.0.17 and earlier retain their settings and need one manual start to record the enabled state.
+
+**Start at sign-in** registers the current executable in the current user’s Run key. Turning it off removes the entry. Moving the executable requires updating this setting. This option controls when the app launches. The same saved server state applies at sign-in and on manual launches. When resuming, Slate VNC retries an unavailable address or port every five seconds for up to two minutes. **Stop server** cancels those retries.
 
 The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The theme preference is stored separately there. Activity retains up to 256 entries in memory, including viewer addresses. **Copy log** copies them to the clipboard. Review the text before sharing. To uninstall, disable sign-in startup, exit from the tray, remove the executable and optionally delete this registry key.
 

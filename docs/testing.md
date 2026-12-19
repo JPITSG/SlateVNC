@@ -15,6 +15,7 @@ ctest --test-dir build/test -C Release --output-on-failure
 Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames and partial requests.
+- Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
 - Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
@@ -22,6 +23,16 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
+
+## Tray startup in 1.0.18
+
+Use an isolated Windows account and a loopback address. Run the following checks with the tray icon available.
+
+1. Launch with a fresh profile. Verify the main window stays hidden and the tray reports **Stopped**. Click the icon to open the window, hide it, then run the executable again. The existing window should open.
+2. Select a display, set a password and start the server. Choose **Exit** in the tray and relaunch. Check that the window stays hidden and a viewer can authenticate and receive pixels with the saved settings.
+3. Choose **Stop server** in the tray. Check that the window stays hidden and the port closes. Exit, relaunch and confirm the server stays off. Repeat using the window's stop button.
+4. With **Start at sign-in** checked, repeat both states across sign-out and sign-in. Reserve the saved port during a launch with the server enabled. Check that releasing it lets the server start, then repeat and choose **Stop server** while waiting. The next retry and the next launch should both leave the port closed.
+5. Launch with a profile saved by 1.0.17. Check that the server stays off, the existing password and display choices work on manual start, and the next launch resumes sharing.
 
 ## Publishing updates
 
@@ -31,7 +42,7 @@ Use the signed build only on the release machine. The signing key lives outside 
 2. Verify the pair with `python3 tools/release.py` and run the tests above. A normal build can change `dist/SlateVNC.exe` without regenerating the ticket. Run the signed build last.
 3. Review the release files and commit the source, version, `dist/` changes and `updater/slate.ticket` together. Pushing that commit to `main` publishes the update.
 
-To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check cancellation, ignoring a release, a manual check and **Install and restart** with the reopen option selected. Confirm that the new app reports the expected version with sharing stopped. Repeat with a protected Program Files installation and check that cancelling Windows approval leaves the old copy unchanged.
+To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check cancellation, ignoring a release, a manual check and **Install and restart** with the reopen option selected. Confirm the new version and the saved server state. Upgrades from 1.0.17 and earlier start stopped. Repeat with a protected Program Files installation and check that cancelling Windows approval leaves the old copy unchanged.
 
 The Windows **updates** test uses synthetic folder and file permissions with the current account's token. It covers personal ownership, explicit grants and denials, deletion through the parent folder, shared writers, portable copies and protected installations. For an interactive check, launch 1.0.8 or later normally and use **Check installation**. Confirm that a personal writable copy can reinstall without a Windows approval prompt. A protected copy should require approval. Verify that making the test executable read-only blocks replacement and that restoring access allows a fresh check.
 

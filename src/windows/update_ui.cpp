@@ -29,8 +29,7 @@ void Dialog::init(HWND parent, bool restored) {
     if (finish(open)) {
         if (open) {
             available = current.text();
-            status(L"Slate VNC was updated", L"The new version started successfully. Sharing is stopped.",
-                   Tone::Success);
+            status(L"Slate VNC was updated", L"The new version started successfully.", Tone::Success);
             pending = true;
         }
     } else if (!restored)
@@ -83,7 +82,7 @@ void Dialog::inspect(bool manual) {
                Tone::Success);
     else
         status(newer ? L"A Slate VNC update is ready" : L"Slate VNC is up to date",
-               access + L" Sharing will stop on restart. Your settings will be kept.",
+               access + L" Restarting keeps your settings and the server’s on/off state.",
                newer ? Tone::Normal : Tone::Success);
 }
 

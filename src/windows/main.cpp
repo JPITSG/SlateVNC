@@ -155,6 +155,7 @@ struct App final : Events {
     Text hint, rate;
     const Theme& palette() const { return night ? dark : light; }
     bool running() const { return server.running(); }
+    bool serverEnabled() const { return running() || retries != 0; }
     void redraw() { InvalidateRect(hwnd, nullptr, FALSE); }
     int px(int v) const { return fonts.px(v); }
     int dip(int v) const { return fonts.dip(v); }
@@ -214,7 +215,6 @@ struct App final : Events {
         retries = 0;
     }
     void changed() {
-        cancelRetry();
         changes = true;
         failed = false;
         hint.clear();
@@ -298,7 +298,7 @@ struct App final : Events {
         AppendMenuW(m, MF_STRING, 1, L"Open Slate VNC");
         SetMenuDefaultItem(m, 1, FALSE);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, 2, running() ? L"Stop server" : L"Start server");
+        AppendMenuW(m, MF_STRING, 2, serverEnabled() ? L"Stop server" : L"Start server");
         AppendMenuW(m, MF_STRING | (stats.viewers ? 0 : MF_GRAYED), 3, L"Disconnect all viewers");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 4, L"Exit");
@@ -310,8 +310,9 @@ struct App final : Events {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         if (cmd == 1) show();
         if (cmd == 2) {
+            bool starting = !serverEnabled();
             action(Toggle);
-            if (!running()) show();
+            if (starting && !running()) show();
         }
         if (cmd == 3) action(Disconnect);
         if (cmd == 4) DestroyWindow(hwnd);
@@ -336,7 +337,7 @@ struct App final : Events {
     }
     void editState() {
         for (auto h : edits)
-            SendMessageW(h, EM_SETREADONLY, running(), 0);
+            SendMessageW(h, EM_SETREADONLY, serverEnabled(), 0);
     }
     void activateLayout() {
         selected = selectDisplays(active, prefs.selected);
@@ -421,8 +422,13 @@ struct App final : Events {
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         AddClipboardFormatListener(hwnd);
         SetTimer(hwnd, 1, 500, nullptr);
-        if (atLogon && startup && loaded) start(true);
-        if (!atLogon || (!running() && !retries) || !trayAdded) show();
+#ifdef SLATE_UI_TEST
+        (void)atLogon;
+        show();
+#else
+        if (loaded && prefs.serverEnabled && (!atLogon || startup)) start(true);
+        if (!trayAdded) show();
+#endif
         SetTimer(hwnd, 4, 60 * 60 * 1000, nullptr);
         updates.init(hwnd, restored);
     }
@@ -435,6 +441,7 @@ struct App final : Events {
         cancelRetry();
         WTSUnRegisterSessionNotification(hwnd);
         RemoveClipboardFormatListener(hwnd);
+        // Exiting tears down the listener without changing the saved Start/Stop choice.
         server.stop();
         capture.configure({}, false, 60);
         updates.shutdown();
@@ -444,13 +451,12 @@ struct App final : Events {
         if (fieldBrush) DeleteObject(fieldBrush);
     }
 
-    void start(bool atLogon = false) {
+    void start(bool resume = false) {
 #ifdef SLATE_UI_TEST
-        (void)atLogon;
+        (void)resume;
         return;
 #else
         if (running()) return;
-        if (!atLogon) cancelRetry();
         auto ip = field(edits[0]), port = field(edits[1]);
         Preferences next = prefs;
         auto& s = next.settings;
@@ -472,11 +478,17 @@ struct App final : Events {
                 return message(L"Use exactly eight printable ASCII characters for the VNC password.", true);
         }
         if (!s.password.valid()) return message(L"Enter an eight-character VNC password.", true);
-        if (!selected.valid() && (!atLogon || prefs.selected.empty()))
+        if (!selected.valid() && (!resume || prefs.selected.empty())) {
+            if (retries) {
+                cancelRetry();
+                editState();
+                notification();
+            }
             return message(L"Select at least one display and keep the shared view under 40 megapixels.",
                            true);
+        }
         bool local = s.address == "::1" || s.address.rfind("127.", 0) == 0;
-        if (!local && !atLogon && (changes || !prefs.settings.password.valid())) {
+        if (!local && !resume && (changes || !prefs.settings.password.valid())) {
             if (MessageBoxW(
                     hwnd,
                     L"Classic VNC does not encrypt screen, keyboard or clipboard data.\n\n"
@@ -491,17 +503,21 @@ struct App final : Events {
             try {
                 server.start(s);
             } catch (const BindError&) {
-                if (!atLogon || retries >= 24 || !SetTimer(hwnd, 3, 5000, nullptr)) throw;
+                if (!resume || retries >= 24 || !SetTimer(hwnd, 3, 5000, nullptr)) throw;
                 if (++retries == 1) {
+                    editState();
                     message(L"Waiting for the saved address and port. Retrying for two minutes.");
                     notification();
                 }
                 return;
             }
             cancelRetry();
+            next.serverEnabled = true;
             if (!save(next)) {
                 server.stop();
-                if (atLogon) show();
+                editState();
+                notification();
+                if (resume) show();
                 return message(L"Windows could not protect and save the profile. Server stopped.", true);
             }
             prefs = next;
@@ -523,11 +539,12 @@ struct App final : Events {
             editState();
             notification();
             message(widen(e.what()), true);
-            if (atLogon) show();
+            if (resume) show();
         }
 #endif
     }
     void stop() {
+        cancelRetry();
         server.stop();
         capture.configure({}, false, 60);
         stats = {};
@@ -537,6 +554,12 @@ struct App final : Events {
         editState();
         notification();
         record(L"Server stopped");
+        prefs.serverEnabled = false;
+        if (!save(prefs)) {
+            message(L"Stopped, but Windows could not save this change. The server may restart next time.",
+                    true);
+            show();
+        }
     }
 
     void popup(int action) {
@@ -579,7 +602,7 @@ struct App final : Events {
             activateLayout();
             record(d.name + (prefs.selected.count(d.id) ? L" added to the shared view"
                                                         : L" removed from the shared view"));
-            if (running()) {
+            if (serverEnabled()) {
                 changes = !save(prefs);
                 if (changes)
                     message(L"Selection changed for this session only. Windows could not save it.", true);
@@ -621,11 +644,11 @@ struct App final : Events {
                 L"Connect your viewer to the bind address and port. For all interfaces, use this PC’s "
                 L"network address. "
                 L"Use a VPN or SSH tunnel on untrusted networks. Classic VNC is unencrypted.\n\n"
-                L"Closing this window keeps the app in the system tray. A flashing red icon means a viewer "
-                L"is connected. "
-                L"Right-click the icon to stop sharing or exit.\n\n"
+                L"Slate VNC starts in the system tray. Click the icon to open this window. A flashing red "
+                L"icon means a viewer is connected. Right-click to stop sharing or exit. "
+                L"Start server and Stop server also set the state for the next launch.\n\n"
                 L"Turn off View only to allow remote input. Text clipboard shares new text with viewers. "
-                L"Start at sign-in launches the last saved profile.\n\n"
+                L"Start at sign-in opens the app in the tray when you sign in to Windows.\n\n"
                 L"Tab moves between controls. Press Space to activate, F5 to rescan, and Esc to hide.",
                 L"Slate VNC  " SLATE_VERSION, MB_ICONINFORMATION);
             break;
@@ -645,29 +668,29 @@ struct App final : Events {
                 return std::none_of(active.begin(), active.end(), [&](auto& d) { return d.id == key; });
             });
             changed();
-            if (running()) {
+            if (serverEnabled()) {
                 changes = !save(prefs);
                 if (changes) message(L"Could not save the selection.", true);
             }
             break;
         case Addresses:
         case Fps:
-            if (!running()) popup(id);
+            if (!serverEnabled()) popup(id);
             break;
         case ViewOnly:
-            if (!running()) {
+            if (!serverEnabled()) {
                 prefs.settings.viewOnly = !prefs.settings.viewOnly;
                 changed();
             }
             break;
         case Clipboard:
-            if (!running()) {
+            if (!serverEnabled()) {
                 prefs.settings.clipboard = !prefs.settings.clipboard;
                 changed();
             }
             break;
         case GPU:
-            if (!running()) {
+            if (!serverEnabled()) {
                 prefs.acceleration = !prefs.acceleration;
                 changed();
             }
@@ -678,9 +701,9 @@ struct App final : Events {
                 message(L"Could not update the Windows sign-in setting.", true);
             else {
                 startup = !startup;
-                if (!startup) cancelRetry();
-                message(startup ? L"Start at sign-in enabled. The last saved profile will run."
-                                : L"Start at sign-in disabled.");
+                message(startup
+                            ? L"Slate VNC will start in the tray at sign-in and remember the server state."
+                            : L"Start at sign-in disabled.");
             }
 #endif
             break;
@@ -700,7 +723,7 @@ struct App final : Events {
             server.disconnect();
             break;
         case Toggle:
-            if (running())
+            if (serverEnabled())
                 stop();
             else
                 start();
@@ -857,8 +880,9 @@ struct App final : Events {
         g.box({20, y, mid - 27, 154}, 10, t.base, t.line);
         g.box({mid + 7, y, w - mid - 27, 154}, 10, t.base, t.line);
         g.label({37, y + 9, 159, 28}, L"Connection", Strong, t.text);
-        g.label({mid - 238, y + 9, 214, 28}, running() ? L"Stop the server to edit" : L"VNC authentication",
-                Small, t.muted, DT_RIGHT);
+        g.label({mid - 238, y + 9, 214, 28},
+                serverEnabled() ? L"Stop the server to edit" : L"VNC authentication", Small, t.muted,
+                DT_RIGHT);
         int portX = mid - 275, passX = mid - 185;
         auto edit = [&](int index, int x, int width, const Text& title) {
             HWND e = edits[index];
@@ -874,9 +898,10 @@ struct App final : Events {
             if (left != current.left || top != current.top || current.right - left != px(textWidth) ||
                 current.bottom - top != eh)
                 SetWindowPos(e, nullptr, left, top, px(textWidth), eh, SWP_NOZORDER | SWP_NOACTIVATE);
-            if (!running()) hit(r, Address + index);
+            if (!serverEnabled()) hit(r, Address + index);
             if (index == 0)
-                button(Addresses, {x + width - 32, r.y + 2, 29, 29}, Chevron, L"", false, false, !running());
+                button(Addresses, {x + width - 32, r.y + 2, 29, 29}, Chevron, L"", false, false,
+                       !serverEnabled());
         };
         edit(0, 37, portX - 47, L"Bind address");
         edit(1, portX, 80, L"Port");
@@ -887,10 +912,12 @@ struct App final : Events {
                 Small, t.subtle);
         int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
         g.label({rx, y + 9, 166, 28}, L"Session", Strong, t.text);
-        button(Fps, {w - 149, y + 10, 112, 29}, Speed, num(prefs.fps) + L" fps", true, false, !running());
-        check(ViewOnly, rx, y + 53, dx - rx - 4, L"View only", prefs.settings.viewOnly, !running());
-        check(Clipboard, dx, y + 53, w - dx - 29, L"Text clipboard", prefs.settings.clipboard, !running());
-        check(GPU, rx, y + 88, dx - rx - 4, L"GPU capture", prefs.acceleration, !running());
+        button(Fps, {w - 149, y + 10, 112, 29}, Speed, num(prefs.fps) + L" fps", true, false,
+               !serverEnabled());
+        check(ViewOnly, rx, y + 53, dx - rx - 4, L"View only", prefs.settings.viewOnly, !serverEnabled());
+        check(Clipboard, dx, y + 53, w - dx - 29, L"Text clipboard", prefs.settings.clipboard,
+              !serverEnabled());
+        check(GPU, rx, y + 88, dx - rx - 4, L"GPU capture", prefs.acceleration, !serverEnabled());
         check(Startup, dx, y + 88, w - dx - 29, L"Start at sign-in", startup, true);
         g.label({rx, y + 117, w - rx - 37, 25},
                 prefs.settings.viewOnly ? L"Viewers can’t send keyboard or mouse input."
@@ -927,7 +954,9 @@ struct App final : Events {
         g.line(0, h - 62, w, t.line);
         Text note = hint;
         if (note.empty()) {
-            if (running())
+            if (retries)
+                note = L"Waiting for the saved address and port.";
+            else if (running())
                 note = locked              ? L"Session locked"
                        : !selected.valid() ? L"Waiting for a selected display"
                                            : endpoint() + (prefs.settings.viewOnly ? L"  ·  View only"
@@ -943,8 +972,8 @@ struct App final : Events {
         if (running())
             button(Disconnect, {w - 321, h - 48, 151, 34}, Unplug, L"Disconnect all", true, false,
                    stats.viewers > 0);
-        button(Toggle, {w - 158, h - 48, 138, 34}, running() ? Stop : Start,
-               running() ? L"Stop server" : L"Start server", true, true);
+        button(Toggle, {w - 158, h - 48, 138, 34}, serverEnabled() ? Stop : Start,
+               serverEnabled() ? L"Stop server" : L"Start server", true, true);
     }
     void render() {
         PAINTSTRUCT ps{};
@@ -1119,7 +1148,7 @@ struct App final : Events {
                 updates.poll();
             }
             if (wp == 4 && initialized) updates.hourly();
-            if (wp == 3 && startup && retries) {
+            if (wp == 3 && retries) {
                 KillTimer(hwnd, 3);
                 start(true);
             }
@@ -1211,7 +1240,7 @@ struct App final : Events {
                     if (!(msg.lParam & (1L << 30))) {
                         if (GetFocus() == hwnd && focus)
                             action(focus);
-                        else if (!running() && msg.wParam == VK_RETURN)
+                        else if (!serverEnabled() && msg.wParam == VK_RETURN)
                             start();
                     }
                     continue;

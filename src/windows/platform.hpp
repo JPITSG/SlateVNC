@@ -2,7 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include "server.hpp"
+#include "profile.hpp"
 #include <map>
 #include <condition_variable>
 #include <mutex>
@@ -13,12 +13,6 @@ using Text = std::wstring;
 inline Text widen(const std::string& s) {
     return {s.begin(), s.end()};
 }
-struct Preferences {
-    Settings settings;
-    Selection selected;
-    bool acceleration = true;
-    int fps = 60;
-};
 bool load(Preferences&);
 bool save(const Preferences&);
 bool autoStart();

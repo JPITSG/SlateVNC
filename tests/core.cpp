@@ -2,6 +2,7 @@
 #include "encoding.hpp"
 #include "windows/cadence.hpp"
 #include "windows/duplication.hpp"
+#include "windows/profile.hpp"
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -27,6 +28,28 @@ int main() {
         CHECK(cadence.next(start + 2004ms, false) > start + 2010ms);
     }
     Password password{{'T', 'e', 's', 't', '1', '2', '3', '!'}};
+    {
+        Preferences p;
+        CHECK(!p.serverEnabled);
+        // A saved password in an older profile is not a recorded Start choice.
+        CHECK(parseProfile(L"1\n::1\n5910\n90\n011\na\nc\nTest123!", p));
+        CHECK(!p.serverEnabled && p.settings.password.value == password.value);
+        for (bool enabled : {true, false}) {
+            p.serverEnabled = enabled;
+            Preferences loaded;
+            CHECK(parseProfile(profileText(p), loaded));
+            CHECK(loaded.serverEnabled == enabled);
+            CHECK(loaded.settings.address == "::1" && loaded.settings.port == 5910);
+            CHECK(loaded.settings.viewOnly && loaded.settings.clipboard && !loaded.acceleration);
+            CHECK(loaded.fps == 90 && loaded.settings.password.value == password.value);
+            CHECK((loaded.selected == Selection{L"a", L"c"}));
+        }
+        Preferences empty;
+        CHECK(!parseProfile(L"2\n::1\n5910\n90\n011\na\nTest123!", empty));
+        CHECK(!parseProfile(L"2\n::1\n5910\n90\n0112\na\nTest123!", empty));
+        CHECK(!parseProfile(L"2\n::1\n5910\n90\n0111\na\nshort", empty));
+        CHECK(!empty.serverEnabled && !empty.settings.password.valid());
+    }
     Block n{};
     for (int i = 0; i < 16; ++i)
         n[i] = Byte(i);
