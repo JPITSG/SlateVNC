@@ -25,6 +25,16 @@ void roundBox(G::Graphics& g, float x, float y, float w, float h, float radius, 
     g.FillPath(&b, &path);
 }
 } // namespace
+int dpiFor(HWND h) {
+    using Fn = UINT(WINAPI*)(HWND);
+    auto f = reinterpret_cast<Fn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+    if (f) return int(f(h));
+    HDC dc = GetDC(h);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(h, dc);
+    return dpi;
+}
 Fonts::Fonts() {
     HMODULE mod = GetModuleHandleW(nullptr);
     for (int i = 0; i < 4; ++i) {
@@ -123,6 +133,11 @@ void Draw::icon(Icon i, int x, int y, int size, Color c) {
     auto rect = [&](int a, int b, int w, int h) { g.DrawRectangle(&p, a, b, w, h); };
     auto ellipse = [&](int a, int b, int w) { g.DrawEllipse(&p, a, b, w, w); };
     switch (i) {
+    case Download:
+        lines({{3, 15}, {3, 20}, {21, 20}, {21, 15}});
+        lines({{12, 3}, {12, 15}});
+        lines({{7, 10}, {12, 15}, {17, 10}});
+        break;
     case Hide:
         lines({{3, 3}, {21, 21}});
         g.DrawBezier(&p, 3, 11, 6, 5, 11, 3, 17, 7);

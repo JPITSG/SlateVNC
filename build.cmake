@@ -9,8 +9,13 @@ else()
 endif()
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -S "${root}" -B "${out}" ${platform}
-          -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DSLATE_UI_TEST=OFF
+          -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DSLATE_UI_TEST=OFF -DSLATE_STAGE_RELEASE=ON
   COMMAND_ERROR_IS_FATAL ANY)
 execute_process(
   COMMAND "${CMAKE_COMMAND}" --build "${out}" --config Release --target dist
   COMMAND_ERROR_IS_FATAL ANY)
+if(RELEASE)
+  find_program(Python3_EXECUTABLE NAMES python3 python REQUIRED)
+  execute_process(COMMAND "${Python3_EXECUTABLE}" "${root}/tools/release.py" --sign
+                  COMMAND_ERROR_IS_FATAL ANY)
+endif()

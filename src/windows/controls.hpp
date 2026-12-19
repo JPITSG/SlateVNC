@@ -41,9 +41,11 @@ enum Icon {
     Info,
     Sliders,
     Arrow,
-    Hide
+    Hide,
+    Download
 };
 enum Font { Body, Small, Medium, Strong, Heading, Mono, Tag, Field, FontCount };
+int dpiFor(HWND window);
 struct Fonts {
     HFONT font[FontCount]{};
     HANDLE files[4]{};

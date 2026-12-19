@@ -20,6 +20,14 @@ Close the window or press Esc to keep the app in the system tray. A viewer count
 
 The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The theme preference is stored separately there. Activity retains up to 256 entries in memory, including viewer addresses. **Copy log** copies them to the clipboard. Review the text before sharing. To uninstall, disable sign-in startup, exit from the tray, remove the executable and optionally delete this registry key.
 
+## Update verification and recovery
+
+Slate VNC fetches [a signed release record](../updater/slate.ticket) over HTTPS from the public GitHub repository. The check sends no display identifiers, VNC credentials, settings, or activity logs. Only newer, unignored releases trigger automatic downloads. The app stores the automatic check preference and the version to skip as `AutoCheckForUpdates` and `IgnoredUpdateVersion` under `HKCU\Software\SlateVNC`.
+
+The app verifies the record with its embedded RSA public key, then checks the executable's length, SHA-256 digest and x64 image type. The installer repeats those checks and verifies the staged file's Windows version and original filename before closing the current copy. If the repository changes between requests, a mismatched download is rejected. Check again in a moment.
+
+For `Program Files\SlateVNC`, the installed executable requests Windows approval and checks that the folder and application have restricted write permissions. A temporary helper replaces only `SlateVNC.exe` in the same folder and starts it under the original user account. If the new app fails to launch or exits before confirming startup, the helper attempts to restore the previous version. If startup stalls, it leaves a `.bak` file beside the executable. Keep that file until you confirm the new version works.
+
 ## Performance
 
 - **GPU capture** uses [DXGI Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) on compatible outputs. Displays on the same adapter share a Direct3D device. The server [queues copies](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-copysubresourceregion) for all selected outputs before waiting for pixels. Rotated outputs and unavailable duplication paths use per-display GDI capture. The activity header shows which path is in use.

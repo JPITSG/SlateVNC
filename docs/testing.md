@@ -5,8 +5,9 @@
 Install Python 3 and PyCryptodome in the environment CMake will discover. The Python harness implements an independent client on loopback. It uses a fixed synthetic password and desktop. No real user settings, monitor data or clipboard are read by the fixture.
 
 ```sh
-python -m pip install pycryptodome
-cmake -S . -B build/test -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+python -m pip install pycryptodome pefile
+python tools/release.py
+cmake -S . -B build/test -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DSLATE_STAGE_RELEASE=OFF
 cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release --output-on-failure
 ```
@@ -16,7 +17,18 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare a reconstructed viewer with 500 randomized steps including skipped frames and partial requests.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
+- On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
+
+## Publishing updates
+
+Use the signed build only on the release machine. The signing key lives outside the repository in `~/.config/slatevnc/release-signing.pem` with owner-only permissions. Keep a private backup. Existing installations trust the matching [public key](../updater/public_key.hpp).
+
+1. Update `VERSION`, then build with `cmake -DRELEASE=ON -P build.cmake`. The release step requires Python 3, PyCryptodome and pefile. It checks the Windows executable and signs its version, length and SHA-256 digest.
+2. Verify the pair with `python3 tools/release.py` and run the tests above. A normal build can change `dist/SlateVNC.exe` without regenerating the ticket. Run the signed build last.
+3. Review the release files and commit the source, version, `dist/` changes and `updater/slate.ticket` together. Pushing that commit to `main` publishes the update.
+
+To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check cancellation, ignoring a release, a manual check and **Install and restart** with the reopen option selected. Confirm that the new app reports the expected version with sharing stopped. Repeat under Program Files and check that cancelling Windows approval leaves the old copy unchanged.
 
 ## Independent clients
 

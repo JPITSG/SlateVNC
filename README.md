@@ -45,6 +45,16 @@ This screenshot shows a loopback connection to the release executable. The scree
 
 An unfamiliar monitor stays private. If the last selected monitor disappears or Windows locks the session, Slate VNC disconnects viewers. Monitor selection limits capture and pointer targets. Keyboard focus and the clipboard still belong to the whole Windows session. **Text clipboard** is off by default.
 
+## App updates
+
+Choose **App updates** in the title bar to compare your version with the latest signed build on GitHub. By default, Slate VNC checks at startup and every hour. It downloads an update in the background and waits until the desktop is unlocked and viewers have disconnected before offering it. Installation always requires your approval.
+
+- **Install and restart** replaces the executable and reopens Slate VNC with sharing stopped. Your saved settings stay in place. Select **Reopen App updates after restart** to see the result.
+- **Ignore this version** skips automatic offers for that version. A manual check still offers it and can **Reinstall and restart** the current version. Slate VNC refuses downgrades.
+- **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
+
+Keep the filename `SlateVNC.exe`. Run portable copies as a standard user in a writable folder. Updating an installation in `Program Files\SlateVNC` requires Windows administrator approval. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).
+
 ## Capture and compatibility
 
 - **Lossless updates.** Full-color mode preserves captured RGB values. Slate VNC can send a change as small as one pixel and uses up to four compression streams for large Tight updates.
@@ -63,8 +73,10 @@ Run this command from the repository root.
 cmake -P build.cmake
 ```
 
-The build reads [VERSION](VERSION) and writes the Windows x64 release to `dist/SlateVNC.exe`. It keeps the two preceding releases as `SlateVNC-<version>.exe` and refreshes `dist/VERSION` and `dist/SHA256SUMS`. Rebuilding the same version replaces that copy. Debug builds and the screenshot fixture leave `dist/` alone.
+The build reads [VERSION](VERSION) and writes the Windows x64 release to `dist/SlateVNC.exe`. It keeps the two preceding releases as `SlateVNC-<version>.exe` and refreshes `dist/VERSION` and `dist/SHA256SUMS`. Rebuilding the same version replaces that copy. Debug builds and the screenshot fixture leave `dist/` alone. Local builds require no signing key. See [publishing updates](docs/testing.md#publishing-updates) for the separate release procedure.
 
 ## License
 
 Slate VNC is available under the [MIT License](LICENSE). The executable embeds the project license and notices for Mbed TLS (Apache 2.0), zlib-ng, and the bundled [Inter](assets/fonts/Inter-OFL.txt) and [Cascadia Code](assets/fonts/CascadiaCode-OFL.txt) font subsets. The MinGW builds also include the [winpthreads notices](licenses/winpthreads.txt).
+
+The update flow adapts code from [K1 Max Manager](https://github.com/JPITSG/K1MaxManager) under its [MIT license](licenses/keyboard.txt).

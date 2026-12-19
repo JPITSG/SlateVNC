@@ -1,0 +1,53 @@
+#pragma once
+#include <windows.h>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace slate::update {
+using Bytes = std::vector<std::uint8_t>;
+using Buffer = std::span<const std::uint8_t>;
+struct Version {
+    std::uint16_t major, minor, patch;
+    auto operator<=>(const Version&) const = default;
+    std::wstring text() const {
+        return std::to_wstring(major) + L"." + std::to_wstring(minor) + L"." + std::to_wstring(patch);
+    }
+};
+inline constexpr Version current{SLATE_VERSION_NUMBERS};
+inline constexpr size_t ticketSize = 320;
+inline constexpr wchar_t filename[] = L"SlateVNC.exe";
+struct Release {
+    Version version;
+    std::uint32_t size;
+    std::array<std::uint8_t, 32> digest;
+};
+
+bool readRelease(Buffer ticket, Release& release);
+bool verifyImage(const Release& release, Buffer image);
+bool verifyPackage(Buffer data, Release& release);
+bool versionMatches(const std::wstring& path, const Release& release);
+inline bool shouldDownload(Version installed, Version available, bool automatic,
+                           const std::wstring& ignored) {
+    if (!automatic) return available >= installed;
+    return available > installed && available.text() != ignored;
+}
+struct Request {
+    bool automatic{};
+    std::wstring ignored;
+    std::atomic<bool> cancel{};
+    std::atomic<int> progress{-1};
+    // Access the result only after joining the worker.
+    std::wstring error;
+    Release available{};
+    Bytes package;
+};
+
+void check(Request& request);
+DWORD install(HWND owner, const Bytes& package, bool reopen);
+bool command(const wchar_t* line, DWORD& result);
+bool finish(bool& reopen);
+} // namespace slate::update

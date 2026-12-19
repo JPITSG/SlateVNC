@@ -1,0 +1,42 @@
+#pragma once
+#include "controls.hpp"
+#include "update.hpp"
+#include <future>
+
+namespace slate::update {
+class Dialog {
+    Server& server;
+    const bool& locked;
+    const bool& night;
+    HWND owner{}, window{};
+    std::unique_ptr<Fonts> fonts;
+    std::unique_ptr<Request> request;
+    std::future<void> worker;
+    bool automatic = true, pending = false, ready = false, newer = false, reopen = false, applying = false;
+    Text ignored, available, heading, message, caption = L"App updates";
+    enum class Tone { Normal, Error, Success } tone{};
+    const Theme& palette() const { return night ? dark : light; }
+    void refresh();
+    void status(Text title, Text detail, Tone style = Tone::Normal);
+    void cancel();
+    void start(bool automaticCheck);
+    void show();
+    void action(int id);
+    void layout();
+    void paint();
+    void drawButton(DRAWITEMSTRUCT& item);
+    static INT_PTR CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
+
+  public:
+    Dialog(Server& s, const bool& isLocked, const bool& isDark)
+        : server(s), locked(isLocked), night(isDark) {}
+    void init(HWND parent, bool restored);
+    void shutdown();
+    void poll();
+    void hourly();
+    bool checking() const { return worker.valid(); }
+    const Text& label() const { return caption; }
+    HWND handle() const { return window; }
+    void click();
+};
+} // namespace slate::update

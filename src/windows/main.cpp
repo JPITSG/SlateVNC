@@ -1,4 +1,4 @@
-#include "controls.hpp"
+#include "update_ui.hpp"
 #include <objidl.h>
 #include <gdiplus.h>
 #include <dwmapi.h>
@@ -14,6 +14,7 @@ constexpr wchar_t windowClass[] = L"SlateVNC.Main";
 constexpr UINT trayEvent = WM_APP + 10, pendingEvent = WM_APP + 11;
 enum Action {
     Idle,
+    AppUpdates,
     Identify,
     ThemeButton,
     RefreshButton,
@@ -50,16 +51,6 @@ Text field(HWND h) {
     wchar_t text[128]{};
     GetWindowTextW(h, text, 128);
     return text;
-}
-int dpiFor(HWND h) {
-    using Fn = UINT(WINAPI*)(HWND);
-    auto f = reinterpret_cast<Fn>(
-        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
-    if (f) return int(f(h));
-    HDC dc = GetDC(h);
-    int dpi = GetDeviceCaps(dc, LOGPIXELSX);
-    ReleaseDC(h, dc);
-    return dpi;
 }
 int fitDpi(int dpi, RECT work) {
     return std::min({dpi, int(work.right - work.left) * 96 / 940, int(work.bottom - work.top) * 96 / 600});
@@ -133,6 +124,7 @@ struct App final : Events {
     int width = 1080, height = 724;
     bool night = false, startup = false, trayAdded = false, blink = false, locked = false, failed = false;
     bool changes = false, initialized = false, settingFields = false;
+    update::Dialog updates{server, locked, night};
     UINT taskbarCreated{};
     unsigned ticks{}, retries{};
     Stats stats{}, previous{};
@@ -352,7 +344,7 @@ struct App final : Events {
         else if (force)
             record(L"Display list refreshed");
     }
-    void init(bool atLogon) {
+    void init(bool atLogon, bool restored) {
         for (int i = 0; i < 3; ++i) {
             DWORD style = WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | (i == 2 ? ES_PASSWORD : 0) |
                           (i == 1 ? ES_NUMBER : 0);
@@ -407,17 +399,21 @@ struct App final : Events {
         SetTimer(hwnd, 1, 500, nullptr);
         if (atLogon && startup && loaded) start(true);
         if (!atLogon || (!running() && !retries) || !trayAdded) show();
+        SetTimer(hwnd, 4, 60 * 60 * 1000, nullptr);
+        updates.init(hwnd, restored);
     }
 
     void shutdown() {
         initialized = false;
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, 4);
         KillTimer(hwnd, 2);
         cancelRetry();
         WTSUnRegisterSessionNotification(hwnd);
         RemoveClipboardFormatListener(hwnd);
         server.stop();
         capture.configure({}, false, 60);
+        updates.shutdown();
         notification(true);
         if (normal) DestroyIcon(normal);
         if (live) DestroyIcon(live);
@@ -580,6 +576,9 @@ struct App final : Events {
         case CloseButton:
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             break;
+        case AppUpdates:
+            updates.click();
+            break;
         case Identify:
             identify(active, px(132));
             break;
@@ -696,6 +695,7 @@ struct App final : Events {
                  activeFocus = focus == id && GetFocus() == hwnd;
             Color fill = primary ? t.button : over ? t.hover : border ? t.base : CLR_INVALID;
             Color ink = enabled ? (primary ? t.onButton : t.text) : t.muted;
+            if (id == AppUpdates && updates.checking()) ink = t.red;
             if (id == CloseButton && over) {
                 fill = RGB(202, 40, 44);
                 ink = RGB(255, 255, 255);
@@ -727,12 +727,19 @@ struct App final : Events {
         auto s = status();
         DrawIconEx(g.dc, px(14), px(13), fonts.icon, px(18), px(18), 0, nullptr, DI_NORMAL);
         g.label({42, 0, 85, 44}, L"Slate VNC", Strong, t.text);
-        g.label({126, 0, 16, 44}, L"/", Heading, t.edge);
-        g.label({145, 0, 124, 44}, L"Server manager", Body, t.subtle);
-        g.box({264, 12, 56, 20}, 5, t.base, t.line);
-        g.label({264, 12, 56, 20}, SLATE_VERSION, Tag, t.muted, DT_CENTER);
+        int updateWidth = std::max(120, g.width(updates.label(), Medium) + 40);
+        int rhs = w - 389 - updateWidth;
+        bool compact = rhs - g.width(s, Small) < 345;
+        if (!compact) {
+            g.label({126, 0, 16, 44}, L"/", Heading, t.edge);
+            g.label({145, 0, 124, 44}, L"Server manager", Body, t.subtle);
+        }
+        int tag = compact ? 136 : 264;
+        g.box({tag, 12, 56, 20}, 5, t.base, t.line);
+        g.label({tag, 12, 56, 20}, SLATE_VERSION, Tag, t.muted, DT_CENTER);
+        button(AppUpdates, {w - 372 - updateWidth, 6, updateWidth, 32}, updates.checking() ? Stop : Download,
+               updates.label());
         button(Identify, {w - 372, 6, 104, 32}, Monitor, L"Identify", false, false, !active.empty());
-        int rhs = w - 391;
         g.dot(rhs - g.width(s, Small) - 12, 22,
               stats.viewers                 ? t.red
               : !running()                  ? t.muted
@@ -1083,7 +1090,11 @@ struct App final : Events {
             }
             return 0;
         case WM_TIMER:
-            if (wp == 1) tick();
+            if (wp == 1 && initialized) {
+                tick();
+                updates.poll();
+            }
+            if (wp == 4 && initialized) updates.hourly();
             if (wp == 3 && startup && retries) {
                 KillTimer(hwnd, 3);
                 start(true);
@@ -1103,6 +1114,10 @@ struct App final : Events {
             drain();
             return 0;
         case trayEvent:
+            if (updates.handle()) {
+                SetForegroundWindow(updates.handle());
+                return 0;
+            }
             if (lp == WM_LBUTTONUP) show();
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) trayMenu();
             return 0;
@@ -1131,7 +1146,7 @@ struct App final : Events {
         }
         return app ? app->handle(msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
     }
-    int run(HINSTANCE mod, bool atLogon) {
+    int run(HINSTANCE mod, bool atLogon, bool restored) {
         WNDCLASSW cls{};
         cls.lpfnWndProc = window;
         cls.hInstance = mod;
@@ -1148,7 +1163,7 @@ struct App final : Events {
         if (!CreateWindowExW(0, windowClass, L"Slate VNC", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h,
                              nullptr, nullptr, mod, this))
             return 1;
-        init(atLogon);
+        init(atLogon, restored);
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == WM_KEYDOWN) {
@@ -1188,6 +1203,14 @@ struct App final : Events {
 } // namespace slate
 int WINAPI wWinMain(HINSTANCE mod, HINSTANCE, LPWSTR cmd, int) {
     using namespace slate;
+#ifndef SLATE_UI_TEST
+    DWORD code = 0;
+    try {
+        if (update::command(cmd, code)) return int(code);
+    } catch (const std::exception&) {
+        return ERROR_INVALID_DATA;
+    }
+#endif
     HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\SlateVNC.UI");
     if (instance && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND h = FindWindowW(windowClass, nullptr)) {
@@ -1203,7 +1226,7 @@ int WINAPI wWinMain(HINSTANCE mod, HINSTANCE, LPWSTR cmd, int) {
     int result = 1;
     try {
         App app;
-        result = app.run(mod, !wcscmp(cmd, L"--startup"));
+        result = app.run(mod, !wcscmp(cmd, L"--startup"), !wcscmp(cmd, L"--update-restored"));
     } catch (const std::exception& e) {
         MessageBoxA(nullptr, e.what(), "Slate VNC", MB_ICONERROR);
     }
