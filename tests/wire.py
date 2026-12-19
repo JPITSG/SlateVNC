@@ -4,8 +4,12 @@ import socket
 import subprocess
 import sys
 import zlib
+from pathlib import Path
 from struct import pack, unpack
 from Crypto.Cipher import DES
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from latency import Probe, ENCODINGS
 
 VERSION = b"RFB 003.008\n"
 KEY = bytes(int(f"{c:08b}"[::-1], 2) for c in b"Test123!")
@@ -98,15 +102,25 @@ def compact(s):
     return n
 
 
+def tight_rgb(s, streams, w, h):
+    control = read(s, 1)[0]
+    if control == 0x80:
+        return read(s, 3) * (w*h)
+    assert control in (0, 16, 32, 48)
+    if w*h < 4:
+        return read(s, w*h*3)
+    data = streams[control >> 4].decompress(read(s, compact(s)))
+    assert len(data) == w*h*3
+    return data
+
+
 def decode(s, encoding, stream, w, h):
     if encoding == 0:
         return read(s, w*h*4)
     if encoding == 6:
         return stream.decompress(read(s, number(s)))
     if encoding == 7:
-        assert read(s, 1) == b"\0"
-        n = compact(s)
-        rgb = stream.decompress(read(s, n))
+        rgb = tight_rgb(s, [stream], w, h)
         return b"".join(rgb[i:i+3][::-1]+b"\0" for i in range(0, len(rgb), 3))
     if encoding == 16:
         import io
@@ -127,6 +141,62 @@ def decode(s, encoding, stream, w, h):
                     i = (row*w+col)*4
                     result[i:i+size] = color if flat else take(size)
     return result
+
+
+def test_probe():
+    with fixture("view-only") as (port, signal, _):
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as sock, sock.makefile("rb") as stream:
+            probe = Probe(sock, stream)
+            assert probe.login(KEY) == (131, 75)
+            probe.set_encoding("tight")
+            probe.enable_fence()
+            for name in ENCODINGS:
+                probe.set_encoding(name)
+                assert probe.echo() >= 0
+                first, total, size = probe.update(131, 75)
+                assert 0 <= first <= total and size > 16
+            signal("change")
+            assert probe.update(131, 75, True)[2] == 20
+
+
+def test_tight_streams():
+    # Alternate stored and compressed blocks, small synchronous updates and
+    # parallel jobs on the same connection. Compare all channels with Raw.
+    with fixture() as (port, signal, _), connect(port) as s:
+        signal("wide")
+        s.sendall(enc(0, -223) + request(0, 0, 0, 3840, 1200))
+        assert header(s) == (0, 0, 3840, 1200, -223)
+        assert read(s, 2) == bytes(2)
+        raw = bytearray(3840 * 1200 * 4)
+        for _ in range(unpack(">H", read(s, 2))[0]):
+            x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
+            assert kind == 0
+            data = read(s, w * h * 4)
+            for row in range(h):
+                offset = 4 * (3840 * (y + row) + x)
+                raw[offset:offset + 4*w] = data[row*4*w:(row+1)*4*w]
+        s.sendall(enc(7, -223))
+        streams = [zlib.decompressobj() for _ in range(4)]
+        for area in [(0, 0, 3840, 1200), (1500, 200, 191, 157), (33, 25, 173, 113),
+                     (1555, 180, 512, 512), (0, 0, 3840, 1200)]:
+            s.sendall(request(0, *area))
+            assert read(s, 2) == bytes(2)
+            total = 0
+            for _ in range(unpack(">H", read(s, 2))[0]):
+                x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
+                assert kind == 7
+                data = tight_rgb(s, streams, w, h)
+                for row in range(h):
+                    offset = 4 * (3840 * (y + row) + x)
+                    for channel in range(3):
+                        assert (data[3*w*row+channel:3*w*(row+1):3] ==
+                                raw[offset+2-channel:offset+4*w:4])
+                total += w*h
+            assert total == area[2]*area[3]
+        # Abandon a parallel update while the workers still own the frame.
+        s.sendall(request(0, 0, 0, 3840, 1200))
+        assert read(s, 2) == bytes(2)
+        signal("disconnect")
 
 
 def test_protocol():
@@ -176,8 +246,8 @@ def test_protocol():
             signal("copy")
             assert read(s, 16) == pack(">BxxxI", 3, 8)+b"outbound"
             signal("change")
-            assert header(s) == (64, 0, 64, 64, 0)
-            assert read(s, 64*64*4)[280:284] == b"\xff\xff\xff\0"
+            assert header(s) == (70, 1, 1, 1, 0)
+            assert read(s, 4) == b"\xff\xff\xff\0"
             s.sendall(pack(">BBHHHH", 150, 1, 0, 0, 131, 75))
             signal("cursor")
             assert header(s, 2) == (1, 0, 2, 1, -239)
@@ -219,10 +289,7 @@ def test_protocol():
                 for _ in range(n):
                     x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
                     assert kind == 7 and 0 < w <= 2048 and 0 < h <= 2160
-                    control = read(s, 1)[0]
-                    assert control in (0, 16, 32, 48)
-                    data = streams[control >> 4].decompress(read(s, compact(s)))
-                    assert len(data) == w*h*3
+                    data = tight_rgb(s, streams, w, h)
                     for i, j in [(0, 0), (w//2, h//2), (w-1, h-1)]:
                         p = 3*(j*w+i)
                         r, g = x+i, y+j
@@ -267,4 +334,6 @@ def test_protocol():
 
 
 if __name__ == "__main__":
+    test_probe()
+    test_tight_streams()
     test_protocol()

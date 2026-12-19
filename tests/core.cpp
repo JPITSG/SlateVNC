@@ -1,6 +1,8 @@
 #include "auth.hpp"
 #include "encoding.hpp"
+#include "windows/cadence.hpp"
 #include <iostream>
+#include <random>
 using namespace slate;
 #define CHECK(test)                                                                                          \
     do {                                                                                                     \
@@ -10,6 +12,18 @@ using namespace slate;
         }                                                                                                    \
     } while (0)
 int main() {
+    using namespace std::chrono_literals;
+    auto start = std::chrono::steady_clock::time_point{};
+    for (int fps : {30, 60, 90, 120, 144}) {
+        Cadence cadence(fps, start);
+        auto deadline = start;
+        for (int i = 0; i < fps; ++i)
+            deadline = cadence.next(deadline + 1ms, false);
+        CHECK(deadline <= start + 1s && deadline > start + 999ms);
+        CHECK(cadence.next(start + 2s, false) == start + 2s);
+        CHECK(cadence.next(start + 2s, true) == start + 2004ms);
+        CHECK(cadence.next(start + 2004ms, false) > start + 2010ms);
+    }
     Password password{{'T', 'e', 's', 't', '1', '2', '3', '!'}};
     Block n{};
     for (int i = 0; i < 16; ++i)
@@ -41,10 +55,10 @@ int main() {
     canvas.blit({30, 50, 1, 1}, &color, 4);
     auto second = canvas.publish();
     CHECK(second && second->tiles[1] == first->tiles[1]);
-    CHECK(d.take(*second, {0, 0, 5, 5}, false, true).size() == 1);
+    CHECK(d.take(*second, {0, 0, 5, 5}, false, true).empty());
     CHECK(d.take(*second, {0, 0, 5, 5}, false, true).empty());
     auto diff = d.take(*second, l.screen(), false, true);
-    CHECK((diff.size() == 1 && diff[0] == Rect{0, 0, 64, 64}));
+    CHECK((diff.size() == 1 && diff[0] == Rect{30, 50, 1, 1}));
     Pixel p;
     first->read({30, 50, 1, 1}, &p, false);
     CHECK(p == source[0]);
@@ -56,8 +70,49 @@ int main() {
     auto third = canvas.publish(cur);
     third->read({10, 10, 1, 1}, &p, true);
     CHECK(p == 0xff0000);
-    CHECK(d.take(*third, l.screen(), false, true).size() == 1);
-    CHECK(d.take(*third, l.screen(), false, false).size() == 1);
+    CHECK(d.take(*third, l.screen(), false, true) == std::vector<Rect>{cur.bounds()});
+    CHECK(d.take(*third, l.screen(), false, false) == std::vector<Rect>{cur.bounds()});
+    Damage slow;
+    slow.take(*first, l.screen(), true, false);
+    canvas.blit({11, 51, 1, 1}, &color, 4);
+    auto fourth = canvas.publish();
+    CHECK((slow.take(*fourth, l.screen(), false, false) == std::vector<Rect>{{0, 0, 64, 64}}));
+
+    // Keep a naive viewer and compare all requested pixels, including
+    // partial requests, missed frames, edge tiles and moving cursors.
+    std::mt19937 rng(31);
+    std::vector<Pixel> screen(l.bounds.w * l.bounds.h, 0xdeadbeef), expectedPixels(screen.size());
+    std::vector<Pixel> buf(screen.size());
+    auto randomRect = [&] {
+        return intersect(l.screen(), {int(rng() % l.bounds.w), int(rng() % l.bounds.h), int(rng() % 100 + 1),
+                                      int(rng() % 100 + 1)});
+    };
+    auto frame = fourth;
+    Damage viewer;
+    for (int step = 0; step < 500; ++step) {
+        for (int i = 0; i < 3; ++i) {
+            Rect r = randomRect();
+            std::fill_n(buf.data(), r.w * r.h, Pixel(rng()) & 0xffffff);
+            canvas.blit(r, buf.data(), r.w * 4);
+        }
+        cur.x = int(rng() % l.bounds.w);
+        cur.y = int(rng() % l.bounds.h);
+        if (auto changed = canvas.publish(cur)) frame = changed;
+        if (step % 5 == 0) continue;
+        Rect request = step % 3 ? randomRect() : l.screen();
+        bool paint = step % 7 != 0;
+        for (Rect r : viewer.take(*frame, request, step % 31 == 0, paint)) {
+            CHECK(!r.empty() && intersect(r, request) == r);
+            frame->read(r, buf.data(), paint);
+            for (int y = 0; y < r.h; ++y)
+                std::copy_n(buf.data() + y * r.w, r.w, screen.data() + (y + r.y) * l.bounds.w + r.x);
+        }
+        frame->read(request, expectedPixels.data(), paint);
+        for (int y = 0; y < request.h; ++y) {
+            auto row = expectedPixels.data() + y * request.w;
+            CHECK(std::equal(row, row + request.w, screen.data() + (y + request.y) * l.bounds.w + request.x));
+        }
+    }
     Format f;
     CHECK(f.valid());
     f.rs = 255;

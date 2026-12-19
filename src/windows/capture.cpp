@@ -1,4 +1,5 @@
 #include "platform.hpp"
+#include "cadence.hpp"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -10,6 +11,33 @@ namespace slate {
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
 namespace {
+using Clock = std::chrono::steady_clock;
+struct CaptureTimer {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
+    bool period = !timer && timeBeginPeriod(1) == TIMERR_NOERROR;
+    ~CaptureTimer() {
+        if (timer) CloseHandle(timer);
+        if (period) timeEndPeriod(1);
+    }
+    void waitUntil(Clock::time_point deadline) {
+        using Tick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+        auto remaining = std::chrono::ceil<Tick>(deadline - Clock::now());
+        if (remaining <= Tick::zero()) return;
+        if (timer) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -remaining.count();
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
+                WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
+                return;
+            CloseHandle(timer);
+            timer = nullptr;
+            period = timeBeginPeriod(1) == TIMERR_NOERROR;
+        }
+        std::this_thread::sleep_until(deadline);
+    }
+};
+
 struct Bitmap {
     HDC dc{};
     HBITMAP image{};
@@ -44,6 +72,7 @@ struct Source {
     bool ready = false, overlay = true;
     Source(const Display& d, const Layout& l) : display(d), target(l.local(d.bounds)) {}
     virtual ~Source() = default;
+    virtual void prepare() {}
     virtual bool grab(Composer&) = 0;
 };
 struct Gdi final : Source {
@@ -66,6 +95,12 @@ struct Gdi final : Source {
         return true;
     }
 };
+// A single factory gives stable adapter indices for this layout. Outputs
+// on the same adapter can reuse its device and immediate context.
+struct Adapters {
+    ComPtr<IDXGIFactory1> factory;
+    std::map<UINT, ComPtr<ID3D11Device>> devices;
+};
 struct Duplication final : Source {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -74,11 +109,15 @@ struct Duplication final : Source {
     std::vector<Rect> regions;
     std::vector<RECT> dirty;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
+    bool acquired = false, valid = false;
     using Source::Source;
+    ~Duplication() override {
+        if (acquired) duplicator->ReleaseFrame();
+    }
 
-    bool open() {
-        ComPtr<IDXGIFactory1> factory;
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+    bool open(Adapters& adapters) {
+        auto& factory = adapters.factory;
+        if (!factory && FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
         for (UINT ai = 0;; ++ai) {
             ComPtr<IDXGIAdapter1> adapter;
             if (FAILED(factory->EnumAdapters1(ai, adapter.GetAddressOf()))) return false;
@@ -93,12 +132,16 @@ struct Duplication final : Source {
                     r.top != display.bounds.y || r.right - r.left != target.w || r.bottom - r.top != target.h)
                     return false;
                 ComPtr<IDXGIOutput1> output1;
-                return SUCCEEDED(output.As(&output1)) &&
-                       SUCCEEDED(D3D11CreateDevice(
-                           adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                           D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED, nullptr, 0,
-                           D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, context.GetAddressOf())) &&
-                       SUCCEEDED(output1->DuplicateOutput(device.Get(), duplicator.GetAddressOf()));
+                if (FAILED(output.As(&output1))) return false;
+                auto& cached = adapters.devices[ai];
+                if (!cached && FAILED(D3D11CreateDevice(
+                                   adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                                   nullptr, 0, D3D11_SDK_VERSION, cached.GetAddressOf(), nullptr, nullptr)))
+                    return false;
+                device = cached;
+                device->GetImmediateContext(context.GetAddressOf());
+                return SUCCEEDED(output1->DuplicateOutput(device.Get(), duplicator.GetAddressOf()));
             }
         }
     }
@@ -124,16 +167,19 @@ struct Duplication final : Source {
         return !regions.empty() && regions.size() <= 192;
     }
 
-    bool grab(Composer& out) override {
+    void prepare() override { valid = queueCopies(); }
+    bool queueCopies() {
+        regions.clear();
+        if (acquired) {
+            acquired = false;
+            if (FAILED(duplicator->ReleaseFrame())) return false;
+        }
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
         HRESULT hr = duplicator->AcquireNextFrame(0, &info, resource.GetAddressOf());
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return true;
         if (FAILED(hr)) return false;
-        struct Lease {
-            IDXGIOutputDuplication* d;
-            ~Lease() { d->ReleaseFrame(); }
-        } lease{duplicator.Get()};
+        acquired = true;
         if (info.LastMouseUpdateTime.QuadPart) overlay = info.PointerPosition.Visible != 0;
         if (ready && !info.LastPresentTime.QuadPart) return true;
         ComPtr<ID3D11Texture2D> texture;
@@ -155,6 +201,11 @@ struct Duplication final : Source {
             D3D11_BOX box{UINT(r.x), UINT(r.y), 0, UINT(r.right()), UINT(r.bottom()), 1};
             context->CopySubresourceRegion(staging.Get(), 0, r.x, r.y, 0, texture.Get(), 0, &box);
         }
+        return true;
+    }
+    bool grab(Composer& out) override {
+        if (!valid) return false;
+        if (regions.empty()) return true;
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
         for (auto r : regions) {
@@ -261,8 +312,6 @@ void Capture::configure(const Layout& l, bool hardware, int fps) {
     }
 }
 void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardware, int fps) {
-    using Clock = std::chrono::steady_clock;
-    const auto interval = std::chrono::microseconds(1000000 / fps);
     while (!stop.stop_requested()) {
         {
             std::unique_lock lock(idle);
@@ -277,18 +326,16 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             std::this_thread::sleep_for(50ms);
             continue;
         }
-        struct Timer {
-            Timer() { timeBeginPeriod(1); }
-            ~Timer() { timeEndPeriod(1); }
-        } timer;
+        CaptureTimer timer;
         Composer canvas(l, id);
         Pointer pointer;
+        Adapters adapters;
         std::vector<std::unique_ptr<Source>> sources;
         int gpu = 0;
         for (auto& d : l.displays) {
             if (hardware) {
                 auto src = std::make_unique<Duplication>(d, l);
-                if (src->open()) {
+                if (src->open(adapters)) {
                     sources.push_back(std::move(src));
                     ++gpu;
                     continue;
@@ -300,13 +347,16 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         }
         accelerated = gpu;
         auto start = Clock::now();
+        Cadence cadence(fps, start);
         bool failed = sources.size() != l.displays.size();
         while (!failed && !stop.stop_requested() && server.stats().viewers) {
-            auto next = Clock::now() + interval;
             if (!interactive()) {
                 failed = true;
                 break;
             }
+            // Issue all GPU copies before the first blocking staging map.
+            for (auto& src : sources)
+                src->prepare();
             bool ready = true;
             for (auto& src : sources) {
                 if (!src->grab(canvas) || (!src->ready && Clock::now() - start > 800ms)) {
@@ -330,11 +380,16 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 }
                 ready = ready && src->ready;
             }
-            if (ready && !failed && !stop.stop_requested()) {
+            if (failed || stop.stop_requested()) break;
+            bool idleGpu = gpu == int(sources.size());
+            if (ready) {
                 auto f = canvas.publish(pointer.get(l, sources));
-                if (f) server.publish(std::move(f));
+                if (f) {
+                    idleGpu = false;
+                    server.publish(std::move(f));
+                }
             }
-            std::this_thread::sleep_until(next);
+            timer.waitUntil(cadence.next(Clock::now(), idleGpu));
         }
         if (failed && !stop.stop_requested()) {
             events.log("Desktop unavailable or locked. Viewers disconnected.");

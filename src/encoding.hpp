@@ -60,15 +60,16 @@ enum Encoding : int {
 bool supported(int encoding);
 struct Deflater {
     z_stream stream{};
+    int level = -1;
     Deflater() = default;
     Deflater(const Deflater&) = delete;
     ~Deflater();
-    void compress(View in, Bytes& out);
+    View compress(View in, Bytes& out, int desired = 2);
 };
 
 class Encoder {
     Deflater tightStream, zrleStream, zlibStream;
-    Packet packet, data;
+    Packet packet, data, sending;
     Bytes packed;
     std::vector<Pixel> pixels;
     struct Worker;

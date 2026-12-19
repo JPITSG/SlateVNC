@@ -1,27 +1,27 @@
 #include "encoding.hpp"
+#include "pattern.hpp"
 #include <chrono>
 #include <cstdio>
+#include <string_view>
 
 using namespace slate;
 using Timer = std::chrono::steady_clock;
 double elapsed(Timer::time_point t) {
     return std::chrono::duration<double, std::milli>(Timer::now() - t).count();
 }
-int main() {
-    Rect screen{0, 0, 1920, 1080};
+int main(int argc, char** argv) {
+    bool wide = argc == 2 && std::string_view(argv[1]) == "--wide";
+    Rect screen = wide ? Rect{0, 0, 3840, 1200} : Rect{0, 0, 1920, 1080};
     Layout layout = selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"});
     Composer source(layout, 1);
-    std::vector<Pixel> pixels(screen.w * screen.h);
-    for (int y = 0; y < screen.h; ++y)
-        for (int x = 0; x < screen.w; ++x) {
-            unsigned v = ((x / 8) ^ (y / 16)) % 7;
-            pixels[y * screen.w + x] = (y % 16 < 3 || x % 8 == 0) ? 0xfafafa : v * 0x181818;
-        }
+    auto pixels = pattern(screen, wide);
     source.blit(screen, pixels.data(), screen.w * 4);
     auto frame = source.publish();
     for (auto encoding : {Raw, Hextile, Zlib, Tight, Zrle}) {
+        if (wide && encoding != Tight) continue;
         Encoder encoder;
-        for (Rect area : {screen, Rect{64, 64, 64, 64}}) {
+        for (Rect area :
+             {screen, Rect{(screen.w - 512) / 2, (screen.h - 512) / 2, 512, 512}, Rect{64, 64, 64, 64}}) {
             std::vector<double> times, first;
             size_t bytes = 0;
             for (int i = 0; i < 32; ++i) {
@@ -38,9 +38,10 @@ int main() {
             }
             std::sort(times.begin(), times.end());
             std::sort(first.begin(), first.end());
-            std::printf(
-                "encoding %2d   %4d x %4d    median ms %7.3f    first write ms %7.3f    mean bytes %zu\n",
-                int(encoding), area.w, area.h, times[15], first[15], bytes / 30);
+            std::printf("encoding %2d   %4d x %4d    median ms %7.3f    p95 ms %7.3f    first write ms %7.3f "
+                        "   mean bytes %zu\n",
+                        int(encoding), area.w, area.h, (times[14] + times[15]) / 2, times[28],
+                        (first[14] + first[15]) / 2, bytes / 30);
         }
     }
 }

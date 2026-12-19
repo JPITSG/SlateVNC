@@ -46,7 +46,8 @@ Layout selectDisplays(const std::vector<Display>& active, const Selection& selec
 constexpr int tileSize = 64;
 struct Tile {
     Pixel data[tileSize * tileSize];
-    std::uint64_t stamp;
+    std::uint64_t stamp, predecessor;
+    Rect delta; // changed bounds relative to predecessor, in screen coordinates
 };
 struct CursorShape {
     int w{}, h{}, hotX{}, hotY{};
@@ -72,9 +73,9 @@ struct Frame {
 class Composer {
     Frame frame;
     std::vector<Pixel> pixels;
-    std::vector<bool> dirty;
+    std::vector<Rect> dirty;
     std::uint64_t serial{};
-    bool first = true;
+    bool first = true, pending = false;
 
   public:
     Composer(const Layout&, std::uint64_t epoch);
@@ -85,7 +86,7 @@ class Composer {
 class Damage {
     struct Seen {
         std::uint64_t stamp{};
-        Rect area{};
+        Rect area{}, repaint{};
     };
     std::vector<Seen> seen;
     Cursor previous;

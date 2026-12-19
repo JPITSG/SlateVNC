@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "pattern.hpp"
 #include <iostream>
 #include <mutex>
 using namespace slate;
@@ -29,15 +30,20 @@ int main(int argc, char** argv) {
     s.clipboard = true;
     std::uint64_t epoch = 0;
     std::unique_ptr<Composer> image;
-    auto create = [&](int w, int h) {
+    auto create = [&](int w, int h, bool mixed = false) {
         Layout layout = selectDisplays({{L"d", L"Monitor", L"display", {-50, 20, w, h}}}, {L"d"});
         server.layout(layout, ++epoch);
         image = std::make_unique<Composer>(layout, epoch);
-        std::vector<Pixel> colors(w * h);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
-                colors[y * w + x] =
-                    x < 64 && y < 64 ? 0x123456 : ((x & 255) << 16) | ((y & 255) << 8) | ((x + y) & 255);
+        std::vector<Pixel> colors;
+        if (mixed)
+            colors = pattern(layout.screen(), true);
+        else {
+            colors.resize(w * h);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    colors[y * w + x] =
+                        x < 64 && y < 64 ? 0x123456 : ((x & 255) << 16) | ((y & 255) << 8) | ((x + y) & 255);
+        }
         image->blit({0, 0, w, h}, colors.data(), w * 4);
         server.publish(image->publish());
     };
@@ -48,6 +54,7 @@ int main(int argc, char** argv) {
         if (cmd == "quit") break;
         if (cmd == "resize") create(90, 65);
         if (cmd == "large") create(3840, 2160);
+        if (cmd == "wide") create(3840, 1200, true);
         if (cmd == "suspend") server.layout({}, ++epoch);
         if (cmd == "copy") server.copy("outbound");
         if (cmd == "disconnect") server.disconnect();

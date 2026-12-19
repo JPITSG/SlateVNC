@@ -13,7 +13,7 @@ ctest --test-dir build/test -C Release --output-on-failure
 
 Check that CTest runs both **unit** and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
-- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, damage and snapshot isolation, cursor blending and invalid formats.
+- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare a reconstructed viewer with 500 randomized steps including skipped frames and partial requests.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The two screenshots in this folder were taken using that build under Wine at 200% scale.
 
@@ -30,6 +30,38 @@ done
 ```
 
 The client verifies every pixel. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
+
+## Measuring a running server
+
+Install Python 3 and PyCryptodome on the measuring computer. Run the following in a terminal, replacing the loopback address and port with those of a Slate VNC server you have permission to test. Enter the password at the hidden prompt. Use a trusted network or tunnel.
+
+```sh
+python -m pip install pycryptodome
+python tools/latency.py 127.0.0.1 --port 5900 --encoding tight --samples 10 --observe 5
+```
+
+The probe connects as a shared viewer. It sends no input or clipboard data. It discards pixel payloads and incoming clipboard messages. Full refreshes can use significant bandwidth, particularly with `--encoding raw`. The other choices are `tight`, `zlib` and `zrle`.
+
+- The first refresh includes capture initialization if this is the first viewer. The Fence round trip measures a small RFB request and reply.
+- Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
+- Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
+- These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
+
+## Results for 1.0.1
+
+The Windows x64 release and test binaries were cross-built with MinGW-w64 GCC 16.2. The unit and loopback suites passed under Wine 5.0.2 and on Linux, including a Linux AddressSanitizer and UndefinedBehaviorSanitizer build. The mixed-image test compares every Tight pixel with Raw across stream reuse, compression level changes and transitions between parallel and synchronous updates. It also disconnects during a parallel write. LibVNCClient 0.9.15 verified all five encodings on the small Windows fixture. The app captured a synthetic Wine desktop using GDI, blinked its tray icon during the session and disconnected the viewer on request.
+
+The comparison below used Windows x64 binaries under Wine on the same host, with the same Python client over TCP loopback. Both server libraries were linked to the 1.0.1 test fixture. To reproduce the workload, start the fixture as above and type `wide` before connecting. Run the probe with `--port 15999 --samples 30 --encoding tight`. The synthetic desktop mixes repeated UI elements with a high-detail panel at an offset from tile boundaries. The 512 × 512 request falls inside that panel.
+
+Three runs per build gave 90 measured requests per size. The table shows pooled timings in milliseconds, from request to complete receipt.
+
+| Region | 1.0.0 median | 1.0.1 median | 1.0.0 p95 | 1.0.1 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 64 × 64 | 0.40 | 0.29 | 3.56 | 2.02 |
+| 512 × 512 | 9.95 | 1.38 | 16.10 | 6.51 |
+| 3840 × 1200 | 43.50 | 15.55 | 52.71 | 25.42 |
+
+Median full-refresh size changed from 4,016,935 to 3,890,979 bytes. The one-pixel Raw regression test now sends a 20-byte update including headers, down from 16,400 bytes. Timing and compression depend on the image and CPU load. The fixture bypasses Windows capture and physical network hardware.
 
 ## Results for 1.0.0
 
@@ -48,11 +80,12 @@ The Windows app was exercised on an isolated Wine desktop. Checks included setti
 ```sh
 cmake --build build/test --config Release --target slate_bench
 build/test/slate_bench
+build/test/slate_bench --wide
 ```
 
-With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop and a 64 × 64 update. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
+With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The optional `--wide` run measures Tight on the mixed desktop described above. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
 
-One run of the Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
+One run of the original 1.0.0 Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
 
 | Encoding | Full frame | First write | 64 × 64 region | Mean full-frame bytes |
 | --- | ---: | ---: | ---: | ---: |

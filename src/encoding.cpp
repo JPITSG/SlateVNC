@@ -3,6 +3,12 @@
 #include <stdexcept>
 #include <thread>
 #include <semaphore>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <tmmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#endif
 
 namespace slate {
 bool Format::valid() const {
@@ -45,19 +51,63 @@ bool supported(int e) {
 Deflater::~Deflater() {
     if (stream.state) deflateEnd(&stream);
 }
-void Deflater::compress(View in, Bytes& out) {
-    if (!stream.state && deflateInit(&stream, 2) != Z_OK) throw std::runtime_error("deflateInit");
-    out.resize(deflateBound(&stream, static_cast<uLong>(in.size())) + 32);
-    stream.next_in = const_cast<Byte*>(in.data());
-    stream.avail_in = uInt(in.size());
+View Deflater::compress(View in, Bytes& out, int desired) {
+    if (!stream.state) {
+        if (deflateInit(&stream, desired) != Z_OK) throw std::runtime_error("deflateInit");
+        level = desired;
+    }
+    auto bound = deflateBound(&stream, static_cast<uLong>(in.size())) + 32;
+    if (out.size() < bound) out.resize(bound);
     stream.next_out = out.data();
     stream.avail_out = uInt(out.size());
+    // Every previous rectangle ended with a sync flush. Switch levels
+    // before setting the next input so the decoder keeps its history.
+    if (level != desired) {
+        stream.next_in = nullptr;
+        if (deflateParams(&stream, desired, Z_DEFAULT_STRATEGY) != Z_OK)
+            throw std::runtime_error("deflateParams");
+        level = desired;
+    }
+    stream.next_in = const_cast<Byte*>(in.data());
+    stream.avail_in = uInt(in.size());
     if (deflate(&stream, Z_SYNC_FLUSH) != Z_OK || stream.avail_in || !stream.avail_out)
         throw std::runtime_error("deflate");
-    out.resize(out.size() - stream.avail_out);
+    return View(out).first(out.size() - stream.avail_out);
 }
 
 namespace {
+#if defined(__x86_64__) || defined(_M_X64)
+bool hasShuffle() {
+#ifdef _MSC_VER
+    int cpu[4];
+    __cpuid(cpu, 1);
+    return (cpu[2] & (1 << 9)) != 0;
+#else
+    return __builtin_cpu_supports("ssse3");
+#endif
+}
+// Convert exactly 16 BGRA pixels to 48 RGB or BGR bytes at a time.
+// The stores fit even at the end of an unaligned ZRLE tile row.
+#if defined(__GNUC__)
+__attribute__((target("ssse3")))
+#endif
+void pack24(Byte* dst, const Pixel* row, int count, bool rgb) {
+    const auto mask = rgb ? _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+                          : _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    for (int i = 0; i < count; i += 16) {
+        const auto* src = reinterpret_cast<const __m128i*>(row + i);
+        auto* out = reinterpret_cast<__m128i*>(dst + 3 * i);
+        auto a = _mm_shuffle_epi8(_mm_loadu_si128(src), mask);
+        auto b = _mm_shuffle_epi8(_mm_loadu_si128(src + 1), mask);
+        auto c = _mm_shuffle_epi8(_mm_loadu_si128(src + 2), mask);
+        auto d = _mm_shuffle_epi8(_mm_loadu_si128(src + 3), mask);
+        _mm_storeu_si128(out, _mm_or_si128(a, _mm_slli_si128(b, 12)));
+        _mm_storeu_si128(out + 1, _mm_or_si128(_mm_srli_si128(b, 4), _mm_slli_si128(c, 8)));
+        _mm_storeu_si128(out + 2, _mm_or_si128(_mm_srli_si128(c, 8), _mm_slli_si128(d, 4)));
+    }
+}
+#endif
+
 // Select the common format once per run. Unused alpha never goes on the wire.
 struct Writer {
     Format f;
@@ -93,6 +143,16 @@ struct Writer {
                 std::memcpy(dst + i * 4, &v, 4);
             }
         } else if (rgb || bgr) {
+#if defined(__x86_64__) || defined(_M_X64)
+            static const bool shuffle = hasShuffle();
+            if (shuffle && count >= 16) {
+                int n = count & ~15;
+                pack24(dst, row, n, rgb);
+                dst += n * 3;
+                row += n;
+                count -= n;
+            }
+#endif
             int r = rgb ? 0 : 2, b = 2 - r;
             for (int i = 0; i < count; ++i, dst += 3) {
                 Pixel v = row[i];
@@ -119,6 +179,79 @@ bool solid(const Pixel* src, int w, int h, int pitch) {
             if ((src[y * pitch + x] ^ *src) & 0xffffff) return false;
     return true;
 }
+// A detailed photo can cost several milliseconds to compress without
+// saving bytes. Try excerpts from paired scanlines before spending that
+// time. Flat UI and text usually reject the fast path on the first row.
+bool useStoredBlocks(View rgb, Rect r) {
+    if (r.w < 128 || r.h < 16 || rgb.size() < 49152) return false;
+    constexpr int pairs = 8, span = 384;
+    Byte sample[pairs * 2 * span];
+    int stride = r.w * 3;
+    for (int i = 0; i < pairs; ++i) {
+        const int x = (r.w - span / 3) * ((i * 3) % pairs) / (pairs - 1);
+        const int y = i * (r.h - 2) / (pairs - 1);
+        auto* line = rgb.data() + y * stride + x * 3;
+        if (!std::memcmp(line, line + stride, 24) || !std::memcmp(line, line + 3, 21)) return false;
+        std::memcpy(sample + i * 2 * span, line, span);
+        std::memcpy(sample + (i * 2 + 1) * span, line + stride, span);
+    }
+    Byte trial[sizeof(sample) + 128];
+    uLongf length = sizeof(trial);
+    return compress2(trial, &length, sample, sizeof(sample), 2) == Z_OK && length >= sizeof(sample);
+}
+
+// For large Tight updates, separate detailed panels from flat UI. A quick
+// tile classification only guides the cuts. All pixels still go on the wire,
+// and the compressor independently checks its savings for each rectangle.
+bool detailed(const Tile& tile, Rect part) {
+    if (part.w < 4) return false;
+    for (int i = 0; i < 4; ++i) {
+        int x = part.x % tileSize + i * (part.w - 4) / 3;
+        int y = part.y % tileSize + i * (part.h - 1) / 3;
+        const auto* p = tile.data + y * tileSize + x;
+        if (!std::memcmp(p, p + 1, 3 * sizeof(Pixel))) return false;
+    }
+    return true;
+}
+
+void splitPanels(const Frame& frame, Rect area, const auto& emit) {
+    struct Panel {
+        Rect bounds;
+        bool detailed;
+    };
+    // Busy mosaics should use ordinary strips, not thousands of fragments.
+    Panel panels[16];
+    int count = 0;
+    for (int y = area.y; y < area.bottom();) {
+        int h = std::min(tileSize - y % tileSize, area.bottom() - y);
+        auto detailAt = [&](int x) {
+            int w = std::min(tileSize - x % tileSize, area.right() - x);
+            return detailed(*frame.tiles[(y / tileSize) * frame.columns + x / tileSize], {x, y, w, h});
+        };
+        for (int x = area.x; x < area.right();) {
+            bool busy = detailAt(x);
+            int next = x;
+            do {
+                next += std::min(tileSize - next % tileSize, area.right() - next);
+            } while (next < area.right() && detailAt(next) == busy);
+            auto* end = panels + count;
+            auto* above = std::find_if(panels, end, [&](const Panel& p) {
+                return p.detailed == busy && p.bounds.x == x && p.bounds.right() == next &&
+                       p.bounds.bottom() == y;
+            });
+            if (above != end)
+                above->bounds.h += h;
+            else if (count == 16)
+                return emit(area);
+            else
+                panels[count++] = {{x, y, next - x, h}, busy};
+            x = next;
+        }
+        y += h;
+    }
+    for (int i = 0; i < count; ++i)
+        emit(panels[i].bounds);
+}
 void compact(Packet& p, unsigned size) {
     if (size >= 128) {
         p.u8(size | 128);
@@ -141,6 +274,7 @@ void Encoder::rectangle(Rect r, int encoding, const Format& fmt, int stream) {
         return;
     }
     data.clear();
+    View compressed;
     if (encoding == Tight) {
         if (solid(src, r.w, r.h, r.w)) {
             packet.u8(0x80);
@@ -153,12 +287,13 @@ void Encoder::rectangle(Rect r, int encoding, const Format& fmt, int stream) {
             packet.append(data);
             return;
         }
-        tightStream.compress(data, packed);
-        compact(packet, unsigned(packed.size()));
+        const bool store = writer.rgb && useStoredBlocks(data, r);
+        compressed = tightStream.compress(data, packed, store ? 0 : 2);
+        compact(packet, unsigned(compressed.size()));
     } else {
         if (encoding == Zlib) {
             writer.put(data, src, r.w * r.h);
-            zlibStream.compress(data, packed);
+            compressed = zlibStream.compress(data, packed);
         } else {
             const bool hex = encoding == Hextile;
             Packet& dst = hex ? packet : data;
@@ -177,11 +312,11 @@ void Encoder::rectangle(Rect r, int encoding, const Format& fmt, int stream) {
                     }
                 }
             if (hex) return;
-            zrleStream.compress(data, packed);
+            compressed = zrleStream.compress(data, packed);
         }
-        packet.u32(unsigned(packed.size()));
+        packet.u32(unsigned(compressed.size()));
     }
-    packet.append(packed);
+    packet.append(compressed);
 }
 
 void Encoder::cursor(const Cursor& c, const Format& format) {
@@ -200,11 +335,12 @@ void Encoder::cursor(const Cursor& c, const Format& format) {
             if ((s.pixels[y * s.w + x] >> 24) >= 96) packet[off + y * pitch + x / 8] |= 128 >> (x % 8);
 }
 
-// Tight has four independent DEFLATE histories. Give each a permanent
-// owner. A batch has at most one rectangle per history, emitted in wire
-// order. Small damage stays entirely on the sending thread.
+// Tight has four independent DEFLATE histories. Worker zero borrows the
+// caller's codec so small synchronous updates keep the same stream history.
+// Only the sender touches "sending" while the workers own their codecs.
 struct Encoder::Worker {
-    Encoder codec;
+    std::unique_ptr<Encoder> local;
+    Encoder& codec;
     std::binary_semaphore start{0}, done{0};
     const Frame* frame{};
     Rect area;
@@ -212,13 +348,14 @@ struct Encoder::Worker {
     bool software{};
     std::exception_ptr error;
     std::thread thread;
-    explicit Worker(int stream)
-        : thread([this, stream] {
+    Worker(int stream, Encoder& parent)
+        : local(stream ? std::make_unique<Encoder>() : nullptr), codec(local ? *local : parent),
+          thread([this, stream] {
               for (;;) {
                   start.acquire();
                   if (!frame) return;
                   try {
-                      codec.packet.clear();
+                      error = nullptr;
                       codec.pixels.resize(area.w * area.h);
                       frame->read(area, codec.pixels.data(), software);
                       codec.rectangle(area, Tight, format, stream);
@@ -241,39 +378,46 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, const Fo
                        const Send& send) {
     if (workers.empty()) {
         auto threads = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
-        for (unsigned n = 1; n < threads; ++n)
-            workers.push_back(std::make_unique<Worker>(n));
+        for (unsigned n = 0; n < threads; ++n)
+            workers.push_back(std::make_unique<Worker>(n, *this));
     }
-    for (size_t base = 0; base < chunks.size(); base += workers.size() + 1) {
-        size_t jobs = std::min(workers.size(), chunks.size() - base - 1);
-        for (size_t j = 0; j < jobs; ++j) {
-            Worker& w = *workers[j];
-            w.frame = &f;
-            w.format = fmt;
-            w.software = software;
-            w.area = chunks[base + 1 + j];
-            w.start.release();
+    size_t submitted = 1, finished = 1;
+    auto submit = [&] {
+        Worker& w = *workers[submitted % workers.size()];
+        w.codec.packet.clear();
+        w.frame = &f;
+        w.format = fmt;
+        w.software = software;
+        w.area = chunks[submitted++];
+        w.start.release();
+    };
+    while (submitted < std::min(workers.size(), chunks.size()))
+        submit();
+    try {
+        // Encode the first rectangle on this thread while the other streams
+        // start up. Its packet already contains the header and cursor.
+        auto first = chunks.front();
+        pixels.resize(first.w * first.h);
+        f.read(first, pixels.data(), software);
+        rectangle(first, Tight, fmt);
+        sending.swap(packet);
+        if (submitted < chunks.size()) submit();
+        send(sending);
+        while (finished < chunks.size()) {
+            Worker& w = *workers[finished++ % workers.size()];
+            w.done.acquire();
+            if (w.error) std::rethrow_exception(w.error);
+            // Start the next job in this stream before the socket can block.
+            // At most one job per stream, all reading the same snapshot.
+            sending.swap(w.codec.packet);
+            if (submitted < chunks.size()) submit();
+            send(sending);
         }
-        size_t finished = 0;
-        try {
-            auto r = chunks[base];
-            pixels.resize(r.w * r.h);
-            f.read(r, pixels.data(), software);
-            rectangle(r, Tight, fmt);
-            send(packet);
-            packet.clear();
-            while (finished < jobs) {
-                Worker& w = *workers[finished++];
-                w.done.acquire();
-                if (w.error) std::rethrow_exception(w.error);
-                send(w.codec.packet);
-            }
-        } catch (...) {
-            // Complete all reads before releasing the caller's frame.
-            while (finished < jobs)
-                workers[finished++]->done.acquire();
-            throw;
-        }
+    } catch (...) {
+        // Finish outstanding reads before releasing the caller's frame.
+        while (finished < submitted)
+            workers[finished++ % workers.size()]->done.acquire();
+        throw;
     }
 }
 
@@ -281,13 +425,28 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
                      bool localCursor, bool shape, bool position, const Send& send) {
     // Limit time to the first write, scratch memory and Tight's 22-bit lengths.
     std::vector<Rect> chunks;
-    for (Rect r : areas)
-        for (int x = r.x; x < r.right(); x += 2048) {
-            int w = std::min(2048, r.right() - x);
-            int height = std::max(64, (131072 / w / 64) * 64);
+    auto divide = [&](Rect r) {
+        // Keep detailed windows from forcing compression work on the entire
+        // desktop. Balance the strips so the last worker gets a fair share.
+        int width = 2048;
+        if (encoding == Tight && r.h >= 128) {
+            int strips = (r.w + 511) / 512;
+            width = (r.w + strips - 1) / strips;
+        }
+        for (int x = r.x; x < r.right(); x += width) {
+            int w = std::min(width, r.right() - x);
+            int budget = encoding == Tight && r.w * r.h <= 262144 ? 65536 : 131072;
+            int height = std::max(64, (budget / w / 64) * 64);
             for (int y = r.y; y < r.bottom(); y += height)
                 chunks.push_back({x, y, w, std::min(height, r.bottom() - y)});
         }
+    };
+    for (Rect r : areas) {
+        if (encoding == Tight && r.w * r.h > 262144 && r.w >= 256 && r.h >= 128)
+            splitPanels(frame, r, divide);
+        else
+            divide(r);
+    }
     int count = int(chunks.size()) + int(shape) + int(position);
     if (count > 65535) throw std::runtime_error("Too many rectangles");
     packet.clear();
@@ -295,7 +454,7 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
     if (shape) cursor(frame.cursor, fmt);
     if (position) packet.rect({frame.cursor.x, frame.cursor.y, 0, 0}, PointerPos);
     if (encoding == Tight && chunks.size() >= 2 &&
-        std::any_of(chunks.begin(), chunks.end(), [](Rect r) { return r.w * r.h >= 65536; }))
+        std::any_of(chunks.begin(), chunks.end(), [](Rect r) { return r.w * r.h >= 32768; }))
         return parallel(frame, chunks, fmt, !localCursor, send);
     for (auto r : chunks) {
         pixels.resize(r.w * r.h);

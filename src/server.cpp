@@ -53,14 +53,33 @@ struct Wire {
     Socket socket;
     Clock::time_point deadline = Clock::now() + 12s;
     std::atomic<std::uint64_t>& sent;
+    char input[4096]{};
+    size_t pos = 0, end = 0;
     void read(void* output, size_t n) {
         char* p = static_cast<char*>(output);
         while (n) {
-            if (Clock::now() > deadline) throw Closed{};
-            int got = recv(socket, p, int(n), 0);
-            if (got <= 0) throw Closed{};
-            p += got;
-            n -= got;
+            if (pos == end) {
+                // Keep authentication reads exact. Once connected, receive
+                // input events and update requests together when available.
+                bool handshake = deadline != Clock::time_point::max();
+                if (handshake && Clock::now() > deadline) throw Closed{};
+                if (handshake || n >= sizeof(input)) {
+                    int got = recv(socket, p, int(n), 0);
+                    if (got <= 0) throw Closed{};
+                    p += got;
+                    n -= got;
+                    continue;
+                }
+                int got = recv(socket, input, sizeof(input), 0);
+                if (got <= 0) throw Closed{};
+                pos = 0;
+                end = size_t(got);
+            }
+            auto take = std::min(n, end - pos);
+            std::memcpy(p, input + pos, take);
+            pos += take;
+            p += take;
+            n -= take;
         }
     }
     Byte u8() {

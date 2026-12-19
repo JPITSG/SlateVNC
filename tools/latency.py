@@ -1,0 +1,205 @@
+"""Measure request-to-receipt latency on an authorized Slate VNC server.
+
+Shared viewer only. No desktop input, clipboard writes, image decoding or files.
+"""
+import argparse
+import getpass
+import math
+import socket
+import statistics
+import time
+from struct import pack, unpack
+
+from Crypto.Cipher import DES
+
+VERSION = b"RFB 003.008\n"
+ENCODINGS = {"tight": 7, "zrle": 16, "zlib": 6, "raw": 0}
+FENCE = -312
+REQUEST = 0x80000000
+now = time.perf_counter
+
+
+def check(ok, reason="Unexpected server message"):
+    if not ok:
+        raise ValueError(reason)
+
+
+def stats(samples):
+    ordered = sorted(samples)
+    return (f"n={len(samples)} median={statistics.median(ordered):.2f} "
+            f"p95={ordered[math.ceil(0.95 * len(ordered)) - 1]:.2f} "
+            f"max={ordered[-1]:.2f} ms")
+
+
+def fence(flags):
+    return pack(">BxxxIB", 248, flags, 0)
+
+
+class Probe:
+    def __init__(self, sock, stream):
+        self.sock = sock
+        self.stream = stream
+        self.count = 0
+
+    def read(self, size):
+        data = self.stream.read(size)
+        check(len(data) == size, "Server closed the connection")
+        self.count += size
+        return data
+
+    def skip(self, size):
+        while size:
+            n = min(size, 65536)
+            self.read(n)
+            size -= n
+
+    def byte(self):
+        return self.read(1)[0]
+
+    def word(self):
+        return unpack(">I", self.read(4))[0]
+
+    def login(self, key):
+        check(self.read(12) == VERSION, "Expected RFB 3.8")
+        self.sock.sendall(VERSION)
+        check(2 in self.read(self.byte()), "VNC authentication required")
+        self.sock.sendall(b"\x02")
+        self.sock.sendall(DES.new(key, DES.MODE_ECB).encrypt(self.read(16)))
+        check(self.word() == 0, "Authentication failed")
+        self.sock.sendall(b"\x01")  # Always share with existing viewers.
+        self.width, self.height = unpack(">HH", self.read(4))
+        check(self.read(16)[:2] == bytes([32, 24]), "Expected 32-bit pixels with RGB depth 24")
+        check(self.word() == 9 and self.read(9) == b"Slate VNC", "Expected Slate VNC")
+        check(0 < self.width * self.height <= 40000000)
+        return self.width, self.height
+
+    def message(self):
+        # Ignore unsolicited ServerCutText without displaying its contents.
+        while True:
+            kind = self.byte()
+            if kind != 3:
+                return kind
+            self.skip(3)
+            n = self.word()
+            check(n <= 1048576)
+            self.skip(n)
+
+    def set_encoding(self, name):
+        self.sock.sendall(pack(">BxHii", 2, 2, ENCODINGS[name], FENCE))
+
+    def enable_fence(self):
+        check(self.message() == 248 and self.read(8) == fence(REQUEST | 1)[1:])
+        self.sock.sendall(fence(1))
+
+    def echo(self):
+        start = now()
+        self.sock.sendall(fence(REQUEST | 1))
+        check(self.message() == 248 and self.read(8) == fence(1)[1:])
+        return 1000 * (now() - start)
+
+    def compact(self):
+        length = self.byte()
+        if length & 128:
+            length = (length & 127) | (self.byte() << 7)
+            if length & 16384:
+                length = (length & 16383) | (self.byte() << 14)
+        return length
+
+    def payload(self, kind, pixels):
+        if kind == 0:
+            return 4 * pixels
+        if kind in (6, 16):
+            size = self.word()
+            check(size < 200000000)
+            return size
+        check(kind == 7)
+        mode = self.byte() >> 4
+        if mode == 8:
+            return 3
+        check(mode <= 3, "Unsupported Tight filter")
+        return pixels * 3 if pixels < 4 else self.compact()
+
+    def update(self, width, height, incremental=False):
+        x, y = (self.width - width) // 2, (self.height - height) // 2
+        request = pack(">BBHHHH", 3, incremental, x, y, width, height)
+        size = self.count
+        start = now()
+        self.sock.sendall(request)
+        check(self.message() == 0)
+        first = now()
+        n = unpack(">xH", self.read(3))[0]
+        area = 0
+        for _ in range(n):
+            w, h, kind = unpack(">4xHHi", self.read(12))
+            area += w * h
+            check(area <= self.width * self.height)
+            self.skip(self.payload(kind, w * h))
+        end = now()
+        check(incremental or area == width * height, "Incomplete refresh")
+        return (first - start) * 1000, (end - start) * 1000, self.count - size
+
+    def observe(self, seconds):
+        # The desktop may be completely idle. The wait is NOT input latency.
+        stop = now() + seconds
+        samples = []
+        while now() < stop:
+            self.sock.settimeout(max(0.01, stop - now()))
+            try:
+                samples.append(self.update(self.width, self.height, True))
+            except socket.timeout:
+                break
+        print(f"Passive updates over {seconds:g} s: {len(samples)}")
+        if samples:
+            print("  Intervals including wait for change:", stats([s[1] for s in samples]))
+            print("  First byte to last:", stats([s[1] - s[0] for s in samples]))
+            print(f"  Median bytes={statistics.median(s[2] for s in samples):.0f}")
+
+
+def measure(sock, infile, key, args):
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    probe = Probe(sock, infile)
+    w, h = probe.login(key)
+    print(f"Shared view {w} x {h}")
+    probe.set_encoding(args.encoding)
+    probe.enable_fence()
+    first, end, size = probe.update(w, h)
+    print(f"First {args.encoding} refresh: first byte={first:.2f} ms complete={end:.2f} ms bytes={size}")
+    print("RFB fence:", stats([probe.echo() for _ in range(32)]))
+    for side in (64, 512, max(w, h)):
+        width, height = min(w, side), min(h, side)
+        samples = []
+        for i in range(args.samples + 2):
+            sample = probe.update(width, height)
+            if i >= 2:
+                samples.append(sample)
+            time.sleep(0.02)
+        print(f"{width} x {height} forced {args.encoding}: {stats([s[1] for s in samples])}")
+        print(f"  Median first byte={statistics.median(s[0] for s in samples):.2f} ms "
+              f"bytes={statistics.median(s[2] for s in samples):.0f}")
+    if args.observe:
+        probe.observe(args.observe)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host")
+    parser.add_argument("--port", type=int, default=5900)
+    parser.add_argument("--encoding", choices=ENCODINGS, default="tight")
+    parser.add_argument("--samples", type=int, default=10, help="measured requests per region")
+    parser.add_argument("--observe", type=float, default=0, help="seconds of passive incremental requests")
+    args = parser.parse_args()
+    check(1 <= args.samples <= 100 and 0 <= args.observe <= 60, "Use 1–100 samples and 0–60 seconds")
+    password = getpass.getpass("VNC password: ")
+    check(len(password) == 8 and password.isascii(), "Expected an eight-character ASCII password")
+    key = bytes(int(f"{c:08b}"[::-1], 2) for c in password.encode("ascii"))
+    del password
+    with socket.create_connection((args.host, args.port), timeout=10) as sock:
+        with sock.makefile("rb", buffering=65536) as stream:
+            measure(sock, stream, key, args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error))

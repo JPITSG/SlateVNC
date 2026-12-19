@@ -71,39 +71,74 @@ Composer::Composer(const Layout& l, std::uint64_t epoch) {
     frame.columns = (l.bounds.w + tileSize - 1) / tileSize;
     frame.tiles.resize(frame.columns * ((l.bounds.h + tileSize - 1) / tileSize));
     pixels.resize(l.bounds.w * l.bounds.h);
-    dirty.resize(frame.tiles.size(), true);
+    dirty.resize(frame.tiles.size());
 }
 
 void Composer::blit(Rect r, const void* source, int pitch) {
     if (r.empty() || intersect(frame.layout.screen(), r) != r || pitch < r.w * 4)
         throw std::invalid_argument("Invalid capture region");
     const auto* src = static_cast<const Byte*>(source);
+    pending = true;
     for (int y = 0; y < r.h; ++y)
         std::memcpy(pixels.data() + (r.y + y) * frame.layout.bounds.w + r.x, src + y * pitch, r.w * 4);
     for (int ty = r.y / tileSize; ty <= (r.bottom() - 1) / tileSize; ++ty)
-        for (int tx = r.x / tileSize; tx <= (r.right() - 1) / tileSize; ++tx)
-            dirty[ty * frame.columns + tx] = true;
+        for (int tx = r.x / tileSize; tx <= (r.right() - 1) / tileSize; ++tx) {
+            auto& box = dirty[ty * frame.columns + tx];
+            box = unite(box, intersect(r, {tx * tileSize, ty * tileSize, tileSize, tileSize}));
+        }
+}
+
+// Drop unchanged margins once on the producer. Stop the horizontal
+// search as soon as both edges are known to have changed.
+static Rect changes(Rect box, const Pixel* data, int pitch, const Tile& old) {
+    int x = box.x % tileSize, y = box.y % tileSize;
+    data += y * pitch + x;
+    const Pixel* prev = old.data + y * tileSize + x;
+    auto equal = [&](int row) {
+        return !std::memcmp(data + row * pitch, prev + row * tileSize, box.w * sizeof(Pixel));
+    };
+    int top = 0, bottom = box.h;
+    while (top < bottom && equal(top))
+        ++top;
+    if (top == bottom) return {};
+    while (bottom > top + 1 && equal(bottom - 1))
+        --bottom;
+    int left = box.w, right = 0;
+    for (int j = top; j < bottom && (left || right < box.w); ++j) {
+        const auto* a = data + j * pitch;
+        const auto* b = prev + j * tileSize;
+        int i = 0;
+        while (i < left && a[i] == b[i])
+            ++i;
+        left = i;
+        i = box.w;
+        while (i > right && a[i - 1] == b[i - 1])
+            --i;
+        right = i;
+    }
+    return {box.x + left, box.y + top, right - left, bottom - top};
 }
 
 std::shared_ptr<const Frame> Composer::publish(Cursor cursor) {
     bool changed = first || cursor != frame.cursor;
+    if (!pending && !changed) return {};
+    pending = false;
     frame.cursor = std::move(cursor);
     first = false;
     const auto screen = frame.layout.screen();
     for (int i = 0; i < int(dirty.size()); ++i) {
-        if (!dirty[i]) continue;
-        dirty[i] = false;
         auto& old = frame.tiles[i];
+        if (old && dirty[i].empty()) continue;
         const int x = (i % frame.columns) * tileSize, y = (i / frame.columns) * tileSize;
         const int h = std::min(tileSize, screen.h - y), bytes = 4 * std::min(tileSize, screen.w - x);
         const Pixel* data = pixels.data() + y * screen.w + x;
-        int line = 0;
-        if (old)
-            while (line < h && !std::memcmp(data + line * screen.w, old->data + line * tileSize, bytes))
-                ++line;
-        if (line == h) continue;
+        Rect delta = old ? changes(dirty[i], data, screen.w, *old) : Rect{x, y, bytes / 4, h};
+        dirty[i] = {};
+        if (delta.empty()) continue;
         auto t = std::make_shared_for_overwrite<Tile>();
         t->stamp = ++serial;
+        t->predecessor = old ? old->stamp : 0;
+        t->delta = delta;
         for (int row = 0; row < h; ++row)
             std::memcpy(t->data + row * tileSize, data + row * screen.w, bytes);
         old = std::move(t);
@@ -125,8 +160,11 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
             auto r = intersect(box, f.layout.screen());
             if (!r.empty())
                 for (int y = r.y / tileSize; y <= (r.bottom() - 1) / tileSize; ++y)
-                    for (int x = r.x / tileSize; x <= (r.right() - 1) / tileSize; ++x)
-                        seen[y * f.columns + x] = {};
+                    for (int x = r.x / tileSize; x <= (r.right() - 1) / tileSize; ++x) {
+                        auto& repaint = seen[y * f.columns + x].repaint;
+                        repaint =
+                            unite(repaint, intersect(r, {x * tileSize, y * tileSize, tileSize, tileSize}));
+                    }
         }
         previous = current;
     }
@@ -137,11 +175,20 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
         for (int tx = area.x / tileSize; tx <= (area.right() - 1) / tileSize; ++tx) {
             auto i = ty * f.columns + tx;
             auto& cache = seen[i];
-            auto stamp = f.tiles[i]->stamp;
+            auto& tile = *f.tiles[i];
             Rect r = intersect(area, {tx * tileSize, ty * tileSize, tileSize, tileSize});
-            if (!force && cache.stamp == stamp && intersect(cache.area, r) == r) continue;
-            cache = {stamp, r};
-            if (!runs.empty() && runs.back().y == r.y && runs.back().right() == r.x)
+            Rect covered = r;
+            if (!force && intersect(cache.area, r) == r) {
+                // A skipped generation needs the entire requested part of the
+                // tile. A one-step delta is safe only with its exact base.
+                if (cache.stamp == tile.stamp)
+                    r = intersect(r, cache.repaint);
+                else if (cache.stamp == tile.predecessor)
+                    r = intersect(r, unite(cache.repaint, tile.delta));
+                if (r.empty()) continue;
+            }
+            cache = {tile.stamp, covered, {}};
+            if (!runs.empty() && runs.back().y == r.y && runs.back().h == r.h && runs.back().right() == r.x)
                 runs.back().w += r.w;
             else
                 runs.push_back(r);
