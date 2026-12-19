@@ -22,6 +22,15 @@ bool Layout::valid() const {
 bool Layout::allows(int x, int y) const {
     return std::any_of(displays.begin(), displays.end(), [&](auto& d) { return d.bounds.contains(x, y); });
 }
+bool Layout::sameSources(const Layout& other) const {
+    // Friendly monitor names are UI labels. Match every physical target
+    // (including clones), its GDI device and its place on the desktop.
+    return bounds == other.bounds && std::equal(displays.begin(), displays.end(), other.displays.begin(),
+                                                other.displays.end(), [](const Display& a, const Display& b) {
+                                                    return a.id == b.id && a.device == b.device &&
+                                                           a.bounds == b.bounds && a.primary == b.primary;
+                                                });
+}
 Layout selectDisplays(const std::vector<Display>& active, const Selection& selected) {
     Layout result;
     for (auto& d : active) {

@@ -43,6 +43,30 @@ int main() {
     CHECK(!selectDisplays({a, a}, {L"a"}).valid());
     CHECK(selectDisplays({c, b}, {L"c"}).bounds == c.bounds);
 
+    // Capture can omit friendly names. It must still match each selected
+    // monitor, including mirror membership, GDI binding and geometry.
+    auto current = [&](const std::vector<Display>& active) {
+        return l.sameSources(selectDisplays(active, {L"a", L"c"}));
+    };
+    auto renamed = c;
+    renamed.name.clear();
+    CHECK(current({a, b, renamed}));
+    CHECK(!current({a, b, c, c}));
+    CHECK(!current({a, b}));
+    auto moved = c;
+    moved.bounds.x++;
+    moved.bounds.w--; // Keep the outside edges of the shared desktop unchanged.
+    CHECK(!current({a, b, moved}));
+    auto rebound = c;
+    rebound.device = L"4";
+    CHECK(!current({a, b, rebound}));
+    auto primary = c;
+    primary.primary = true;
+    CHECK(!current({a, b, primary}));
+    auto mirrored = c;
+    mirrored.id += L"|clone";
+    CHECK(!current({a, b, mirrored}));
+
     // Pointer-only acquisitions cannot start duplication. The first
     // presentation must be copied in full, even with dirty rectangles.
     CHECK(desktopCopy(false, 0, 0) == DesktopCopy::Skip);

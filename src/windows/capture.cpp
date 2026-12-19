@@ -7,6 +7,7 @@
 #include <mmsystem.h>
 #include <chrono>
 #include <stdexcept>
+#include <system_error>
 
 namespace slate {
 using Microsoft::WRL::ComPtr;
@@ -44,9 +45,7 @@ struct Bitmap {
     HBITMAP image{};
     HGDIOBJ old{};
     Pixel* pixels{};
-    bool create(HDC compatible, int w, int h) {
-        dc = CreateCompatibleDC(compatible);
-        if (!dc) return false;
+    bool allocate(int w, int h) {
         BITMAPINFO info{};
         auto& b = info.bmiHeader;
         b.biSize = sizeof(b);
@@ -55,8 +54,13 @@ struct Bitmap {
         b.biPlanes = 1;
         b.biBitCount = 32;
         b.biCompression = BI_RGB;
-        image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&pixels), nullptr, 0);
-        if (!image) return false;
+        image =
+            CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&pixels), nullptr, 0);
+        return image != nullptr;
+    }
+    bool create(HDC compatible, int w, int h) {
+        dc = CreateCompatibleDC(compatible);
+        if (!dc || (!image && !allocate(w, h))) return false;
         old = SelectObject(dc, image);
         return old != nullptr;
     }
@@ -75,6 +79,7 @@ struct Source {
 struct Gdi final : Source {
     HDC dc{};
     Bitmap surface;
+    bool valid = false;
     using Source::Source;
     ~Gdi() {
         if (dc) DeleteDC(dc);
@@ -84,9 +89,12 @@ struct Gdi final : Source {
         return dc && GetDeviceCaps(dc, HORZRES) == target.w && GetDeviceCaps(dc, VERTRES) == target.h &&
                surface.create(dc, target.w, target.h);
     }
+    void prepare() {
+        bool copied = BitBlt(surface.dc, 0, 0, target.w, target.h, dc, 0, 0, SRCCOPY | CAPTUREBLT);
+        valid = GdiFlush() && copied;
+    }
     bool grab(Composer& out) {
-        if (!BitBlt(surface.dc, 0, 0, target.w, target.h, dc, 0, 0, SRCCOPY | CAPTUREBLT)) return false;
-        GdiFlush();
+        if (!valid) return false;
         out.blit(target, surface.pixels, target.w * 4);
         return true;
     }
@@ -221,11 +229,35 @@ struct Output {
     std::unique_ptr<Gdi> gdi;
     std::unique_ptr<Duplication> gpu;
     bool accelerated() const { return gpu && gpu->ready; }
-    void openGdi(const Layout& l) {
+    void prime(const Layout& l) {
         gdi = std::make_unique<Gdi>(display, l);
+        auto& surface = gdi->surface;
+        if (surface.allocate(display.bounds.w, display.bounds.h))
+            std::fill_n(surface.pixels, display.bounds.w * display.bounds.h, 0u);
+    }
+    void openGdi(const Layout& l) {
+        if (!gdi) gdi = std::make_unique<Gdi>(display, l);
         if (!gdi->open()) gdi.reset();
     }
 };
+
+// Only the first frame uses a helper. Each output has its own DC and
+// bitmap. Flush before handing them over and join before composing tiles.
+void firstRead(std::vector<Output>& outputs) {
+    auto read = [&](size_t i, size_t step) {
+        for (; i < outputs.size(); i += step)
+            if (outputs[i].gdi) outputs[i].gdi->prepare();
+    };
+    std::jthread helper;
+    if (outputs.size() > 1 && GdiFlush()) {
+        try {
+            helper = std::jthread(read, 1, 2);
+        } catch (const std::system_error&) {
+            // A single thread can still capture all displays.
+        }
+    }
+    read(0, helper.joinable() ? 2 : 1);
+}
 
 struct Pointer {
     HCURSOR cached{};
@@ -321,17 +353,30 @@ void Capture::configure(const Layout& l, bool hardware, int fps) {
     }
 }
 void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardware, int fps) {
+    Selection ids;
+    for (auto& d : l.displays)
+        ids.insert(d.id);
+    auto current = [&] {
+        return !stop.stop_requested() && interactive() &&
+               l.sameSources(selectDisplays(displays(DisplayQuery::Capture), ids));
+    };
     while (!stop.stop_requested()) {
+        // Fault in fresh, empty destination pages while waiting. Bound idle
+        // storage to 32 MiB and never retain an image from a prior session.
+        int budget = 32 * 1024 * 1024 / sizeof(Pixel);
+        std::vector<Output> outputs;
+        for (auto& d : l.displays) {
+            outputs.push_back({d, {}, {}});
+            int pixels = d.bounds.w * d.bounds.h;
+            if (pixels <= budget && !stop.stop_requested() && !server.stats().viewers) {
+                outputs.back().prime(l);
+                budget -= pixels;
+            }
+        }
         {
             std::unique_lock lock(idle);
             if (!arrival.wait(lock, stop, [&] { return server.stats().viewers > 0; })) return;
         }
-        Selection ids;
-        for (auto& d : l.displays)
-            ids.insert(d.id);
-        auto current = [&] {
-            return !stop.stop_requested() && interactive() && selectDisplays(displays(), ids) == l;
-        };
         if (!current()) {
             if (stop.stop_requested()) return;
             server.disconnect();
@@ -341,11 +386,8 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         CaptureTimer timer;
         Composer canvas(l, id);
         Pointer pointer;
-        std::vector<Output> outputs;
-        for (auto& d : l.displays) {
-            outputs.push_back({d, {}, {}});
-            outputs.back().openGdi(l);
-        }
+        for (auto& output : outputs)
+            output.openGdi(l);
         Cadence cadence(fps, Clock::now());
         Clock::time_point gpuDeadline{};
         bool failed = false, first = true, validate = true;
@@ -354,6 +396,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 failed = true;
                 break;
             }
+            if (first) firstRead(outputs);
             // Issue all GPU copies before the first blocking staging map.
             for (auto& output : outputs)
                 if (output.gpu) output.gpu->prepare();
@@ -381,6 +424,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                         continue;
                     }
                 }
+                if (!first && output.gdi) output.gdi->prepare();
                 if (!output.gdi || !output.gdi->grab(canvas)) {
                     output.gdi.reset();
                     ready = false;

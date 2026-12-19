@@ -172,7 +172,7 @@ std::vector<std::string> addresses() {
     return ip;
 }
 
-std::vector<Display> displays() {
+std::vector<Display> displays(DisplayQuery query) {
     std::vector<Display> list;
     EnumDisplayMonitors(
         nullptr, nullptr,
@@ -204,6 +204,10 @@ std::vector<Display> displays() {
         },
         reinterpret_cast<LPARAM>(&list));
     std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.device < b.device; });
+    // Capture needs the display configuration APIs only for fallback IDs.
+    if (query == DisplayQuery::Capture &&
+        std::all_of(list.begin(), list.end(), [](const Display& d) { return !d.id.empty(); }))
+        return list;
     // Resolve the friendly EDID name using the source's GDI device name.
     UINT32 np = 0, nm = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np && nm) {

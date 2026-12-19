@@ -33,6 +33,7 @@ struct Layout {
     std::vector<Display> displays;
     bool valid() const;
     bool allows(int desktopX, int desktopY) const;
+    bool sameSources(const Layout&) const;
     Rect local(Rect r) const {
         r.x -= bounds.x;
         r.y -= bounds.y;

@@ -26,7 +26,8 @@ bool autoStart(bool);
 bool darkTheme();
 void setDark(bool);
 std::vector<std::string> addresses();
-std::vector<Display> displays();
+enum class DisplayQuery { Details, Capture };
+std::vector<Display> displays(DisplayQuery query = DisplayQuery::Details);
 bool setText(HWND, const Text&);
 std::optional<std::string> clipboardText(HWND);
 class Input {

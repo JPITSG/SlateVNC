@@ -71,6 +71,19 @@ The probe connects as a shared viewer. It sends no input or clipboard data. It d
 - Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
 
+## Capture initialization in 1.0.16
+
+A Windows x64 test harness alternated the 1.0.15 and 1.0.16 capture loops in one process under Wine 5.0.2. Each run started with a fresh capture session and one static virtual display. Timing started at the simulated viewer wake-up and ended when the first complete GDI snapshot reached the publisher. It excludes preparation during idle time, authentication, encoding and network transfer.
+
+Each row covers 100 pairs after eight warmup pairs, with the order reversed on alternating runs. All captured pixels matched. Times are in milliseconds.
+
+| Virtual display | 1.0.15 median | 1.0.16 median | 1.0.15 p95 | 1.0.16 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1920 × 1080 | 15.88 | 13.58 | 20.83 | 20.12 |
+| 3840 × 1200 | 47.75 | 40.62 | 63.29 | 53.95 |
+
+Separate tests checked pixel placement and black gaps with up to six synthetic GDI sources. Physical display drivers can affect the cost of capture and how much the reads overlap. Use the [latency probe](#measuring-a-running-server) on the target machine to measure delivery to a viewer.
+
 ## Startup results for 1.0.14
 
 The two packaged Windows x64 builds ran under Wine 5.0.2 on the same host with one 1920 × 1080 virtual display. GPU capture was enabled and Wine fell back to GDI. A Python client used the probe's RFB 3.8 login and immediate full-color Tight request on TCP loopback. Each connection closed after the first frame, followed by a 250 ms pause. Each version had four runs of 20 measured connections, with two warmups per run. The order alternated between pairs of runs.
