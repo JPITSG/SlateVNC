@@ -65,8 +65,56 @@ struct Security {
     }
 };
 
-// The current user's SID is allowed only for a non-elevated update. An elevated
-// helper must never trust an executable or directory controlled by that user.
+struct TokenIdentity {
+    alignas(TOKEN_USER) BYTE data[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    PSID read(HANDLE token) {
+        DWORD size{};
+        if (!GetTokenInformation(token, TokenUser, data, sizeof(data), &size)) return nullptr;
+        auto sid = reinterpret_cast<TOKEN_USER*>(data)->User.Sid;
+        return IsValidSid(sid) ? sid : nullptr;
+    }
+};
+
+// A filtered token cannot use its Administrators SID. Query the linked token
+// for identity and membership only. Windows still decides whether to elevate.
+PSID administratorSid(HANDLE token, bool elevated, TokenIdentity& identity) {
+    auto user = identity.read(token);
+    if (!user || elevated) return user;
+    TOKEN_ELEVATION_TYPE type{};
+    TOKEN_LINKED_TOKEN linked{};
+    DWORD size{};
+    if (!GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size) ||
+        type != TokenElevationTypeLimited ||
+        !GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size))
+        return nullptr;
+    Handle full(linked.LinkedToken);
+    TokenIdentity account;
+    auto sid = account.read(full.value);
+    if (!sid || !EqualSid(user, sid)) return nullptr;
+    GetTokenInformation(full.value, TokenGroups, nullptr, 0, &size);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size) return nullptr;
+    Bytes buffer(size);
+    if (!GetTokenInformation(full.value, TokenGroups, buffer.data(), size, &size)) return nullptr;
+    auto* groups = reinterpret_cast<TOKEN_GROUPS*>(buffer.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        const auto& group = groups->Groups[i];
+        if (IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) && (group.Attributes & SE_GROUP_ENABLED) &&
+            !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY))
+            return user;
+    }
+    return nullptr;
+}
+
+bool sameAccount(HANDLE parent) {
+    Handle original, currentProcess;
+    if (!OpenProcessToken(parent, TOKEN_QUERY, &original.value) ||
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &currentProcess.value))
+        return false;
+    TokenIdentity first, second;
+    auto a = first.read(original.value), b = second.read(currentProcess.value);
+    return a && b && EqualSid(a, b);
+}
+
 DWORD checkPermissions(PSECURITY_DESCRIPTOR sd, bool folder, PSID user) {
     const DWORD unreadable = folder ? cannotInspectFolder : cannotInspectFile;
     PSID owner{};
@@ -111,15 +159,21 @@ bool effectiveAccess(PSECURITY_DESCRIPTOR sd, HANDLE token, DWORD& rights) {
 } // namespace
 
 InstallPlan checkAccess(PSECURITY_DESCRIPTOR folder, PSECURITY_DESCRIPTOR file, bool managed,
-                        HANDLE standardUser) {
+                        HANDLE standardUser, PSID administrator) {
     if (!managed && !standardUser) return {portableAdmin};
     if (!folder) return {cannotInspectFolder};
     if (!file) return {cannotInspectFile};
 
     InstallPlan plan;
-    PSID user = nullptr;
-    alignas(TOKEN_USER) BYTE identity[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    TokenIdentity identity;
+    auto checkBoth = [&](PSID account) {
+        if (auto status = checkPermissions(folder, true, account)) return status;
+        return checkPermissions(file, false, account);
+    };
     if (standardUser) {
+        auto user = identity.read(standardUser);
+        if (!user) return {cannotCheckAccess};
+        if (administrator && !EqualSid(user, administrator)) return {wrongAdministrator};
         DWORD dirRights{}, fileRights{};
         if (!effectiveAccess(folder, standardUser, dirRights) ||
             !effectiveAccess(file, standardUser, fileRights))
@@ -131,19 +185,21 @@ InstallPlan checkAccess(PSECURITY_DESCRIPTOR folder, PSECURITY_DESCRIPTOR file, 
         bool replace =
             (fileRights & access) == access && ((fileRights & DELETE) || (dirRights & FILE_DELETE_CHILD));
         if (create && replace) {
-            if (!managed) return {};
-            DWORD size{};
-            if (!GetTokenInformation(standardUser, TokenUser, identity, sizeof(identity), &size))
-                return {cannotCheckAccess};
-            user = reinterpret_cast<TOKEN_USER*>(identity)->User.Sid;
-        } else {
-            plan.userError = create ? fileNotReplaceable : folderNotWritable;
-            if (!managed) return {plan.userError};
+            if (managed) plan.error = checkBoth(user);
+            return plan;
         }
+        plan.userError = create ? fileNotReplaceable : folderNotWritable;
+        if (!managed) return {plan.userError};
     }
-    plan.error = checkPermissions(folder, true, user);
-    if (!plan.error) plan.error = checkPermissions(file, false, user);
-    if (!plan.error && !user) plan.mode = InstallMode::Administrator;
+    // Keep protected installations eligible for approval by another admin.
+    // Only the personal route may also trust this specific administrator.
+    plan.error = checkBoth(nullptr);
+    if (!plan.error)
+        plan.mode = InstallMode::Administrator;
+    else if (administrator) {
+        plan.error = checkBoth(administrator);
+        if (!plan.error) plan.mode = InstallMode::PersonalAdministrator;
+    }
     return plan;
 }
 
@@ -153,6 +209,42 @@ bool regular(const wstring& path) {
     return attr != INVALID_FILE_ATTRIBUTES &&
            !(attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
 }
+// Keep the directory name stable while Windows starts an elevated process.
+// Deny writes and renames of the image until the launch has completed.
+struct LaunchGuard {
+    Handle folder, image;
+    bool lock(const wstring& path) {
+        const auto dir = programFolder();
+        if (dir.empty() || !same(dir, path.substr(0, path.find_last_of(L'\\')))) return false;
+        folder.reset(CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!folder || (GetFileAttributesW(dir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        image.reset(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        return image && regular(path);
+    }
+
+    bool read(Bytes& bytes) const {
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(image.value, &size) || size.QuadPart <= 0 || size.QuadPart > 100 * 1024 * 1024)
+            return false;
+        bytes.resize(size_t(size.QuadPart));
+        DWORD count{};
+        return ReadFile(image.value, bytes.data(), DWORD(bytes.size()), &count, nullptr) &&
+               count == bytes.size();
+    }
+
+    // A privileged child must be an exact copy of this process's image or
+    // the executable authenticated by the signed release record.
+    bool matches(const Release* release = nullptr) const {
+        Bytes child, running;
+        if (!read(child)) return false;
+        if (release && release->size && verifyImage(*release, child)) return true;
+        LaunchGuard self;
+        return self.lock(module()) && self.read(running) && running == child;
+    }
+};
 bool sourceProcess(HANDLE process, const wstring& path) {
     wchar_t file[32768];
     DWORD n = 32768;
@@ -194,10 +286,12 @@ InstallPlan checkLocation(const wstring& file, bool helper = false) {
     Security folder, image;
     if (!folder.read(dir)) return {cannotInspectFolder};
     if (!image.read(file)) return {cannotInspectFile};
-    auto plan = checkAccess(folder.descriptor, image.descriptor, managed, user.value);
+    TokenIdentity identity;
+    auto administrator = managed ? administratorSid(token.value, admin, identity) : nullptr;
+    auto plan = checkAccess(folder.descriptor, image.descriptor, managed, user.value, administrator);
     // Only the interactive installer can request elevation. Helpers must
     // independently authorize their actual token and never switch modes.
-    if (!plan.error && helper && user && plan.mode == InstallMode::Administrator) return {accessChanged};
+    if (!plan.error && helper && user && plan.mode != InstallMode::User) return {accessChanged};
     return plan;
 }
 
@@ -306,15 +400,23 @@ struct Staged {
 
 // The installed copy is the only program given to runas. It creates its
 // own short-lived helper beside itself, outside user-writable temp folders.
-DWORD prepare(const Handoff& h, DWORD pid, bool reopen) {
+DWORD prepare(const Handoff& h, DWORD pid, bool reopen, InstallMode mode) {
     Handle ready(OpenEventW(SYNCHRONIZE, FALSE, h.name(L".ready").c_str()));
     Handle worker;
     if (!ready) return ERROR_INVALID_HANDLE;
     if (!CopyFileW(h.target.c_str(), h.helper.c_str(), TRUE)) return fileError(ERROR_CANNOT_MAKE);
+    LaunchGuard guard;
+    if (mode != InstallMode::User && (!guard.lock(h.helper) || !guard.matches())) {
+        guard.image.reset();
+        DeleteFileW(h.helper.c_str());
+        return ERROR_INVALID_DATA;
+    }
     if (!launch(h.helper, h.args(reopen ? L"apply-open" : L"apply", pid), worker)) {
+        guard.image.reset();
         DeleteFileW(h.helper.c_str());
         return ERROR_PROCESS_ABORTED;
     }
+    guard.image.reset();
     HANDLE wait[] = {worker.value, ready.value};
     DWORD status = WaitForMultipleObjects(2, wait, FALSE, 20000);
     if (status == WAIT_OBJECT_0 + 1) return 0;
@@ -330,7 +432,7 @@ void notice(const wstring& message) {
     MessageBoxW(nullptr, message.c_str(), L"Slate VNC update", MB_OK | MB_ICONERROR);
 }
 
-DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode) {
+DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode, Release& verified) {
     Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, h.name(L".ready").c_str()));
     Handle started(OpenEventW(SYNCHRONIZE, FALSE, h.name(L".started").c_str()));
     Handle approved(OpenEventW(SYNCHRONIZE, FALSE, h.name(L".approved").c_str()));
@@ -338,7 +440,7 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode) {
     // Keep the original desktop user, even for an over-the-shoulder UAC
     // approval. Never fall back to launching the UI as administrator.
     Handle original, token;
-    if (mode == InstallMode::Administrator &&
+    if (mode != InstallMode::User &&
         (!OpenProcessToken(parent, TOKEN_QUERY | TOKEN_DUPLICATE, &original.value) ||
          !DuplicateTokenEx(original.value, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, nullptr,
                            SecurityImpersonation, TokenPrimary, &token.value)))
@@ -348,6 +450,7 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode) {
     Staged stage{h.target + L"." + h.id + L".new"};
     wstring backup = h.target + L"." + h.id + L".bak";
     if (auto status = unpack(h, data, release)) return status;
+    verified = release;
     if (auto status = stage.write(data, release)) return status;
     if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES) return backupExists;
     auto stillAuthorized = [&] {
@@ -372,8 +475,15 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode) {
     wstring reason;
     if (ReplaceFileW(h.target.c_str(), stage.path.c_str(), backup.c_str(), 0, nullptr, nullptr)) {
         stage.created = false;
-        if (launch(h.target, h.args(reopen ? L"finish-open" : L"finish", GetCurrentProcessId()), app,
-                   token.value)) {
+        // The staged file was closed while waiting for the old UI to exit.
+        // Verify the exact installed bytes again and hold them through launch.
+        LaunchGuard replacement;
+        Bytes image;
+        if (mode != InstallMode::User &&
+            (!replacement.lock(h.target) || !replacement.read(image) || !verifyImage(release, image)))
+            reason = L"Slate VNC could not verify the installed executable.";
+        else if (launch(h.target, h.args(reopen ? L"finish-open" : L"finish", GetCurrentProcessId()), app,
+                        token.value)) {
             HANDLE wait[] = {started.value, app.value};
             DWORD status = WaitForMultipleObjects(2, wait, FALSE, 30000);
             if (status == WAIT_OBJECT_0) {
@@ -389,6 +499,7 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode) {
         } else
             reason =
                 L"Windows could not start the new version (error " + std::to_wstring(GetLastError()) + L").";
+        replacement.image.reset();
         if (!ReplaceFileW(h.target.c_str(), backup.c_str(), nullptr, 0, nullptr, nullptr)) {
             notice(reason + L"\n\nWindows could not restore the previous version (error " +
                    std::to_wstring(GetLastError()) + L"). Keep the .bak file in the SlateVNC folder.");
@@ -405,7 +516,10 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode) {
             return ERROR_GEN_FAILURE;
         }
     }
-    if (launch(h.target, L"--update-restored", app, token.value))
+    LaunchGuard restored;
+    if (mode != InstallMode::User && (!restored.lock(h.target) || !restored.matches()))
+        notice(reason + L"\n\nSlate VNC could not verify the previous executable. It was not started.");
+    else if (launch(h.target, L"--update-restored", app, token.value))
         notice(reason + L"\n\nThe previous version has been restarted.");
     else
         notice(reason + L"\n\nWindows could not restart the previous version. Open SlateVNC.exe manually.");
@@ -450,7 +564,11 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
     if (!started || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_INVALID_HANDLE;
     wstring args = h.args(reopen ? L"prepare-open" : L"prepare", GetCurrentProcessId());
     Handle child;
-    if (plan.mode == InstallMode::Administrator) {
+    LaunchGuard guard;
+    if (plan.mode != InstallMode::User) {
+        if (!guard.lock(file)) return fileError(cannotInspectInstall);
+        const auto beforeApproval = checkLocation(file);
+        if (beforeApproval.error || beforeApproval.mode != plan.mode) return accessChanged;
         SHELLEXECUTEINFOW exec{};
         exec.cbSize = sizeof(exec);
         exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
@@ -473,6 +591,9 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
     if (!child || WaitForSingleObject(child.value, 30000) != WAIT_OBJECT_0 ||
         !GetExitCodeProcess(child.value, &status))
         return ERROR_TIMEOUT;
+    if (plan.mode == InstallMode::PersonalAdministrator &&
+        (status == unsafeFileOwner || status == unsafeFolderOwner))
+        return wrongAdministrator;
     if (status) return status;
     return WaitForSingleObject(ready.value, 0) == WAIT_OBJECT_0 && SetEvent(approved.value)
                ? 0
@@ -521,15 +642,24 @@ bool command(const wchar_t* line, DWORD& result) {
         return true;
     }
     if (!old || !sourceProcess(old.value, h.target) || pid == GetCurrentProcessId()) return true;
+    if (plan.mode == InstallMode::PersonalAdministrator && !sameAccount(old.value)) {
+        result = wrongAdministrator;
+        return true;
+    }
     if (action == L"--update-prepare" || action == L"--update-prepare-open")
-        result = prepare(h, pid, action == L"--update-prepare-open");
+        result = prepare(h, pid, action == L"--update-prepare-open", plan.mode);
     if (worker) {
-        result = apply(h, old.value, action == L"--update-apply-open", plan.mode);
+        Release verified{};
+        result = apply(h, old.value, action == L"--update-apply-open", plan.mode, verified);
+        LaunchGuard guard;
+        const bool elevated = plan.mode != InstallMode::User;
+        if (elevated && (!guard.lock(h.target) || !guard.matches(&verified))) return true;
         const auto after = checkLocation(h.target, true);
-        if (after.error || after.mode != plan.mode) return true;
+        if (after.error || (after.mode != plan.mode && !(plan.mode == InstallMode::PersonalAdministrator &&
+                                                         after.mode == InstallMode::Administrator)))
+            return true;
         Handle cleanup;
-        if (!launch(h.target, h.args(L"clean", GetCurrentProcessId()), cleanup) &&
-            plan.mode == InstallMode::Administrator)
+        if (!launch(h.target, h.args(L"clean", GetCurrentProcessId()), cleanup) && elevated)
             MoveFileExW(h.helper.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
     return true;

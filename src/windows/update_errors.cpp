@@ -59,8 +59,8 @@ Problem installProblem(DWORD status) {
         return {
             status == unsafeFileOwner ? L"SlateVNC.exe failed the ownership check"
                                       : L"The SlateVNC folder failed the ownership check",
-            L"To update with administrator approval, this item must be owned by Administrators, SYSTEM "
-            L"or TrustedInstaller.",
+            L"Slate VNC could not verify the owner as your own administrator account, Administrators, "
+            L"SYSTEM or TrustedInstaller.",
             status == unsafeFileOwner
                 ? L"Check Properties → Security → Advanced on SlateVNC.exe. Exit from the tray and ask an "
                   L"administrator to install a fresh, verified copy owned by Administrators."
@@ -72,8 +72,8 @@ Problem installProblem(DWORD status) {
         return {status == unsafeFilePermissions ? L"SlateVNC.exe has unsafe permissions"
                                                 : L"The SlateVNC folder has unsafe permissions",
                 L"An account or group has write access that makes this update unsafe.",
-                L"Ask an administrator to restore inherited Program Files permissions. Only Administrators, "
-                L"SYSTEM and TrustedInstaller should have write access."};
+                L"Ask an administrator to restore inherited Program Files permissions. Avoid granting "
+                L"write access to other accounts or shared groups."};
     case cannotInspectFolder:
     case cannotInspectFile:
     case cannotInspectInstall:
@@ -104,6 +104,11 @@ Problem installProblem(DWORD status) {
         return {L"Installation access changed",
                 L"Slate VNC stopped the update because the installation no longer passed its access checks.",
                 L"Click Check installation to review the current permissions, then try again."};
+    case wrongAdministrator:
+        return {L"Could not confirm the same administrator account",
+                L"This installation needs approval from the administrator account that started Slate VNC.",
+                L"Reopen Slate VNC normally and approve the update with the same account. If ownership "
+                L"changed, click Check installation again."};
     case ERROR_BAD_PATHNAME:
         return {L"Unexpected application path", L"Only a regular file named SlateVNC.exe can update itself.",
                 L"Exit from the tray. Keep the original filename and launch the file directly."};

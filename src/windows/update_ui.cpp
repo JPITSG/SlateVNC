@@ -74,6 +74,8 @@ void Dialog::inspect(bool manual) {
     }
     const Text access = plan.mode == InstallMode::User
                             ? L"Slate VNC can update under your account without administrator approval."
+                        : plan.mode == InstallMode::PersonalAdministrator
+                            ? L"Approve the update in Windows with this same administrator account."
                             : L"Installing an update requires Windows administrator approval.";
     if (manual)
         status(L"Local installation checks passed",

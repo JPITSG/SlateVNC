@@ -76,19 +76,20 @@ enum InstallError : DWORD {
     folderNotWritable,
     fileNotReplaceable,
     fileReadOnly,
-    accessChanged
+    accessChanged,
+    wrongAdministrator
 };
 Problem installProblem(DWORD status);
-enum class InstallMode { User, Administrator };
+enum class InstallMode { User, Administrator, PersonalAdministrator };
 struct InstallPlan {
     DWORD error{};
     InstallMode mode = InstallMode::User;
     DWORD userError{}; // Explain both routes when administrator approval is also unsafe.
 };
-// A standard user's impersonation token enables the non-elevated check.
-// An already elevated process must pass the strict Program Files checks.
+// The optional administrator SID must come from the process's own Windows
+// token. It is never supplied by the UI, the command line or the download.
 InstallPlan checkAccess(PSECURITY_DESCRIPTOR folder, PSECURITY_DESCRIPTOR file, bool managed,
-                        HANDLE standardUser);
+                        HANDLE standardUser, PSID administrator = nullptr);
 InstallPlan checkInstallation();
 DWORD install(HWND owner, const Bytes& package, bool reopen);
 bool command(const wchar_t* line, DWORD& result);

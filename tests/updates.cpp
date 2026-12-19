@@ -22,13 +22,13 @@ Bytes readFile(const char* path) {
 const std::wstring protectedItem = L"O:BAG:BAD:(A;;FRFX;;;WD)";
 
 InstallPlan plan(const std::wstring& folder, const std::wstring& file, HANDLE user = nullptr,
-                 bool managed = true) {
+                 bool managed = true, PSID administrator = nullptr) {
     PSECURITY_DESCRIPTOR dir{}, image{};
     InstallPlan result{ERROR_INVALID_SECURITY_DESCR};
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(folder.c_str(), SDDL_REVISION_1, &dir,
                                                              nullptr) &&
         ConvertStringSecurityDescriptorToSecurityDescriptorW(file.c_str(), SDDL_REVISION_1, &image, nullptr))
-        result = checkAccess(dir, image, managed, user);
+        result = checkAccess(dir, image, managed, user, administrator);
     LocalFree(dir);
     LocalFree(image);
     return result;
@@ -48,7 +48,8 @@ int accessTests() {
     DWORD size{};
     CHECK(GetTokenInformation(user, TokenUser, identity, sizeof(identity), &size));
     LPWSTR text{};
-    CHECK(ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(identity)->User.Sid, &text));
+    auto account = reinterpret_cast<TOKEN_USER*>(identity)->User.Sid;
+    CHECK(ConvertSidToStringSidW(account, &text));
     const std::wstring sid(text);
     LocalFree(text);
 
@@ -78,6 +79,32 @@ int accessTests() {
     auto admin = plan(protectedItem, protectedItem, user);
     CHECK(!admin.error && admin.mode == InstallMode::Administrator);
     CHECK(plan(protectedItem, protectedItem).mode == InstallMode::Administrator);
+    // Test the same ACLs with and without evidence of a linked administrator.
+    // The launcher has an impersonation token, the elevated helper has none.
+    auto personalOwner = owner + L"(A;;FRFX;;;WD)";
+    auto otherOwner = L"O:BUG:BAD:(A;;FRFX;;;BU)";
+    CHECK(plan(protectedItem, personalOwner, user).error == unsafeFileOwner);
+    CHECK(plan(personalOwner, protectedItem, user).error == unsafeFolderOwner);
+    for (HANDLE caller : {user, HANDLE{}}) {
+        auto file = plan(protectedItem, mine, caller, true, account);
+        auto folder = plan(personalOwner, protectedItem, caller, true, account);
+        auto both = plan(personalOwner, personalOwner, caller, true, account);
+        for (auto allowed : {file, folder, both})
+            CHECK(!allowed.error && allowed.mode == InstallMode::PersonalAdministrator);
+        CHECK(plan(protectedItem, protectedItem, caller, true, account).mode == InstallMode::Administrator);
+        CHECK(plan(protectedItem, shared, caller, true, account).error == unsafeFilePermissions);
+        CHECK(plan(shared, protectedItem, caller, true, account).error == unsafeFolderPermissions);
+        CHECK(plan(protectedItem, otherOwner, caller, true, account).error == unsafeFileOwner);
+        CHECK(plan(otherOwner, protectedItem, caller, true, account).error == unsafeFolderOwner);
+    }
+    CHECK(plan(mine, mine, user, true, account).mode == InstallMode::User);
+    CHECK(plan(protectedItem, mine, user, false, account).error == folderNotWritable);
+    CHECK(plan(mine, mine, nullptr, false, account).error == portableAdmin);
+    BYTE unrelated[SECURITY_MAX_SID_SIZE]{};
+    DWORD length = sizeof(unrelated);
+    CHECK(CreateWellKnownSid(WinBuiltinGuestsSid, nullptr, unrelated, &length));
+    CHECK(plan(protectedItem, mine, user, true, unrelated).error == wrongAdministrator);
+    CHECK(plan(protectedItem, mine, nullptr, true, unrelated).error == unsafeFileOwner);
     CHECK(plan(mine, mine, nullptr, false).error == portableAdmin);
     auto portable = plan(mine, mine, user, false);
     CHECK(!portable.error && portable.mode == InstallMode::User);
@@ -114,7 +141,7 @@ int main(int argc, char** argv) {
     CHECK(installProblem(unsafeFilePermissions).title != installProblem(unsafeFolderPermissions).title);
     CHECK(installProblem(ERROR_DISK_FULL).title != installProblem(ERROR_ACCESS_DENIED).title);
     CHECK(installProblem(wrongVersion).reason != installProblem(stageMismatch).reason);
-    for (DWORD code = portableAdmin; code <= accessChanged; ++code) {
+    for (DWORD code = portableAdmin; code <= wrongAdministrator; ++code) {
         auto problem = installProblem(code);
         CHECK(problem && !problem.reason.empty() && !problem.action.empty());
         CHECK(problem.title != installProblem(99999).title);

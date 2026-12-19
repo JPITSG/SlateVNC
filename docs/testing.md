@@ -32,6 +32,8 @@ To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check
 
 The Windows **updates** test uses synthetic folder and file permissions with the current account's token. It covers personal ownership, explicit grants and denials, deletion through the parent folder, shared writers, portable copies and protected installations. For an interactive check, launch 1.0.8 or later normally and use **Check installation**. Confirm that a personal writable copy can reinstall without a Windows approval prompt. A protected copy should require approval. Verify that making the test executable read-only blocks replacement and that restoring access allows a fresh check.
 
+On a Windows test machine with UAC enabled, start 1.0.10 or later normally from `Program Files\SlateVNC` as a member of Administrators. Test with the personal account owning just the file, just the folder and then both, with inherited permissions that require elevation to replace the app. **Check installation** should identify the need for same-account approval. Cancel the prompt first, then approve with the original account. Verify that the app restarts without elevation and the temporary helper disappears. Check that another personal owner or a Users write grant still blocks installation.
+
 On a slow connection, open **App updates** and watch the percentage change in both themes. Once the download starts, only the progress heading should change inside the dialog. Check that the buttons stay still, keyboard focus stays visible and the text never flashes or leaves old digits behind. Try **Stop check**, then **Check now** and let the download finish.
 
 ## Independent clients
