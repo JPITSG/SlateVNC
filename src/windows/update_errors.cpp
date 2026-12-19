@@ -59,8 +59,8 @@ Problem installProblem(DWORD status) {
         return {
             status == unsafeFileOwner ? L"SlateVNC.exe failed the ownership check"
                                       : L"The SlateVNC folder failed the ownership check",
-            L"Slate VNC checks ownership before asking Windows for approval. In Program Files, "
-            L"the owner must be Administrators, SYSTEM or TrustedInstaller.",
+            L"To update with administrator approval, this item must be owned by Administrators, SYSTEM "
+            L"or TrustedInstaller.",
             status == unsafeFileOwner
                 ? L"Check Properties → Security → Advanced on SlateVNC.exe. Exit from the tray and ask an "
                   L"administrator to install a fresh, verified copy owned by Administrators."
@@ -71,8 +71,7 @@ Problem installProblem(DWORD status) {
     case unsafeFolderPermissions:
         return {status == unsafeFilePermissions ? L"SlateVNC.exe has unsafe permissions"
                                                 : L"The SlateVNC folder has unsafe permissions",
-                L"Slate VNC requires restricted access in Program Files. Another account could change the "
-                L"installation or its permissions.",
+                L"An account or group has write access that makes this update unsafe.",
                 L"Ask an administrator to restore inherited Program Files permissions. Only Administrators, "
                 L"SYSTEM and TrustedInstaller should have write access."};
     case cannotInspectFolder:
@@ -80,11 +79,31 @@ Problem installProblem(DWORD status) {
     case cannotInspectInstall:
         return {
             status == cannotInspectFile ? L"Could not check permissions on SlateVNC.exe"
-                                        : L"Could not verify the SlateVNC folder",
+                                        : L"Could not verify the application folder",
             status == cannotInspectInstall
                 ? L"The Program Files installation folder is missing, inaccessible or a link."
                 : L"Slate VNC could not read or interpret all Windows access rules.",
             L"Ask an administrator to check Properties → Security → Advanced and verify the installation."};
+    case cannotCheckAccess:
+        return {L"Could not check your Windows permissions",
+                L"Slate VNC could not determine whether your account can replace the executable.",
+                L"Exit from the tray and reopen Slate VNC normally. Then click Check installation."};
+    case folderNotWritable:
+    case fileNotReplaceable:
+        return {status == folderNotWritable ? L"Cannot create files in the application folder"
+                                            : L"Cannot replace SlateVNC.exe",
+                status == folderNotWritable ? L"Your account cannot create the temporary update files here."
+                                            : L"Your account lacks permission to replace this file.",
+                L"Exit from the tray and use a writable folder in your profile, such as "
+                L"%LOCALAPPDATA%\\Programs\\SlateVNC."};
+    case fileReadOnly:
+        return {L"SlateVNC.exe is read-only", L"Windows cannot replace the read-only executable.",
+                L"Open Properties for SlateVNC.exe and clear Read-only if permitted. Then click Check "
+                L"installation."};
+    case accessChanged:
+        return {L"Installation access changed",
+                L"Slate VNC stopped the update because the installation no longer passed its access checks.",
+                L"Click Check installation to review the current permissions, then try again."};
     case ERROR_BAD_PATHNAME:
         return {L"Unexpected application path", L"Only a regular file named SlateVNC.exe can update itself.",
                 L"Exit from the tray. Keep the original filename and launch the file directly."};

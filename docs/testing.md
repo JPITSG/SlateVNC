@@ -28,7 +28,9 @@ Use the signed build only on the release machine. The signing key lives outside 
 2. Verify the pair with `python3 tools/release.py` and run the tests above. A normal build can change `dist/SlateVNC.exe` without regenerating the ticket. Run the signed build last.
 3. Review the release files and commit the source, version, `dist/` changes and `updater/slate.ticket` together. Pushing that commit to `main` publishes the update.
 
-To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check cancellation, ignoring a release, a manual check and **Install and restart** with the reopen option selected. Confirm that the new app reports the expected version with sharing stopped. Repeat under Program Files and check that cancelling Windows approval leaves the old copy unchanged.
+To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check cancellation, ignoring a release, a manual check and **Install and restart** with the reopen option selected. Confirm that the new app reports the expected version with sharing stopped. Repeat with a protected Program Files installation and check that cancelling Windows approval leaves the old copy unchanged.
+
+The Windows **updates** test uses synthetic folder and file permissions with the current account's token. It covers personal ownership, explicit grants and denials, deletion through the parent folder, shared writers, portable copies and protected installations. For an interactive check, launch 1.0.8 or later normally and use **Check installation**. Confirm that a personal writable copy can reinstall without a Windows approval prompt. A protected copy should require approval. Verify that making the test executable read-only blocks replacement and that restoring access allows a fresh check.
 
 On a slow connection, open **App updates** and watch the percentage change in both themes. Once the download starts, only the progress heading should change inside the dialog. Check that the buttons stay still, keyboard focus stays visible and the text never flashes or leaves old digits behind. Try **Stop check**, then **Check now** and let the download finish.
 

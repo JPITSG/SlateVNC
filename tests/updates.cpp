@@ -19,19 +19,76 @@ Bytes readFile(const char* path) {
     return Bytes(std::istreambuf_iterator<char>(f), {});
 }
 
+const std::wstring protectedItem = L"O:BAG:BAD:(A;;FRFX;;;WD)";
+
+InstallPlan plan(const std::wstring& folder, const std::wstring& file, HANDLE user = nullptr,
+                 bool managed = true) {
+    PSECURITY_DESCRIPTOR dir{}, image{};
+    InstallPlan result{ERROR_INVALID_SECURITY_DESCR};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(folder.c_str(), SDDL_REVISION_1, &dir,
+                                                             nullptr) &&
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(file.c_str(), SDDL_REVISION_1, &image, nullptr))
+        result = checkAccess(dir, image, managed, user);
+    LocalFree(dir);
+    LocalFree(image);
+    return result;
+}
+
 DWORD permissions(const wchar_t* rules, bool folder) {
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rules, SDDL_REVISION_1, &sd, nullptr))
-        return ERROR_INVALID_SECURITY_DESCR;
-    PSID owner = nullptr;
-    PACL acl = nullptr;
-    BOOL present{}, inherited{};
-    DWORD status = ERROR_INVALID_SECURITY_DESCR;
-    if (GetSecurityDescriptorOwner(sd, &owner, &inherited) &&
-        GetSecurityDescriptorDacl(sd, &present, &acl, &inherited) && present)
-        status = checkPermissions(owner, acl, folder);
-    LocalFree(sd);
-    return status;
+    return (folder ? plan(rules, protectedItem) : plan(protectedItem, rules)).error;
+}
+
+int accessTests() {
+    // Use real AccessCheck decisions without changing the machine's Program Files permissions.
+    HANDLE token{}, user{};
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token));
+    CHECK(DuplicateToken(token, SecurityImpersonation, &user));
+    CloseHandle(token);
+    alignas(TOKEN_USER) BYTE identity[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size{};
+    CHECK(GetTokenInformation(user, TokenUser, identity, sizeof(identity), &size));
+    LPWSTR text{};
+    CHECK(ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(identity)->User.Sid, &text));
+    const std::wstring sid(text);
+    LocalFree(text);
+
+    auto owner = L"O:" + sid + L"G:BAD:";
+    auto grant = L"(A;;FA;;;" + sid + L")";
+    auto mine = owner + grant;
+    auto delegated = protectedItem + grant;
+    auto shared = mine + L"(A;;FW;;;WD)";
+    auto noDelete = owner + L"(A;;FRFWFX;;;" + sid + L")";
+    auto denied = owner + L"(D;;0x2;;;WD)" + grant; // Everyone denied FILE_ADD_FILE.
+    auto normal = plan(mine, mine, user);
+    CHECK(!normal.error && normal.mode == InstallMode::User);
+    auto personal = plan(delegated, mine, user);
+    CHECK(!personal.error && personal.mode == InstallMode::User);
+    CHECK(plan(mine, mine).error == unsafeFolderOwner);
+    CHECK(plan(protectedItem, mine).error == unsafeFileOwner);
+    CHECK(plan(delegated, delegated).error == unsafeFolderPermissions);
+    CHECK(plan(shared, mine, user).error == unsafeFolderPermissions);
+    CHECK(plan(mine, shared, user).error == unsafeFilePermissions);
+    auto blocked = plan(protectedItem, mine, user);
+    CHECK(blocked.error == unsafeFileOwner && blocked.userError == folderNotWritable);
+    CHECK(plan(denied, mine, user).error == unsafeFolderOwner);
+    blocked = plan(noDelete, noDelete, user);
+    CHECK(blocked.error == unsafeFolderOwner && blocked.userError == fileNotReplaceable);
+    auto parentDelete = plan(mine, noDelete, user);
+    CHECK(!parentDelete.error && parentDelete.mode == InstallMode::User);
+    auto admin = plan(protectedItem, protectedItem, user);
+    CHECK(!admin.error && admin.mode == InstallMode::Administrator);
+    CHECK(plan(protectedItem, protectedItem).mode == InstallMode::Administrator);
+    CHECK(plan(mine, mine, nullptr, false).error == portableAdmin);
+    auto portable = plan(mine, mine, user, false);
+    CHECK(!portable.error && portable.mode == InstallMode::User);
+    CHECK(plan(protectedItem, mine, user, false).error == folderNotWritable);
+    CHECK(plan(mine, protectedItem, user, false).error == fileNotReplaceable);
+    CHECK(plan(noDelete, noDelete, user, false).error == fileNotReplaceable);
+    CHECK(plan(denied, mine, user, false).error == folderNotWritable);
+    CHECK(checkAccess(nullptr, nullptr, true, user).error == cannotInspectFolder);
+    CHECK(plan(mine, mine, INVALID_HANDLE_VALUE).error == cannotCheckAccess);
+    CloseHandle(user);
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -46,8 +103,7 @@ int main(int argc, char** argv) {
     CHECK(permissions(L"O:BAD:(A;;FW;;;BU)", true) == unsafeFolderPermissions);
     CHECK(permissions(L"O:BAD:(A;;WD;;;WD)", false) == unsafeFilePermissions);
     CHECK(permissions(L"O:BAD:(A;;FA;;;S-1-5-80-0)", false) == unsafeFilePermissions);
-    CHECK(checkPermissions(nullptr, nullptr, false) == cannotInspectFile);
-    CHECK(checkPermissions(nullptr, nullptr, true) == cannotInspectFolder);
+    CHECK(accessTests() == 0);
     CHECK(!installProblem(ERROR_SUCCESS));
     auto fileOwner = installProblem(permissions(L"O:BUD:(A;;FRFX;;;BU)", false));
     CHECK(fileOwner.title.find(filename) != std::wstring::npos);
@@ -58,7 +114,7 @@ int main(int argc, char** argv) {
     CHECK(installProblem(unsafeFilePermissions).title != installProblem(unsafeFolderPermissions).title);
     CHECK(installProblem(ERROR_DISK_FULL).title != installProblem(ERROR_ACCESS_DENIED).title);
     CHECK(installProblem(wrongVersion).reason != installProblem(stageMismatch).reason);
-    for (DWORD code = portableAdmin; code <= backupExists; ++code) {
+    for (DWORD code = portableAdmin; code <= accessChanged; ++code) {
         auto problem = installProblem(code);
         CHECK(problem && !problem.reason.empty() && !problem.action.empty());
         CHECK(problem.title != installProblem(99999).title);
@@ -70,7 +126,7 @@ int main(int argc, char** argv) {
     auto timeout = networkProblem(true, ERROR_WINHTTP_TIMEOUT);
     CHECK(timeout.reason.find(std::to_wstring(ERROR_WINHTTP_TIMEOUT)) != std::wstring::npos);
     CHECK(timeout.reason != networkProblem(true, ERROR_WINHTTP_SECURE_FAILURE).reason);
-    CHECK(checkInstallation() == ERROR_BAD_PATHNAME); // The test executable is not SlateVNC.exe.
+    CHECK(checkInstallation().error == ERROR_BAD_PATHNAME); // The test executable is not SlateVNC.exe.
     auto ticket = readFile(argv[1]), image = readFile(argv[2]);
     Release release{};
     CHECK(ticket.size() == ticketSize);

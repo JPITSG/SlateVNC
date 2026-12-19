@@ -71,11 +71,25 @@ enum InstallError : DWORD {
     stageMismatch,
     wrongVersion,
     cannotCreateId,
-    backupExists
+    backupExists,
+    cannotCheckAccess,
+    folderNotWritable,
+    fileNotReplaceable,
+    fileReadOnly,
+    accessChanged
 };
 Problem installProblem(DWORD status);
-DWORD checkPermissions(PSID owner, PACL acl, bool folder);
-DWORD checkInstallation();
+enum class InstallMode { User, Administrator };
+struct InstallPlan {
+    DWORD error{};
+    InstallMode mode = InstallMode::User;
+    DWORD userError{}; // Explain both routes when administrator approval is also unsafe.
+};
+// A standard user's impersonation token enables the non-elevated check.
+// An already elevated process must pass the strict Program Files checks.
+InstallPlan checkAccess(PSECURITY_DESCRIPTOR folder, PSECURITY_DESCRIPTOR file, bool managed,
+                        HANDLE standardUser);
+InstallPlan checkInstallation();
 DWORD install(HWND owner, const Bytes& package, bool reopen);
 bool command(const wchar_t* line, DWORD& result);
 bool finish(bool& reopen);

@@ -54,7 +54,7 @@ Choose **App updates** in the title bar to compare your version with the latest 
 - **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
 - **Check installation** checks the running copy without installing anything. If a check fails, the dialog explains why and shows **What to do**. Use **Copy details** to share the versions and the explanation. If an automatic download fails, click **Check failed** in the title bar to see the reason.
 
-Keep the filename `SlateVNC.exe`. Run portable copies as a standard user in a writable folder. Updating an installation in `Program Files\SlateVNC` requires Windows administrator approval. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).
+Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under your account when you can safely replace the file, including in `Program Files\SlateVNC`. Only a protected installation in that folder can request Windows administrator approval. **Check installation** tells you which applies. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).
 
 ## Capture and compatibility
 

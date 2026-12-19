@@ -63,20 +63,25 @@ void Dialog::fail(Problem problem) {
     refresh();
 }
 
-// Read-only. Installation repeats the checks, including in the elevated helper.
+// Read-only. The installer and its helpers repeat the checks.
 void Dialog::inspect(bool manual) {
-    auto result = checkInstallation();
-    blocked = result != ERROR_SUCCESS;
-    if (blocked) return fail(installProblem(result));
+    const auto plan = checkInstallation();
+    blocked = plan.error != ERROR_SUCCESS;
+    if (blocked) {
+        auto problem = installProblem(plan.error);
+        if (plan.userError) problem.reason = installProblem(plan.userError).reason + L" " + problem.reason;
+        return fail(std::move(problem));
+    }
+    const Text access = plan.mode == InstallMode::User
+                            ? L"Slate VNC can update under your account without administrator approval."
+                            : L"Installing an update requires Windows administrator approval.";
     if (manual)
         status(L"Local installation checks passed",
-               ready ? L"The download is ready. Windows may still require approval during installation."
-                     : L"No files were changed. Click Check now to check GitHub for updates.",
+               access + (ready ? L" The download is ready." : L" Click Check now to check GitHub."),
                Tone::Success);
     else
         status(newer ? L"A Slate VNC update is ready" : L"Slate VNC is up to date",
-               L"Slate VNC will restart with sharing stopped. Your saved settings will be kept. "
-               L"Windows may ask for approval.",
+               access + L" Sharing will stop on restart. Your settings will be kept.",
                newer ? Tone::Normal : Tone::Success);
 }
 
