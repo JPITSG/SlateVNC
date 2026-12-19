@@ -90,6 +90,10 @@ struct InstallPlan {
 // token. It is never supplied by the UI, the command line or the download.
 InstallPlan checkAccess(PSECURITY_DESCRIPTOR folder, PSECURITY_DESCRIPTOR file, bool managed,
                         HANDLE standardUser, PSID administrator = nullptr);
+// An elevated helper reopens the app with the token of the process that
+// requested the update. Both return null and set the last error on failure.
+HANDLE restartToken(HANDLE original);
+HANDLE startProcess(const std::wstring& path, const std::wstring& args, HANDLE token = nullptr);
 InstallPlan checkInstallation();
 DWORD install(HWND owner, const Bytes& package, bool reopen);
 bool command(const wchar_t* line, DWORD& result);

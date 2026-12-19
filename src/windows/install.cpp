@@ -203,6 +203,40 @@ InstallPlan checkAccess(PSECURITY_DESCRIPTOR folder, PSECURITY_DESCRIPTOR file, 
     return plan;
 }
 
+// The documentation for CreateProcessWithTokenW omits the two ADJUST rights.
+// Without them Windows fails every launch with ERROR_ACCESS_DENIED.
+HANDLE restartToken(HANDLE original) {
+    constexpr DWORD access =
+        TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+    HANDLE token{};
+    return DuplicateTokenEx(original, access, nullptr, SecurityImpersonation, TokenPrimary, &token) ? token
+                                                                                                    : nullptr;
+}
+
+HANDLE startProcess(const wstring& path, const wstring& args, HANDLE token) {
+    wstring line = L"\"" + path + L"\" " + args;
+    wstring dir = path.substr(0, path.find_last_of(L'\\'));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    BOOL ok;
+    if (token) {
+        void* env = nullptr;
+        if (!CreateEnvironmentBlock(&env, token, FALSE)) return nullptr;
+        ok = CreateProcessWithTokenW(token, 0, path.c_str(), line.data(), CREATE_UNICODE_ENVIRONMENT, env,
+                                     dir.c_str(), &si, &pi);
+        DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+        DestroyEnvironmentBlock(env);
+        if (!ok) SetLastError(error);
+    } else {
+        ok = CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si,
+                            &pi);
+    }
+    if (!ok) return nullptr;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
 namespace {
 bool regular(const wstring& path) {
     auto attr = GetFileAttributesW(path.c_str());
@@ -315,28 +349,8 @@ struct View {
 };
 
 bool launch(const wstring& path, const wstring& args, Handle& process, HANDLE token = nullptr) {
-    wstring line = L"\"" + path + L"\" " + args;
-    wstring dir = path.substr(0, path.find_last_of(L'\\'));
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    BOOL ok;
-    if (token) {
-        void* env = nullptr;
-        if (!CreateEnvironmentBlock(&env, token, FALSE)) return false;
-        ok = CreateProcessWithTokenW(token, 0, path.c_str(), line.data(), CREATE_UNICODE_ENVIRONMENT, env,
-                                     dir.c_str(), &si, &pi);
-        DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-        DestroyEnvironmentBlock(env);
-        if (!ok) SetLastError(error);
-    } else {
-        ok = CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si,
-                            &pi);
-    }
-    if (!ok) return false;
-    CloseHandle(pi.hThread);
-    process.reset(pi.hProcess);
-    return true;
+    process.reset(startProcess(path, args, token));
+    return bool(process);
 }
 
 // Copy from the original user's shared memory into private memory before
@@ -440,11 +454,11 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode, Rele
     // Keep the original desktop user, even for an over-the-shoulder UAC
     // approval. Never fall back to launching the UI as administrator.
     Handle original, token;
-    if (mode != InstallMode::User &&
-        (!OpenProcessToken(parent, TOKEN_QUERY | TOKEN_DUPLICATE, &original.value) ||
-         !DuplicateTokenEx(original.value, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, nullptr,
-                           SecurityImpersonation, TokenPrimary, &token.value)))
-        return cannotRestartAsUser;
+    if (mode != InstallMode::User) {
+        if (OpenProcessToken(parent, TOKEN_QUERY | TOKEN_DUPLICATE, &original.value))
+            token.reset(restartToken(original.value));
+        if (!token) return cannotRestartAsUser;
+    }
     Bytes data;
     Release release{};
     Staged stage{h.target + L"." + h.id + L".new"};
@@ -522,7 +536,9 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen, InstallMode mode, Rele
     else if (launch(h.target, L"--update-restored", app, token.value))
         notice(reason + L"\n\nThe previous version has been restarted.");
     else
-        notice(reason + L"\n\nWindows could not restart the previous version. Open SlateVNC.exe manually.");
+        notice(reason +
+               L"\n\nThe previous version is back in place, but Windows could not restart it (error " +
+               std::to_wstring(GetLastError()) + L"). Open SlateVNC.exe manually.");
     return ERROR_GEN_FAILURE;
 }
 

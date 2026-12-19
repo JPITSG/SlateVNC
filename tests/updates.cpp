@@ -118,8 +118,40 @@ int accessTests() {
     return 0;
 }
 
+// Wine accepts launches that Windows refuses, so run this on Windows too. It
+// starts this test again with the same token and launch code as the updater.
+constexpr DWORD restarted = 37;
+int restartTest() {
+    HANDLE original{};
+    TOKEN_ELEVATION elevation{};
+    DWORD size{}, code{};
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &original));
+    CHECK(GetTokenInformation(original, TokenElevation, &elevation, sizeof(elevation), &size));
+    if (!elevation.TokenIsElevated) {
+        std::cout << "Skipped the restart after approval. Run this test as administrator to include it\n";
+        CloseHandle(original);
+        return 0;
+    }
+    HANDLE token = restartToken(original);
+    CHECK(token);
+    wchar_t path[32768];
+    size = GetModuleFileNameW(nullptr, path, 32768);
+    CHECK(size && size < 32768);
+    HANDLE child = startProcess(path, L"--restarted", token);
+    if (!child) std::cerr << "Windows error " << GetLastError() << '\n';
+    CHECK(child);
+    CHECK(WaitForSingleObject(child, 30000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(child, &code) && code == restarted);
+    for (HANDLE handle : {child, token, original})
+        CloseHandle(handle);
+    std::cout << "Restart after administrator approval passed\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--restarted") return restarted;
     CHECK(argc == 3);
+    CHECK(restartTest() == 0);
     // Include inherited Program Files grants without depending on account name resolution.
     CHECK(permissions(L"O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;OICIIO;GA;;;CO)"
                       L"(A;ID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
