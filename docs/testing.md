@@ -30,6 +30,8 @@ Use the signed build only on the release machine. The signing key lives outside 
 
 To test, run the preceding release in a separate folder as `SlateVNC.exe`. Check cancellation, ignoring a release, a manual check and **Install and restart** with the reopen option selected. Confirm that the new app reports the expected version with sharing stopped. Repeat under Program Files and check that cancelling Windows approval leaves the old copy unchanged.
 
+On a slow connection, open **App updates** and watch the percentage change in both themes. Once the download starts, only the progress heading should change inside the dialog. Check that the buttons stay still, keyboard focus stays visible and the text never flashes or leaves old digits behind. Try **Stop check**, then **Check now** and let the download finish.
+
 ## Independent clients
 
 To check a local installation of LibVNCClient on Linux, first build the test targets above. Run `build/test/slate_fixture 15999` and leave its standard input open. The fixture binds only to loopback. Run the following in a second shell.

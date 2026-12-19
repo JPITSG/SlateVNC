@@ -7,6 +7,8 @@ namespace {
 constexpr wchar_t key[] = L"Software\\SlateVNC";
 enum { CheckNow = 500, Automatic, Reopen, Ignore, Apply, Exit, Inspect, CopyDetails };
 constexpr int width = 584, normalFooter = 268, maxHeight = 440, footerHeight = 60;
+constexpr Rect statusHeading{24, 122, 536, 21};
+constexpr int messageBottom = 190;
 } // namespace
 
 void Dialog::init(HWND parent, bool restored) {
@@ -115,17 +117,32 @@ void Dialog::cancel() {
     status(caption, L"Discarding the download.");
 }
 
+void Dialog::progress(int percent) {
+    Text label = L"Checking (" + std::to_wstring(percent) + L"%)…";
+    if (caption == label) return;
+    caption = std::move(label);
+    InvalidateRect(owner, nullptr, FALSE);
+    if (!window) return;
+
+    // The controls and layout stay fixed throughout a download.
+    constexpr wchar_t detail[] = L"Downloading Slate VNC and checking it against the signed release.";
+    if (tone != Tone::Normal) return status(caption, detail);
+    heading = caption;
+    int bottom = statusHeading.bottom();
+    if (message != detail) {
+        message = detail;
+        bottom = messageBottom;
+    }
+    RECT dirty{fonts->px(statusHeading.x), fonts->px(statusHeading.y), fonts->px(statusHeading.right()),
+               fonts->px(bottom)};
+    InvalidateRect(window, &dirty, FALSE);
+}
+
 void Dialog::poll() {
     if (checking()) {
         if (worker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-            int progress = request->progress;
-            if (progress >= 0 && !request->cancel) {
-                Text label = L"Checking (" + std::to_wstring(progress) + L"%)…";
-                if (caption != label) {
-                    caption = label;
-                    status(caption, L"Downloading Slate VNC and checking it against the signed release.");
-                }
-            }
+            int percent = request->progress;
+            if (percent >= 0 && !request->cancel) progress(percent);
             return;
         }
         worker.get();
@@ -337,7 +354,15 @@ void Dialog::refresh() {
 
 void Dialog::paint() {
     PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(window, &ps);
+    HDC front = BeginPaint(window, &ps);
+    // Present the background and new text together, even for a single changing line.
+    const auto& r = ps.rcPaint;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HDC buffer = CreateCompatibleDC(front);
+    HBITMAP image = CreateCompatibleBitmap(front, w, h);
+    auto old = buffer && image ? SelectObject(buffer, image) : nullptr;
+    HDC dc = old ? buffer : front;
+    if (old) SetViewportOrgEx(dc, -r.left, -r.top, nullptr);
     SetBkMode(dc, TRANSPARENT);
     const auto& t = palette();
     Draw g{dc, *fonts, t};
@@ -348,7 +373,7 @@ void Dialog::paint() {
     g.label({214, 62, 188, 18}, L"Available on GitHub", Small, t.subtle);
     g.label({24, 83, 176, 28}, current.text(), Heading, t.text);
     g.label({214, 83, 188, 28}, available.empty() ? L"—" : available, Heading, t.text);
-    g.label({24, 122, 536, 21}, heading, Strong,
+    g.label(statusHeading, heading, Strong,
             tone == Tone::Error     ? t.red
             : tone == Tone::Success ? t.green
                                     : t.text);
@@ -358,13 +383,20 @@ void Dialog::paint() {
         SetTextColor(dc, t.subtle);
         DrawTextW(dc, text.c_str(), -1, &area, DT_WORDBREAK | DT_NOPREFIX);
     };
-    paragraph(147, advice.empty() ? 190 : actionTop, message);
+    paragraph(147, advice.empty() ? messageBottom : actionTop, message);
     if (!advice.empty()) {
         g.label({24, actionTop, 536, 21}, L"What to do", Strong, t.text);
         paragraph(actionTop + 25, footer - 54, advice);
     }
     g.box({1, footer, width - 2, footerHeight - 1}, 0, t.panel);
     g.line(1, footer, width - 2, t.line);
+    if (old) {
+        SetViewportOrgEx(dc, 0, 0, nullptr);
+        BitBlt(front, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+    }
+    if (image) DeleteObject(image);
+    if (buffer) DeleteDC(buffer);
     EndPaint(window, &ps);
 }
 

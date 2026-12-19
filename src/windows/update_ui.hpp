@@ -24,6 +24,7 @@ class Dialog {
     void inspect(bool manual);
     void cancel();
     void start(bool automaticCheck);
+    void progress(int percent);
     void show();
     void action(int id);
     void layout();
