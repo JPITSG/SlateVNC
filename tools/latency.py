@@ -14,6 +14,7 @@ from Crypto.Cipher import DES
 
 VERSION = b"RFB 003.008\n"
 ENCODINGS = {"tight": 7, "zrle": 16, "zlib": 6, "raw": 0}
+PIXEL_FORMAT = pack(">4B3H3Bxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 FENCE = -312
 REQUEST = 0x80000000
 now = time.perf_counter
@@ -37,6 +38,7 @@ def fence(flags):
 
 class Probe:
     def __init__(self, sock, stream):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = sock
         self.stream = stream
         self.count = 0
@@ -69,7 +71,9 @@ class Probe:
         self.authenticated = now()
         self.sock.sendall(b"\x01")  # Always share with existing viewers.
         self.width, self.height = unpack(">HH", self.read(4))
-        check(self.read(16)[:2] == bytes([32, 24]), "Expected 32-bit pixels with RGB depth 24")
+        # Ignore the three padding bytes. Most servers already use this format.
+        offered = self.read(16)
+        self.format_request = b"" if offered[:13] == PIXEL_FORMAT[:13] else bytes(4) + PIXEL_FORMAT
         check(self.word() == 9 and self.read(9) == b"Slate VNC", "Expected Slate VNC")
         check(0 < self.width * self.height <= 40000000)
         return self.width, self.height
@@ -124,11 +128,14 @@ class Probe:
         x, y = (self.width - width) // 2, (self.height - height) // 2
         request = pack(">BBHHHH", 3, incremental, x, y, width, height)
         if encoding is not None:
-            # Request pixels immediately. Negotiate Fence after the first frame.
             request = pack(">BxHi", 2, 1, ENCODINGS[encoding]) + request
+        # Send SetPixelFormat (if needed), SetEncodings and the first request
+        # in one write. Fence negotiation stays off the path to the first image.
+        request = self.format_request + request
         size = self.count
         self.requested = start = now()
         self.sock.sendall(request)
+        self.format_request = b""
         check(self.message() == 0)
         first = now()
         n = unpack(">xH", self.read(3))[0]
@@ -160,7 +167,6 @@ class Probe:
 
 
 def measure(sock, infile, key, args, started):
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     probe = Probe(sock, infile)
     w, h = probe.login(key)
     first, end, size = probe.update(w, h, encoding=args.encoding)

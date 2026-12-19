@@ -1,11 +1,13 @@
 """RFB loopback tests. The only password in use belongs to the synthetic fixture."""
 import contextlib
+import io
 import socket
 import subprocess
 import sys
 import zlib
 from pathlib import Path
 from struct import pack, unpack
+from unittest.mock import Mock
 from Crypto.Cipher import DES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -132,7 +134,6 @@ def decode(s, encoding, stream, w, h):
         rgb = tight_rgb(s, stream, w, h)
         return b"".join(rgb[i:i+3][::-1]+b"\0" for i in range(0, len(rgb), 3))
     if encoding == 16:
-        import io
         buf = io.BytesIO(stream.decompress(read(s, number(s))))
         take, side, size = buf.read, 64, 3
     else:
@@ -172,6 +173,55 @@ def test_probe():
                 assert 0 <= first <= total and size > 16
             signal("change")
             assert probe.update(131, 75, True)[2] == 20
+
+
+def test_probe_writes():
+    # Check application writes directly. TCP is free to split or merge them.
+    rgb32 = pack(">4B3H3Bxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+    rgb16 = pack(">4B3H3Bxxx", 16, 16, 0, 1, 31, 63, 31, 11, 5, 0)
+    auth = VERSION + b"\x01\x02" + bytes(16) + bytes(4)
+    frame = pack(">BxH4Hi", 0, 1, 0, 0, 1, 1, 7) + b"\x80\x12\x34\x56"
+    for offered, setup in ((rgb32, b""), (rgb32[:13] + b"abc", b""), (rgb16, bytes(4) + rgb32)):
+        init = pack(">HH", 1, 1) + offered + pack(">I", 9) + b"Slate VNC"
+        sock = Mock(spec=socket.socket)
+        probe = Probe(sock, io.BytesIO(auth + init + frame * 2))
+        sock.setsockopt.assert_called_with(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        assert probe.login(KEY) == (1, 1)
+        sock.sendall.assert_called_with(b"\x01")
+        sock.sendall.reset_mock()
+        probe.update(1, 1, encoding="tight")
+        sock.sendall.assert_called_once_with(setup + enc(7) + request(0, 0, 0, 1, 1))
+        sock.sendall.reset_mock()
+        probe.update(1, 1, True)
+        sock.sendall.assert_called_once_with(request(1, 0, 0, 1, 1))
+
+
+def test_setup_delivery():
+    # The same initial pixel must arrive for joined, separate and fragmented writes.
+    fmt = pack(">I4B3H3Bxxx", 0, 16, 16, 1, 1, 31, 63, 31, 11, 5, 0)
+    encoding = enc(7)
+    update = request(0, 0, 0, 1, 1)
+    batch = fmt + encoding + update
+    with fixture("view-only") as (port, _, _):
+        fragments = (batch[:19], batch[19:25], batch[25:31], batch[31:])
+        for writes in ((batch,), (fmt, encoding, update), fragments):
+            with connect(port) as s:
+                for data in writes:
+                    s.sendall(data)
+                assert header(s) == (0, 0, 1, 1, 7)
+                assert read(s, 3) == b"\x80\x11\xaa"
+
+        # A partial next message must never hold up a palette or extension reply.
+        with connect(port) as s:
+            extensions = enc(0, -312, -313)
+            s.sendall(pack(">I4B12x", 0, 8, 8, 0, 0) + extensions[:-1])
+            assert read(s, 6) == bytes([1, 0, 0, 0, 1, 0])
+            read(s, 1536)
+            s.sendall(extensions[-1:] + update[:-1])
+            assert read(s, 10) == fence(0x80000001) + bytes([150])
+            s.sendall(update[-1:])
+            assert header(s) == (0, 0, 1, 1, 0)
+            assert read(s, 1) == b"\x05"
 
 
 def test_handoff():
@@ -431,6 +481,8 @@ def test_protocol():
 
 if __name__ == "__main__":
     test_probe()
+    test_probe_writes()
+    test_setup_delivery()
     test_startup()
     test_handoff()
     test_initial_strips()

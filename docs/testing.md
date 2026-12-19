@@ -17,6 +17,7 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames and partial requests.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
+- Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
@@ -66,10 +67,23 @@ python tools/latency.py 127.0.0.1 --port 5900 --encoding tight --samples 10 --ob
 The probe connects as a shared viewer. It sends no input or clipboard data. It discards pixel payloads and incoming clipboard messages. Full refreshes can use significant bandwidth, particularly with `--encoding raw`. The other choices are `tight`, `zlib` and `zrle`.
 
 - **From connection start** reports elapsed time to the successful authentication result, the first byte of the framebuffer update and the complete first frame. This includes address resolution, TCP setup, RFB negotiation and client processing. To measure capture startup, disconnect other viewers and let capture go idle first.
-- **First refresh** starts at the encoding selection and first request, sent together immediately after ServerInit. Capture may already be underway. The probe negotiates Fence afterwards so its round trip is separate from startup.
+- **First refresh** starts when the probe sends its first request and encoding selection in one write immediately after ServerInit. This write also requests 32-bit true color if the server offered a different format. Capture may already be underway. The probe negotiates Fence afterwards so its round trip is separate from startup.
 - Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
 - Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
+
+## Viewer startup in 1.0.17
+
+The loopback fixture had a static frame ready. After ServerInit, a test viewer sent SetPixelFormat, SetEncodings and a 64 × 64 Tight request in three writes or a single write. It left TCP_NODELAY off to isolate the effect of batching. The probe in this repository enables TCP_NODELAY and already combined the last two messages in 1.0.16.
+
+Each cell gives the median milliseconds from the first setup write to receipt of the first rectangle header over 60 connections after two warmups. The test checked the pixel payload separately. These times exclude authentication, capture and display.
+
+| Server environment | 1.0.16 split | 1.0.16 batched | 1.0.17 split | 1.0.17 batched |
+| --- | ---: | ---: | ---: | ---: |
+| Linux | 43.603 | 0.041 | 0.033 | 0.035 |
+| Windows x64 under Wine 5.0.2 | 43.947 | 0.201 | 43.878 | 0.188 |
+
+With split writes on Linux, all 60 connections exceeded 20 ms before the server requested prompt acknowledgments and none did afterwards. Wine declined the Windows socket option. Repeat the split and batched cases on native Windows to measure the effect there.
 
 ## Capture initialization in 1.0.16
 

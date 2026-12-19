@@ -11,6 +11,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -55,6 +56,17 @@ struct Wire {
     std::atomic<std::uint64_t>& sent;
     char input[4096]{};
     size_t pos = 0, end = 0;
+    // Share one writer wakeup across SetPixelFormat, SetEncodings and
+    // FramebufferUpdateRequest. Never wait for another byte to complete a batch.
+    bool setupFollows(int type) const {
+        if ((type != 0 && type != 2) || pos == end) return false;
+        const auto* next = reinterpret_cast<const Byte*>(input + pos);
+        size_t available = end - pos;
+        if (next[0] == 3) return available >= 10;
+        if (type != 0 || next[0] != 2 || available < 4) return false;
+        unsigned count = (next[2] << 8) | next[3];
+        return available >= 4 + 4 * count;
+    }
     void read(void* output, size_t n) {
         char* p = static_cast<char*>(output);
         while (n) {
@@ -408,7 +420,20 @@ struct Server::Impl {
         p.u16(screen.h);
         Format{}.describe(p);
         p.text("Slate VNC");
+#if defined(_WIN32) && defined(SIO_TCP_SET_ACK_FREQUENCY)
+        // A viewer using Nagle can hold its request until its first setup
+        // write is acknowledged. This hint affects only the authenticated
+        // socket. Older providers can decline it without breaking RFB.
+        TCP_ACK_FREQUENCY_PARAMETERS frequency{1};
+        DWORD returned{};
+        WSAIoctl(peer.socket, SIO_TCP_SET_ACK_FREQUENCY, &frequency, sizeof(frequency), nullptr, 0, &returned,
+                 nullptr, nullptr);
+#endif
         wire.write(p);
+#if defined(__linux__) && defined(TCP_QUICKACK)
+        // Linux's hint is transient. Arm it after sending ServerInit.
+        option(peer.socket, IPPROTO_TCP, TCP_QUICKACK, 1);
+#endif
         timeout(peer.socket, SO_RCVTIMEO, 0);
         wire.deadline = Clock::time_point::max();
         return screen;
@@ -544,12 +569,13 @@ struct Server::Impl {
         default:
             throw Closed{};
         }
+        bool moreSetup = w.setupFollows(c.type);
         {
             std::lock_guard guard(state);
             if (peer.queue.size() >= 256) throw Closed{};
             peer.queue.push_back(std::move(c));
         }
-        wake.notify_all();
+        if (!moreSetup) wake.notify_all();
     }
     void writeLoop(Peer& peer, Wire& wire, Rect screen) {
         Options options;
@@ -610,19 +636,22 @@ struct Server::Impl {
                         wire.write(p);
                     }
                     break;
-                case 2:
+                case 2: {
                     options.set(c.encodings);
                     refreshCursor = true;
+                    Packet announcements;
                     if (options.fence && !announcedFence) {
-                        wire.write(fencePacket(0x80000001u, {}));
+                        announcements = fencePacket(0x80000001u, {});
                         announcedFence = true;
                     }
                     if (options.continuous && !announcedStream) {
-                        wire.write(Bytes{150});
+                        announcements.u8(150);
                         announcedStream = true;
                     }
+                    if (!announcements.empty()) wire.write(announcements);
                     if (!options.continuous) stream = false;
                     break;
+                }
                 case 3:
                     if (stream && c.flags) break;
                     region = requested ? unite(region, c.area) : c.area;
