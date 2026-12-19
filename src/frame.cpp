@@ -44,7 +44,8 @@ void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
         for (int x = r.x; x < r.right();) {
             const Tile& t = *tiles[(y / tileSize) * columns + x / tileSize];
             int n = std::min(tileSize - x % tileSize, r.right() - x);
-            std::memcpy(row + x - r.x, t.data + (y % tileSize) * tileSize + x % tileSize, n * sizeof(Pixel));
+            std::memcpy(row + (x - r.x), t.data + (y % tileSize) * tileSize + x % tileSize,
+                        n * sizeof(Pixel));
             x += n;
         }
     }
@@ -70,32 +71,57 @@ Composer::Composer(const Layout& l, std::uint64_t epoch) {
     frame.epoch = epoch;
     frame.columns = (l.bounds.w + tileSize - 1) / tileSize;
     frame.tiles.resize(frame.columns * ((l.bounds.h + tileSize - 1) / tileSize));
-    pixels.resize(l.bounds.w * l.bounds.h);
-    dirty.resize(frame.tiles.size());
+    staging.resize(frame.tiles.size());
 }
 
 void Composer::blit(Rect r, const void* source, int pitch) {
     if (r.empty() || intersect(frame.layout.screen(), r) != r || pitch < r.w * 4)
         throw std::invalid_argument("Invalid capture region");
     const auto* src = static_cast<const Byte*>(source);
-    pending = true;
-    for (int y = 0; y < r.h; ++y)
-        std::memcpy(pixels.data() + (r.y + y) * frame.layout.bounds.w + r.x, src + y * pitch, r.w * 4);
+    // Write directly into future snapshot tiles. A partial write needs the
+    // previous contents (or black for unfilled parts of the first frame).
     for (int ty = r.y / tileSize; ty <= (r.bottom() - 1) / tileSize; ++ty)
         for (int tx = r.x / tileSize; tx <= (r.right() - 1) / tileSize; ++tx) {
-            auto& box = dirty[ty * frame.columns + tx];
-            box = unite(box, intersect(r, {tx * tileSize, ty * tileSize, tileSize, tileSize}));
+            auto i = ty * frame.columns + tx;
+            auto& dest = staging[i];
+            Rect tile{tx * tileSize, ty * tileSize, tileSize, tileSize};
+            Rect part = intersect(r, tile);
+            const auto& old = frame.tiles[i];
+            auto* in = src + (part.y - r.y) * pitch + (part.x - r.x) * 4;
+            int offset = (part.y - tile.y) * tileSize + (part.x - tile.x);
+            // GDI supplies the entire display even when it is idle. Leave
+            // identical regions alone unless an earlier write overlaps.
+            if (old && dest.dirty.empty()) {
+                int row = 0;
+                while (row < part.h &&
+                       !std::memcmp(old->data + offset + row * tileSize, in + row * pitch, part.w * 4))
+                    ++row;
+                if (row == part.h) continue;
+            }
+            if (!dest.tile) {
+                dest.tile = std::make_shared_for_overwrite<Tile>();
+                if (part != tile) {
+                    if (old)
+                        std::memcpy(dest.tile->data, old->data, sizeof(old->data));
+                    else
+                        std::fill_n(dest.tile->data, tileSize * tileSize, 0u);
+                }
+            }
+            for (int y = 0; y < part.h; ++y)
+                std::memcpy(dest.tile->data + offset + y * tileSize, in + y * pitch, part.w * 4);
+            dest.dirty = unite(dest.dirty, part);
+            pending = true;
         }
 }
 
 // Drop unchanged margins once on the producer. Stop the horizontal
 // search as soon as both edges are known to have changed.
-static Rect changes(Rect box, const Pixel* data, int pitch, const Tile& old) {
+static Rect changes(Rect box, const Tile& tile, const Tile& old) {
     int x = box.x % tileSize, y = box.y % tileSize;
-    data += y * pitch + x;
+    const Pixel* data = tile.data + y * tileSize + x;
     const Pixel* prev = old.data + y * tileSize + x;
     auto equal = [&](int row) {
-        return !std::memcmp(data + row * pitch, prev + row * tileSize, box.w * sizeof(Pixel));
+        return !std::memcmp(data + row * tileSize, prev + row * tileSize, box.w * sizeof(Pixel));
     };
     int top = 0, bottom = box.h;
     while (top < bottom && equal(top))
@@ -105,7 +131,7 @@ static Rect changes(Rect box, const Pixel* data, int pitch, const Tile& old) {
         --bottom;
     int left = box.w, right = 0;
     for (int j = top; j < bottom && (left || right < box.w); ++j) {
-        const auto* a = data + j * pitch;
+        const auto* a = data + j * tileSize;
         const auto* b = prev + j * tileSize;
         int i = 0;
         while (i < left && a[i] == b[i])
@@ -126,21 +152,20 @@ std::shared_ptr<const Frame> Composer::publish(Cursor cursor) {
     frame.cursor = std::move(cursor);
     first = false;
     const auto screen = frame.layout.screen();
-    for (int i = 0; i < int(dirty.size()); ++i) {
+    for (int i = 0; i < int(staging.size()); ++i) {
         auto& old = frame.tiles[i];
-        if (old && dirty[i].empty()) continue;
-        const int x = (i % frame.columns) * tileSize, y = (i / frame.columns) * tileSize;
-        const int h = std::min(tileSize, screen.h - y), bytes = 4 * std::min(tileSize, screen.w - x);
-        const Pixel* data = pixels.data() + y * screen.w + x;
-        Rect delta = old ? changes(dirty[i], data, screen.w, *old) : Rect{x, y, bytes / 4, h};
-        dirty[i] = {};
+        auto& [t, dirty] = staging[i];
+        if (old && dirty.empty()) continue;
+        if (!t) t = std::make_shared<Tile>(); // Entire tile in a gap.
+        Rect delta = old ? changes(dirty, *t, *old)
+                         : intersect(screen, {(i % frame.columns) * tileSize, (i / frame.columns) * tileSize,
+                                              tileSize, tileSize});
+        dirty = {};
+        // Unchanged tiles remain private scratch for the next capture.
         if (delta.empty()) continue;
-        auto t = std::make_shared_for_overwrite<Tile>();
         t->stamp = ++serial;
         t->predecessor = old ? old->stamp : 0;
         t->delta = delta;
-        for (int row = 0; row < h; ++row)
-            std::memcpy(t->data + row * tileSize, data + row * screen.w, bytes);
         old = std::move(t);
         changed = true;
     }

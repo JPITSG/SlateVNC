@@ -186,20 +186,24 @@ struct Server::Impl {
         Socket socket;
         ClientId id;
         std::string name;
-        std::thread thread;
-        std::atomic<bool> done{}, active{}, cancel{};
+        std::atomic<bool> cancel{};
         std::atomic<std::uint64_t> shown{};
         std::deque<Command> queue;
+        Peer(Socket s, ClientId id, const char* host) : socket(s), id(id), name(host) {}
         void end() {
             if (!cancel.exchange(true)) shutdown(socket, 2);
         }
-        ~Peer() {
-            if (thread.joinable()) thread.join();
-            closeSocket(socket);
-        }
+        ~Peer() { closeSocket(socket); }
+    };
+    // Keep a reader ready for the first greeting. Grow only for concurrent
+    // connections and give each session a fresh socket, queue and input state.
+    struct Slot {
+        std::thread reader;
+        std::condition_variable ready;
+        std::optional<Peer> peer;
     };
     ClientId next = 0;
-    std::vector<std::unique_ptr<Peer>> peers;
+    std::array<Slot, 6> slots;
     std::map<std::string, std::deque<Clock::time_point>> attempts;
     explicit Impl(Events& e) : events(e) {
 #ifdef _WIN32
@@ -215,8 +219,8 @@ struct Server::Impl {
     }
     void drop(Peer* except = nullptr) {
         std::lock_guard lock(peersLock);
-        for (auto& p : peers)
-            if (p.get() != except) p->end();
+        for (auto& slot : slots)
+            if (slot.peer && &*slot.peer != except) slot.peer->end();
         wake.notify_all();
     }
     void stop() {
@@ -227,12 +231,10 @@ struct Server::Impl {
             listener = invalid;
         }
         drop();
-        std::vector<std::unique_ptr<Peer>> old;
-        {
-            std::lock_guard lock(peersLock);
-            old.swap(peers);
+        for (auto& slot : slots) {
+            slot.ready.notify_one();
+            if (slot.reader.joinable()) slot.reader.join();
         }
-        old.clear();
         config = Settings{};
         std::lock_guard lock(state);
         frame.reset();
@@ -272,11 +274,28 @@ struct Server::Impl {
         updates = 0;
         closing = false;
         try {
+            startReader(slots.front());
             acceptor = std::thread([this] { acceptLoop(); });
         } catch (...) {
             stop();
             throw;
         }
+    }
+    void startReader(Slot& slot) {
+        slot.reader = std::thread([this, &slot] {
+            std::unique_lock lock(peersLock);
+            for (;;) {
+                slot.ready.wait(lock, [&] { return closing || slot.peer; });
+                if (closing) {
+                    slot.peer.reset();
+                    return;
+                }
+                lock.unlock();
+                session(*slot.peer);
+                lock.lock();
+                slot.peer.reset();
+            }
+        });
     }
     void acceptLoop() {
         while (!closing) {
@@ -285,10 +304,9 @@ struct Server::Impl {
             FD_SET(listener, &set);
             timeval timeoutVal{0, 100000};
             int ready = select(int(listener) + 1, &set, nullptr, nullptr, &timeoutVal);
-            if (closing) return;
-            std::lock_guard lock(peersLock);
-            std::erase_if(peers, [](auto& p) { return p->done.load(); });
             if (ready <= 0) continue;
+            std::lock_guard lock(peersLock);
+            if (closing) return;
             sockaddr_storage addr{};
             Len len = sizeof(addr);
             Socket s = accept(listener, reinterpret_cast<sockaddr*>(&addr), &len);
@@ -298,7 +316,8 @@ struct Server::Impl {
                                  ? (void*)&reinterpret_cast<sockaddr_in*>(&addr)->sin_addr
                                  : (void*)&reinterpret_cast<sockaddr_in6*>(&addr)->sin6_addr;
             inet_ntop(addr.ss_family, ip, host, sizeof(host));
-            bool allow = peers.size() < 6;
+            auto slot = std::find_if(slots.begin(), slots.end(), [](auto& s) { return !s.peer; });
+            bool allow = slot != slots.end();
             {
                 std::lock_guard guard(state);
                 auto now = Clock::now();
@@ -324,20 +343,21 @@ struct Server::Impl {
             option(s, SOL_SOCKET, SO_SNDBUF, 256 * 1024);
             timeout(s, SO_SNDTIMEO, 8);
             timeout(s, SO_RCVTIMEO, 12);
-            auto& p = *peers.emplace_back(std::make_unique<Peer>());
-            p.id = ++next;
-            p.name = host;
-            p.socket = s;
             try {
-                p.thread = std::thread([this, &p] { session(p); });
+                if (!slot->reader.joinable()) startReader(*slot);
+                slot->peer.emplace(s, ++next, host);
+                slot->ready.notify_one();
             } catch (...) {
-                peers.pop_back();
+                closeSocket(s);
             }
         }
     }
-    Rect handshake(Peer& peer, Wire& wire) {
+    void authenticate(Peer& peer, Wire& wire) {
         constexpr char version[] = "RFB 003.008\n";
         wire.write({reinterpret_cast<const Byte*>(version), 12});
+        // Generate a fresh challenge during version negotiation, and compute
+        // the expected reply while the viewer processes the challenge.
+        const Block nonce = challenge();
         char data[12];
         wire.read(data, 12);
         if (std::memcmp(data, "RFB 003.", 8) || data[11] != '\n' ||
@@ -346,20 +366,23 @@ struct Server::Impl {
         int minor = 100 * (data[8] - '0') + 10 * (data[9] - '0') + data[10] - '0';
         if (minor < 3) throw Closed{};
         Packet p;
+        p.reserve(32);
         if (minor >= 7) {
             p.u8(1);
             p.u8(2);
             wire.write(p);
             if (wire.u8() != 2) throw Closed{};
+            wire.write(nonce);
         } else {
             p.u32(2);
+            p.append(nonce);
             wire.write(p);
         }
-        Block nonce = challenge(), received{};
-        wire.write(nonce);
+        const Block expected = response(nonce, config.password);
+        Block received{};
         wire.read(received.data(), received.size());
         p.clear();
-        if (!matches(response(nonce, config.password), received)) {
+        if (!matches(expected, received)) {
             p.u32(1);
             if (minor >= 8) p.text("Authentication failed");
             wire.write(p);
@@ -368,6 +391,8 @@ struct Server::Impl {
         }
         p.u32(0);
         wire.write(p);
+    }
+    Rect initialize(Peer& peer, Wire& wire) {
         bool shared = wire.u8() != 0;
         Rect screen;
         {
@@ -377,7 +402,8 @@ struct Server::Impl {
             screen = layout.screen();
         }
         if (!shared) drop(&peer);
-        p.clear();
+        Packet p;
+        p.reserve(33);
         p.u16(screen.w);
         p.u16(screen.h);
         Format{}.describe(p);
@@ -391,12 +417,16 @@ struct Server::Impl {
     void session(Peer& peer) {
         Wire wire{peer.socket, Clock::now() + 12s, bytes};
         std::thread writer;
+        bool authenticated = false;
         try {
-            Rect screen = handshake(peer, wire);
-            peer.active = true;
+            authenticate(peer, wire);
+            // Overlap capture with ClientInit. Only a verified viewer is
+            // counted, and the writer still waits for initialization.
+            authenticated = true;
             ++viewers;
             events.connected();
             events.log("Connected from " + peer.name + (config.viewOnly ? " (view only)" : " (interactive)"));
+            Rect screen = initialize(peer, wire);
             writer = std::thread([&, screen] {
                 try {
                     writeLoop(peer, wire, screen);
@@ -415,13 +445,12 @@ struct Server::Impl {
         }
         peer.end();
         wake.notify_all();
-        if (peer.active) events.release(peer.id);
+        if (authenticated) events.release(peer.id);
         if (writer.joinable()) writer.join();
-        if (peer.active) {
+        if (authenticated) {
             --viewers;
             events.log("Disconnected from " + peer.name);
         }
-        peer.done = true;
     }
 
     void receive(Peer& peer, Wire& w) {

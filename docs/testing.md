@@ -14,8 +14,9 @@ ctest --test-dir build/test -C Release --output-on-failure
 
 Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
-- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare a reconstructed viewer with 500 randomized steps including skipped frames and partial requests.
+- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames and partial requests.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
+- Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
@@ -63,10 +64,29 @@ python tools/latency.py 127.0.0.1 --port 5900 --encoding tight --samples 10 --ob
 
 The probe connects as a shared viewer. It sends no input or clipboard data. It discards pixel payloads and incoming clipboard messages. Full refreshes can use significant bandwidth, particularly with `--encoding raw`. The other choices are `tight`, `zlib` and `zrle`.
 
-- The first refresh includes capture initialization if this is the first viewer. The Fence round trip measures a small RFB request and reply.
+- **From connection start** reports elapsed time to the successful authentication result, the first byte of the framebuffer update and the complete first frame. This includes address resolution, TCP setup, RFB negotiation and client processing. To measure capture startup, disconnect other viewers and let capture go idle first.
+- **First refresh** starts at the encoding selection and first request, sent together immediately after ServerInit. Capture may already be underway. The probe negotiates Fence afterwards so its round trip is separate from startup.
 - Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
 - Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
+
+## Startup results for 1.0.14
+
+The two packaged Windows x64 builds ran under Wine 5.0.2 on the same host with one 1920 × 1080 virtual display. GPU capture was enabled and Wine fell back to GDI. A Python client used the probe's RFB 3.8 login and immediate full-color Tight request on TCP loopback. Each connection closed after the first frame, followed by a 250 ms pause. Each version had four runs of 20 measured connections, with two warmups per run. The order alternated between pairs of runs.
+
+All times are in milliseconds from the start of the connection. Each column summarizes 80 connections.
+
+| Milestone | 1.0.13 median | 1.0.14 median | 1.0.13 p95 | 1.0.14 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Authentication accepted | 0.72 | 0.47 | 2.44 | 2.85 |
+| First framebuffer update byte | 108.98 | 10.50 | 136.27 | 20.86 |
+| Complete first frame | 110.49 | 13.75 | 141.77 | 25.28 |
+
+Median authentication was faster, though its 95th percentile increased by 0.41 ms. Most of the time saved came from sending the GDI snapshot before GPU setup finished. These measurements include Wine's driver setup overhead. Results on physical Windows displays and remote links will depend on the driver, desktop content, bandwidth and network round trips.
+
+A separate loopback test used the Windows fixture with the 3840 × 1200 mixed image already captured. Over 200 fresh Tight connections per build, median authentication fell from 0.58 to 0.38 ms and its 95th percentile fell from 1.81 to 0.97 ms. The median first byte arrived in 0.72 ms, down from 2.41 ms. The complete frame took 6.2 ms, down from 6.7 ms.
+
+The Windows app also showed the flashing tray status and closed the connection on **Disconnect all**. LibVNCClient 0.9.15 verified every pixel of the Windows fixture's 131 × 75 and 3840 × 2160 images in all five encodings. Linux tests passed in Release and with AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ## Results for 1.0.2
 
@@ -126,7 +146,7 @@ One run of the original 1.0.0 Windows x64 benchmark under Wine gave the followin
 
 The compatibility runs do not establish native driver behavior, end-to-end latency or support for every viewer. The following checks require Windows 10 and 11 hardware.
 
-1. Verify DXGI on integrated and discrete GPUs. Compare the same motion and text with GPU capture off, including a rotated display and mixed-DPI layouts.
+1. Verify DXGI on integrated and discrete GPUs. Connect after capture has gone idle and check the first frame and subsequent changes as each display switches from GDI to DXGI. Compare the same motion and text with GPU capture off, including a rotated display and mixed-DPI layouts.
 2. Share only the outer two of three displays. Confirm black gaps, correct pointer mapping, input restrictions and no capture of the middle monitor. Unplug, reattach and rearrange displays. Check that removing the last selected monitor disconnects all viewers.
 3. Exercise local and remote pointer shapes, keyboard layouts, modifier release on disconnect, clipboard direction and secure desktop transitions.
 4. Sign out and back in with startup enabled and disabled. Check tray overflow and Explorer restarts. Confirm protected settings survive a reboot and binding respects the selected adapter.

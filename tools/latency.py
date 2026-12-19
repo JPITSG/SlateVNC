@@ -1,4 +1,4 @@
-"""Measure request-to-receipt latency on an authorized Slate VNC server.
+"""Measure startup and refresh latency on an authorized Slate VNC server.
 
 Shared viewer only. No desktop input, clipboard writes, image decoding or files.
 """
@@ -66,6 +66,7 @@ class Probe:
         self.sock.sendall(b"\x02")
         self.sock.sendall(DES.new(key, DES.MODE_ECB).encrypt(self.read(16)))
         check(self.word() == 0, "Authentication failed")
+        self.authenticated = now()
         self.sock.sendall(b"\x01")  # Always share with existing viewers.
         self.width, self.height = unpack(">HH", self.read(4))
         check(self.read(16)[:2] == bytes([32, 24]), "Expected 32-bit pixels with RGB depth 24")
@@ -119,11 +120,14 @@ class Probe:
         check(mode <= 3, "Unsupported Tight filter")
         return pixels * 3 if pixels < 4 else self.compact()
 
-    def update(self, width, height, incremental=False):
+    def update(self, width, height, incremental=False, *, encoding=None):
         x, y = (self.width - width) // 2, (self.height - height) // 2
         request = pack(">BBHHHH", 3, incremental, x, y, width, height)
+        if encoding is not None:
+            # Request pixels immediately. Negotiate Fence after the first frame.
+            request = pack(">BxHi", 2, 1, ENCODINGS[encoding]) + request
         size = self.count
-        start = now()
+        self.requested = start = now()
         self.sock.sendall(request)
         check(self.message() == 0)
         first = now()
@@ -155,15 +159,19 @@ class Probe:
             print(f"  Median bytes={statistics.median(s[2] for s in samples):.0f}")
 
 
-def measure(sock, infile, key, args):
+def measure(sock, infile, key, args, started):
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     probe = Probe(sock, infile)
     w, h = probe.login(key)
+    first, end, size = probe.update(w, h, encoding=args.encoding)
+    auth = (probe.authenticated - started) * 1000
+    requested = (probe.requested - started) * 1000
     print(f"Shared view {w} x {h}")
+    print(f"From connection start   authenticated={auth:.2f} ms  first byte={requested+first:.2f} ms  "
+          f"complete={requested+end:.2f} ms")
+    print(f"First {args.encoding} refresh   first byte={first:.2f} ms  complete={end:.2f} ms  bytes={size}")
     probe.set_encoding(args.encoding)
     probe.enable_fence()
-    first, end, size = probe.update(w, h)
-    print(f"First {args.encoding} refresh: first byte={first:.2f} ms complete={end:.2f} ms bytes={size}")
     print("RFB fence:", stats([probe.echo() for _ in range(32)]))
     for side in (64, 512, max(w, h)):
         width, height = min(w, side), min(h, side)
@@ -193,9 +201,10 @@ def main():
     check(len(password) == 8 and password.isascii(), "Expected an eight-character ASCII password")
     key = bytes(int(f"{c:08b}"[::-1], 2) for c in password.encode("ascii"))
     del password
+    started = now()
     with socket.create_connection((args.host, args.port), timeout=10) as sock:
         with sock.makefile("rb", buffering=65536) as stream:
-            measure(sock, stream, key, args)
+            measure(sock, stream, key, args, started)
 
 
 if __name__ == "__main__":

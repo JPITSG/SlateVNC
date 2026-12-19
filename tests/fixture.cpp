@@ -6,11 +6,18 @@ using namespace slate;
 
 struct Observer : Events {
     std::mutex guard;
+    bool trace = false;
     void print(std::string s) {
         std::lock_guard lock(guard);
         std::cout << s << std::endl;
     }
     void log(std::string s) override { std::cerr << s << std::endl; }
+    void connected() override {
+        if (trace) print("authenticated");
+    }
+    void release(ClientId) override {
+        if (trace) print("released");
+    }
     void key(ClientId, bool down, std::uint32_t sym) override {
         print("key " + std::to_string(down) + " " + std::to_string(sym));
     }
@@ -22,6 +29,7 @@ struct Observer : Events {
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
     Observer events;
+    events.trace = argc > 2 && std::string(argv[2]) == "trace";
     Server server(events);
     Settings s;
     s.port = std::stoi(argv[1]);

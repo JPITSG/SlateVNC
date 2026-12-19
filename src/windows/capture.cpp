@@ -67,19 +67,15 @@ struct Bitmap {
 };
 
 struct Source {
-    Display display;
+    const Display& display;
     Rect target;
-    bool ready = false, overlay = true;
     Source(const Display& d, const Layout& l) : display(d), target(l.local(d.bounds)) {}
-    virtual ~Source() = default;
-    virtual void prepare() {}
-    virtual bool grab(Composer&) = 0;
 };
 struct Gdi final : Source {
     HDC dc{};
     Bitmap surface;
     using Source::Source;
-    ~Gdi() override {
+    ~Gdi() {
         if (dc) DeleteDC(dc);
     }
     bool open() {
@@ -87,11 +83,10 @@ struct Gdi final : Source {
         return dc && GetDeviceCaps(dc, HORZRES) == target.w && GetDeviceCaps(dc, VERTRES) == target.h &&
                surface.create(dc, target.w, target.h);
     }
-    bool grab(Composer& out) override {
+    bool grab(Composer& out) {
         if (!BitBlt(surface.dc, 0, 0, target.w, target.h, dc, 0, 0, SRCCOPY | CAPTUREBLT)) return false;
         GdiFlush();
         out.blit(target, surface.pixels, target.w * 4);
-        ready = true;
         return true;
     }
 };
@@ -109,9 +104,9 @@ struct Duplication final : Source {
     std::vector<Rect> regions;
     std::vector<RECT> dirty;
     std::vector<DXGI_OUTDUPL_MOVE_RECT> moves;
-    bool acquired = false, valid = false;
+    bool acquired = false, valid = false, ready = false, overlay = true;
     using Source::Source;
-    ~Duplication() override {
+    ~Duplication() {
         if (acquired) duplicator->ReleaseFrame();
     }
 
@@ -167,7 +162,7 @@ struct Duplication final : Source {
         return !regions.empty() && regions.size() <= 192;
     }
 
-    void prepare() override { valid = queueCopies(); }
+    void prepare() { valid = queueCopies(); }
     bool queueCopies() {
         regions.clear();
         if (acquired) {
@@ -203,7 +198,7 @@ struct Duplication final : Source {
         }
         return true;
     }
-    bool grab(Composer& out) override {
+    bool grab(Composer& out) {
         if (!valid) return false;
         if (regions.empty()) return true;
         D3D11_MAPPED_SUBRESOURCE map{};
@@ -215,6 +210,19 @@ struct Duplication final : Source {
         context->Unmap(staging.Get(), 0);
         ready = true;
         return true;
+    }
+};
+
+// Retain the GDI surface until this output supplies a complete DXGI frame.
+// Each display makes the transition independently, including mixed setups.
+struct Output {
+    const Display& display;
+    std::unique_ptr<Gdi> gdi;
+    std::unique_ptr<Duplication> gpu;
+    bool accelerated() const { return gpu && gpu->ready; }
+    void openGdi(const Layout& l) {
+        gdi = std::make_unique<Gdi>(display, l);
+        if (!gdi->open()) gdi.reset();
     }
 };
 
@@ -256,13 +264,13 @@ struct Pointer {
         cached = cursor;
         shape = std::move(s);
     }
-    Cursor get(const Layout& l, const std::vector<std::unique_ptr<Source>>& sources) {
+    Cursor get(const Layout& l, const std::vector<Output>& outputs) {
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return {};
         int x = ci.ptScreenPos.x, y = ci.ptScreenPos.y;
-        for (auto& src : sources)
-            if (src->overlay && src->display.bounds.contains(x, y)) {
+        for (auto& output : outputs)
+            if (output.display.bounds.contains(x, y) && (!output.accelerated() || output.gpu->overlay)) {
                 if (cached != ci.hCursor) {
                     shape.reset();
                     read(ci.hCursor);
@@ -320,7 +328,10 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         Selection ids;
         for (auto& d : l.displays)
             ids.insert(d.id);
-        if (!interactive() || selectDisplays(displays(), ids) != l) {
+        auto current = [&] {
+            return !stop.stop_requested() && interactive() && selectDisplays(displays(), ids) == l;
+        };
+        if (!current()) {
             if (stop.stop_requested()) return;
             server.disconnect();
             std::this_thread::sleep_for(50ms);
@@ -329,66 +340,85 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         CaptureTimer timer;
         Composer canvas(l, id);
         Pointer pointer;
-        Adapters adapters;
-        std::vector<std::unique_ptr<Source>> sources;
-        int gpu = 0;
+        std::vector<Output> outputs;
         for (auto& d : l.displays) {
-            if (hardware) {
-                auto src = std::make_unique<Duplication>(d, l);
-                if (src->open(adapters)) {
-                    sources.push_back(std::move(src));
-                    ++gpu;
-                    continue;
-                }
-            }
-            auto src = std::make_unique<Gdi>(d, l);
-            if (!src->open()) break;
-            sources.push_back(std::move(src));
+            outputs.push_back({d, {}, {}});
+            outputs.back().openGdi(l);
         }
-        accelerated = gpu;
-        auto start = Clock::now();
-        Cadence cadence(fps, start);
-        bool failed = sources.size() != l.displays.size();
-        while (!failed && !stop.stop_requested() && server.stats().viewers) {
+        Cadence cadence(fps, Clock::now());
+        Clock::time_point gpuDeadline{};
+        bool failed = false, first = true, validate = true;
+        while (!stop.stop_requested() && server.stats().viewers) {
             if (!interactive()) {
                 failed = true;
                 break;
             }
             // Issue all GPU copies before the first blocking staging map.
-            for (auto& src : sources)
-                src->prepare();
+            for (auto& output : outputs)
+                if (output.gpu) output.gpu->prepare();
             bool ready = true;
-            for (auto& src : sources) {
-                if (!src->grab(canvas) || (!src->ready && Clock::now() - start > 800ms)) {
-                    if (!dynamic_cast<Duplication*>(src.get())) {
-                        failed = true;
-                        break;
+            int gpu = 0;
+            for (auto& output : outputs) {
+                auto& dxgi = output.gpu;
+                if (dxgi) {
+                    bool switching = !dxgi->ready;
+                    if (!dxgi->grab(canvas) || (!dxgi->ready && Clock::now() >= gpuDeadline)) {
+                        dxgi.reset();
+                        // A device name can be reused after a topology change.
+                        if (!current()) {
+                            failed = true;
+                            break;
+                        }
+                        if (!output.gdi) output.openGdi(l);
+                        validate = true;
+                    } else if (dxgi->ready) {
+                        if (switching) {
+                            output.gdi.reset();
+                            validate = true;
+                        }
+                        ++gpu;
+                        continue;
                     }
-                    // A device name can be reused after a topology change. Check
-                    // the physical target before opening a fresh desktop DC.
-                    if (stop.stop_requested() || selectDisplays(displays(), ids) != l) {
-                        failed = true;
-                        break;
-                    }
-                    auto fallback = std::make_unique<Gdi>(src->display, l);
-                    if (!fallback->open() || !fallback->grab(canvas)) {
-                        failed = true;
-                        break;
-                    }
-                    src = std::move(fallback);
-                    accelerated = --gpu;
                 }
-                ready = ready && src->ready;
+                if (!output.gdi || !output.gdi->grab(canvas)) {
+                    output.gdi.reset();
+                    ready = false;
+                    // If GDI is unavailable, wait for DXGI as before. Never
+                    // publish an incomplete desktop.
+                    if (!dxgi && !(first && hardware)) {
+                        failed = true;
+                        break;
+                    }
+                }
             }
             if (failed || stop.stop_requested()) break;
-            bool idleGpu = gpu == int(sources.size());
+            if (validate && !current()) {
+                failed = true;
+                break;
+            }
+            validate = false;
+            accelerated = gpu;
+            bool idleGpu = gpu == int(outputs.size());
             if (ready) {
-                auto f = canvas.publish(pointer.get(l, sources));
+                auto f = canvas.publish(pointer.get(l, outputs));
                 if (f) {
                     idleGpu = false;
                     server.publish(std::move(f));
                 }
             }
+            // Let the sender encode the first snapshot while the driver
+            // creates devices and starts desktop duplication.
+            if (first && hardware) {
+                Adapters adapters;
+                for (auto& output : outputs) {
+                    if (stop.stop_requested() || !server.stats().viewers) break;
+                    auto src = std::make_unique<Duplication>(output.display, l);
+                    if (src->open(adapters)) output.gpu = std::move(src);
+                }
+                gpuDeadline = Clock::now() + 800ms;
+                validate = true;
+            }
+            first = false;
             timer.waitUntil(cadence.next(Clock::now(), idleGpu));
         }
         if (failed && !stop.stop_requested()) {

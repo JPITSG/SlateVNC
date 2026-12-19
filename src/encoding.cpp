@@ -265,7 +265,10 @@ void compact(Packet& p, unsigned size) {
 }
 } // namespace
 
-void Encoder::rectangle(Rect r, int encoding, const Format& fmt, int stream) {
+void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& fmt, bool software,
+                        int stream) {
+    pixels.resize(r.w * r.h);
+    frame.read(r, pixels.data(), software);
     packet.rect(r, encoding);
     Writer writer(fmt, encoding);
     const auto* src = pixels.data();
@@ -356,9 +359,7 @@ struct Encoder::Worker {
                   if (!frame) return;
                   try {
                       error = nullptr;
-                      codec.pixels.resize(area.w * area.h);
-                      frame->read(area, codec.pixels.data(), software);
-                      codec.rectangle(area, Tight, format, stream);
+                      codec.rectangle(*frame, area, Tight, format, software, stream);
                   } catch (...) {
                       error = std::current_exception();
                   }
@@ -376,14 +377,14 @@ Encoder::~Encoder() = default;
 
 void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, const Format& fmt, bool software,
                        const Send& send) {
-    if (workers.empty()) {
-        auto threads = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
-        for (unsigned n = 0; n < threads; ++n)
-            workers.push_back(std::make_unique<Worker>(n, *this));
-    }
+    if (workers.empty()) workers.resize(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
     size_t submitted = 1, finished = 1;
     auto submit = [&] {
-        Worker& w = *workers[submitted % workers.size()];
+        // Start each stream's first job immediately, overlapping it with
+        // thread creation for the remaining streams.
+        auto index = submitted % workers.size();
+        if (!workers[index]) workers[index] = std::make_unique<Worker>(int(index), *this);
+        Worker& w = *workers[index];
         w.codec.packet.clear();
         w.frame = &f;
         w.format = fmt;
@@ -391,15 +392,12 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, const Fo
         w.area = chunks[submitted++];
         w.start.release();
     };
-    while (submitted < std::min(workers.size(), chunks.size()))
-        submit();
     try {
-        // Encode the first rectangle on this thread while the other streams
-        // start up. Its packet already contains the header and cursor.
-        auto first = chunks.front();
-        pixels.resize(first.w * first.h);
-        f.read(first, pixels.data(), software);
-        rectangle(first, Tight, fmt);
+        while (submitted < std::min(workers.size(), chunks.size()))
+            submit();
+        // Encode the first remaining rectangle on this thread while the
+        // other streams start up.
+        rectangle(f, chunks.front(), Tight, fmt, software);
         sending.swap(packet);
         if (submitted < chunks.size()) submit();
         send(sending);
@@ -447,19 +445,36 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         else
             divide(r);
     }
-    int count = int(chunks.size()) + int(shape) + int(position);
+    // Send real pixels before starting the compression workers or filling
+    // full-size scratch buffers. Keep subsequent updates at normal strip sizes.
+    Rect lead{};
+    if (firstPixels && chunks.size() > 1) {
+        auto& r = chunks.front();
+        lead = r;
+        if (r.w * r.h > 16384) {
+            lead.h = 8192 / r.w;
+            r.y += lead.h;
+            r.h -= lead.h;
+        } else
+            chunks.erase(chunks.begin());
+    }
+    if (!chunks.empty()) firstPixels = false;
+    int count = int(chunks.size()) + int(!lead.empty()) + int(shape) + int(position);
     if (count > 65535) throw std::runtime_error("Too many rectangles");
     packet.clear();
     packet.update(count);
     if (shape) cursor(frame.cursor, fmt);
     if (position) packet.rect({frame.cursor.x, frame.cursor.y, 0, 0}, PointerPos);
+    if (!lead.empty()) {
+        rectangle(frame, lead, encoding, fmt, !localCursor);
+        send(packet);
+        packet.clear();
+    }
     if (encoding == Tight && chunks.size() >= 2 &&
         std::any_of(chunks.begin(), chunks.end(), [](Rect r) { return r.w * r.h >= 32768; }))
         return parallel(frame, chunks, fmt, !localCursor, send);
     for (auto r : chunks) {
-        pixels.resize(r.w * r.h);
-        frame.read(r, pixels.data(), !localCursor);
-        rectangle(r, encoding, fmt);
+        rectangle(frame, r, encoding, fmt, !localCursor);
         if (packet.size() >= 16384) {
             send(packet);
             packet.clear();

@@ -49,8 +49,7 @@ def fixture(*args):
             raise RuntimeError("fixture failed")
 
 
-def connect(port, minor=8, wrong=False, shared=True):
-    s = socket.create_connection(("127.0.0.1", port), timeout=4)
+def authenticate(s, minor=8, wrong=False):
     assert read(s, 12) == VERSION
     s.sendall(b"RFB 003.00%d\n" % minor)
     if minor >= 7:
@@ -58,17 +57,27 @@ def connect(port, minor=8, wrong=False, shared=True):
         s.sendall(b"\x02")
     else:
         assert number(s) == 2
-    answer = DES.new(KEY, DES.MODE_ECB).encrypt(read(s, 16))
+    nonce = read(s, 16)
+    answer = DES.new(KEY, DES.MODE_ECB).encrypt(nonce)
     s.sendall(bytes(16) if wrong else answer)
     assert number(s) == int(wrong)
-    if wrong:
-        if minor == 8:
-            assert read(s, number(s)) == b"Authentication failed"
-        return s
-    s.sendall(bytes([shared]))
-    assert read(s, 4) == pack(">HH", 131, 75)
+    if wrong and minor == 8:
+        assert read(s, number(s)) == b"Authentication failed"
+    return nonce
+
+
+def server_init(s, width=131, height=75):
+    assert read(s, 4) == pack(">HH", width, height)
     assert read(s, 16) == pack(">BBBBHHHBBBxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
     assert read(s, number(s)) == b"Slate VNC"
+
+
+def connect(port, minor=8, wrong=False, shared=True):
+    s = socket.create_connection(("127.0.0.1", port), timeout=4)
+    authenticate(s, minor, wrong)
+    if not wrong:
+        s.sendall(bytes([shared]))
+        server_init(s)
     return s
 
 
@@ -90,7 +99,7 @@ def fence(flags, data=b""):
 
 
 def pixel(x, y):
-    return b"\x56\x34\x12" if x < 64 and y < 64 else bytes([x + y, y, x])
+    return b"\x56\x34\x12" if x < 64 and y < 64 else bytes([(x+y) & 255, y & 255, x & 255])
 
 
 def compact(s):
@@ -120,7 +129,7 @@ def decode(s, encoding, stream, w, h):
     if encoding == 6:
         return stream.decompress(read(s, number(s)))
     if encoding == 7:
-        rgb = tight_rgb(s, [stream], w, h)
+        rgb = tight_rgb(s, stream, w, h)
         return b"".join(rgb[i:i+3][::-1]+b"\0" for i in range(0, len(rgb), 3))
     if encoding == 16:
         import io
@@ -143,11 +152,17 @@ def decode(s, encoding, stream, w, h):
     return result
 
 
+def decoder(encoding):
+    return [zlib.decompressobj() for _ in range(4)] if encoding == 7 else zlib.decompressobj()
+
+
 def test_probe():
     with fixture("view-only") as (port, signal, _):
         with socket.create_connection(("127.0.0.1", port), timeout=4) as sock, sock.makefile("rb") as stream:
             probe = Probe(sock, stream)
             assert probe.login(KEY) == (131, 75)
+            first, total, size = probe.update(131, 75, encoding="tight")
+            assert probe.authenticated <= probe.requested and 0 <= first <= total and size > 16
             probe.set_encoding("tight")
             probe.enable_fence()
             for name in ENCODINGS:
@@ -157,6 +172,42 @@ def test_probe():
                 assert 0 <= first <= total and size > 16
             signal("change")
             assert probe.update(131, 75, True)[2] == 20
+
+
+def test_startup():
+    with fixture("trace") as (port, signal, events):
+        address = ("127.0.0.1", port)
+        with socket.create_connection(address, timeout=4) as s:
+            previous = authenticate(s, wrong=True)
+            assert s.recv(1) == b""
+        # A rejected connection must never have triggered the capture callback.
+        signal("change")
+        with socket.create_connection(address, timeout=4) as s:
+            assert authenticate(s) != previous
+            # Wait for capture to wake before sending ClientInit. A display
+            # change here must affect both ServerInit and the first pixels.
+            assert events.readline().strip() == "authenticated"
+            signal("resize")
+            s.sendall(b"\x01" + enc(0) + request(0, 70, 1, 1, 1))
+            server_init(s, 90, 65)
+            assert header(s) == (70, 1, 1, 1, 0)
+            assert read(s, 4) == pixel(70, 1) + b"\0"
+        assert events.readline().strip() == "released"
+        with socket.create_connection(address, timeout=4) as s:
+            authenticate(s)
+            assert events.readline().strip() == "authenticated"
+            signal("suspend")
+            assert s.recv(1) == b""
+            assert events.readline().strip() == "released"
+
+    with fixture() as (port, _, _), contextlib.ExitStack() as stack:
+        viewers = [stack.enter_context(connect(port)) for _ in range(6)]
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as extra:
+            assert extra.recv(1) == b""
+        for i, s in enumerate(viewers):
+            s.sendall(request(0, i, 0, 1, 1))
+            assert header(s) == (i, 0, 1, 1, 0)
+            assert read(s, 4) == pixel(i, 0) + b"\0"
 
 
 def test_tight_streams():
@@ -199,6 +250,35 @@ def test_tight_streams():
         signal("disconnect")
 
 
+def test_initial_strips():
+    # Cross the strip limit with a non-aligned region and check every byte
+    # across the early rectangle, the rest of the frame and a second refresh.
+    area = (11, 9, 511, 259)
+    ax, ay, width, height = area
+    expected = b"".join(pixel(x, y) + b"\0" for y in range(ay, ay + height)
+                        for x in range(ax, ax + width))
+    with fixture() as (port, signal, _):
+        signal("large")
+        for encoding in (0, 5, 6, 7, 16):
+            with socket.create_connection(("127.0.0.1", port), timeout=4) as s:
+                authenticate(s)
+                s.sendall(b"\x01" + enc(encoding))
+                server_init(s, 3840, 2160)
+                stream = decoder(encoding)
+                for iteration in range(2):
+                    s.sendall(request(0, *area))
+                    assert read(s, 2) == bytes(2)
+                    n = unpack(">H", read(s, 2))[0]
+                    result = bytearray()
+                    for i in range(n):
+                        x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
+                        assert (x, y, w, kind) == (ax, ay + len(result)//(4*width), width, encoding)
+                        if not iteration and not i:
+                            assert 0 < w*h <= 16384
+                        result.extend(decode(s, kind, stream, w, h))
+                    assert result == expected
+
+
 def test_protocol():
     with fixture() as (port, signal, events):
         for minor in (3, 7, 8):
@@ -211,7 +291,7 @@ def test_protocol():
         expected = b"".join(pixel(x, y)+b"\0" for y in range(75) for x in range(131))
         for encoding in (0, 5, 6, 7, 16):
             with connect(port) as s:
-                stream = zlib.decompressobj()
+                stream = decoder(encoding)
                 s.sendall(enc(encoding))
                 for _ in range(2):
                     s.sendall(request())
@@ -335,5 +415,7 @@ def test_protocol():
 
 if __name__ == "__main__":
     test_probe()
+    test_startup()
+    test_initial_strips()
     test_tight_streams()
     test_protocol()

@@ -69,12 +69,13 @@ struct Deflater {
 
 class Encoder {
     Deflater tightStream, zrleStream, zlibStream;
+    bool firstPixels = true;
     Packet packet, data, sending;
     Bytes packed;
     std::vector<Pixel> pixels;
     struct Worker;
     std::vector<std::unique_ptr<Worker>> workers;
-    void rectangle(Rect rect, int encoding, const Format&, int stream = 0);
+    void rectangle(const Frame&, Rect, int encoding, const Format&, bool software, int stream = 0);
     void parallel(const Frame&, const std::vector<Rect>&, const Format&, bool, const Send&);
     void cursor(const Cursor&, const Format&);
 

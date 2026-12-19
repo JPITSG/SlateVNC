@@ -71,14 +71,19 @@ struct Frame {
 // One producer, immutable snapshots. A slow viewer retains only the snapshot
 // being encoded. No full-size copies on cursor motion or static desktops.
 class Composer {
+    struct Pending {
+        std::shared_ptr<Tile> tile;
+        Rect dirty;
+    };
     Frame frame;
-    std::vector<Pixel> pixels;
-    std::vector<Rect> dirty;
+    std::vector<Pending> staging;
     std::uint64_t serial{};
     bool first = true, pending = false;
 
   public:
     Composer(const Layout&, std::uint64_t epoch);
+    Composer(const Composer&) = delete;
+    Composer& operator=(const Composer&) = delete;
     void blit(Rect target, const void* src, int pitch);
     std::shared_ptr<const Frame> publish(Cursor cursor = {});
 };

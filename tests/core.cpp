@@ -43,8 +43,22 @@ int main() {
     Composer canvas(l, 1);
     std::vector<Pixel> source(10000, 0x123456);
     canvas.blit(l.local(a.bounds), source.data(), 400);
+    // Two displays, a padded pitch and black gaps within and between tiles.
+    std::vector<Pixel> padded(96 * c.bounds.h, 0xabcdef);
+    for (int y = 0; y < c.bounds.h; ++y)
+        std::fill_n(padded.data() + y * 96, c.bounds.w, Pixel(y + 1));
+    canvas.blit(l.local(c.bounds), padded.data(), 96 * 4);
     auto first = canvas.publish();
     CHECK(first && !canvas.publish());
+    std::vector<Pixel> reference(l.bounds.w * l.bounds.h);
+    first->read(l.screen(), reference.data(), false);
+    for (int y = 0; y < l.bounds.h; ++y)
+        for (int x = 0; x < l.bounds.w; ++x) {
+            Pixel expectedColor = l.local(a.bounds).contains(x, y)   ? source[0]
+                                  : l.local(c.bounds).contains(x, y) ? Pixel(y - l.local(c.bounds).y + 1)
+                                                                     : 0;
+            CHECK(reference[y * l.bounds.w + x] == expectedColor);
+        }
     Damage d;
     auto all = d.take(*first, l.screen(), false, true);
     CHECK(all.size() == 1 && all.front() == l.screen());
@@ -52,6 +66,9 @@ int main() {
     canvas.blit(l.local(a.bounds), source.data(), 400);
     CHECK(!canvas.publish());
     Pixel color = 0xabcdef;
+    canvas.blit({30, 50, 1, 1}, &color, 4);
+    canvas.blit({30, 50, 1, 1}, source.data(), 4);
+    CHECK(!canvas.publish());
     canvas.blit({30, 50, 1, 1}, &color, 4);
     auto second = canvas.publish();
     CHECK(second && second->tiles[1] == first->tiles[1]);
@@ -88,16 +105,21 @@ int main() {
                                       int(rng() % 100 + 1)});
     };
     auto frame = fourth;
+    frame->read(l.screen(), reference.data(), false);
     Damage viewer;
     for (int step = 0; step < 500; ++step) {
         for (int i = 0; i < 3; ++i) {
             Rect r = randomRect();
             std::fill_n(buf.data(), r.w * r.h, Pixel(rng()) & 0xffffff);
             canvas.blit(r, buf.data(), r.w * 4);
+            for (int y = 0; y < r.h; ++y)
+                std::copy_n(buf.data() + y * r.w, r.w, reference.data() + (y + r.y) * l.bounds.w + r.x);
         }
         cur.x = int(rng() % l.bounds.w);
         cur.y = int(rng() % l.bounds.h);
         if (auto changed = canvas.publish(cur)) frame = changed;
+        frame->read(l.screen(), buf.data(), false);
+        CHECK(buf == reference);
         if (step % 5 == 0) continue;
         Rect request = step % 3 ? randomRect() : l.screen();
         bool paint = step % 7 != 0;
