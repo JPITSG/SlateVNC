@@ -2,6 +2,7 @@
 #include "update.hpp"
 #include <aclapi.h>
 #include <bcrypt.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <userenv.h>
@@ -46,49 +47,61 @@ bool installed(const wstring& file) {
 bool trustedOwner(PSID sid) {
     if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid))
         return true;
-    // Program Files also inherits write access for the Windows Modules Installer.
-    BYTE installer[SECURITY_MAX_SID_SIZE]{};
-    wchar_t domain[256]{};
-    DWORD size = sizeof(installer), length = std::size(domain);
-    SID_NAME_USE type{};
-    return LookupAccountNameW(nullptr, L"NT SERVICE\\TrustedInstaller", installer, &size, domain, &length,
-                              &type) &&
-           EqualSid(sid, installer);
+    // Compare the Windows Modules Installer service SID directly. A name lookup
+    // can fail even when the inherited Program Files permissions are correct.
+    PSID installer = nullptr;
+    if (!ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+                                &installer))
+        return false;
+    bool sameSid = EqualSid(sid, installer);
+    LocalFree(installer);
+    return sameSid;
 }
-bool trustedPermissions(wstring path) {
+} // namespace
+
+DWORD checkPermissions(PSID owner, PACL acl, bool folder) {
+    if (!owner || !IsValidSid(owner) || !trustedOwner(owner))
+        return folder ? unsafeFolderOwner : unsafeFileOwner;
+    if (!acl || !IsValidAcl(acl)) return folder ? unsafeFolderPermissions : unsafeFilePermissions;
+    // Inspect every grant, including grants to individual user accounts.
+    constexpr DWORD modify = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                             FILE_DELETE_CHILD | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
+                             WRITE_OWNER;
+    for (DWORD i = 0; i < acl->AceCount; ++i) {
+        void* entry = nullptr;
+        if (!GetAce(acl, i, &entry)) return cannotInspectInstall;
+        auto ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        if (ace->Header.AceFlags & INHERIT_ONLY_ACE || ace->Header.AceType == ACCESS_DENIED_ACE_TYPE)
+            continue;
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            ((ace->Mask & modify) && !trustedOwner(&ace->SidStart)))
+            return folder ? unsafeFolderPermissions : unsafeFilePermissions;
+    }
+    return ERROR_SUCCESS;
+}
+
+namespace {
+DWORD inspectPermissions(wstring path, bool folder) {
     PSID owner = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL acl = nullptr;
     if (GetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT,
                               OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl,
                               nullptr, &sd) != ERROR_SUCCESS)
-        return false;
-    bool ok = owner && acl && trustedOwner(owner);
-    // Inspect every grant, including grants to individual user accounts.
-    constexpr DWORD modify = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA |
-                             FILE_DELETE_CHILD | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
-                             WRITE_OWNER;
-    for (DWORD i = 0; ok && i < acl->AceCount; ++i) {
-        void* entry = nullptr;
-        if (!GetAce(acl, i, &entry)) {
-            ok = false;
-            break;
-        }
-        auto ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
-        if (ace->Header.AceFlags & INHERIT_ONLY_ACE || ace->Header.AceType == ACCESS_DENIED_ACE_TYPE)
-            continue;
-        ok = ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
-             (!(ace->Mask & modify) || trustedOwner(&ace->SidStart));
-    }
+        return cannotInspectInstall;
+    DWORD status = checkPermissions(owner, acl, folder);
     LocalFree(sd);
-    return ok;
+    return status;
 }
-bool trustedFolder() {
+DWORD checkInstall(bool managed) {
+    if (!managed) return IsUserAnAdmin() ? DWORD(portableAdmin) : ERROR_SUCCESS;
     auto dir = programFolder();
     DWORD attrs = GetFileAttributesW(dir.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-           !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) && trustedPermissions(dir) &&
-           trustedPermissions(dir + L"\\" + filename);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return cannotInspectInstall;
+    if (auto status = inspectPermissions(dir, true)) return status;
+    return inspectPermissions(dir + L"\\" + filename, false);
 }
 bool regular(const wstring& path) {
     auto attr = GetFileAttributesW(path.c_str());
@@ -198,7 +211,11 @@ DWORD prepare(const Handoff& h, DWORD pid, bool reopen) {
     HANDLE wait[] = {worker.value, ready.value};
     DWORD status = WaitForMultipleObjects(2, wait, FALSE, 20000);
     if (status == WAIT_OBJECT_0 + 1) return 0;
-    if (status == WAIT_OBJECT_0) DeleteFileW(h.helper.c_str());
+    if (status == WAIT_OBJECT_0) {
+        DWORD code{};
+        DeleteFileW(h.helper.c_str());
+        if (GetExitCodeProcess(worker.value, &code) && code) return code;
+    }
     return status == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_INVALID_DATA;
 }
 
@@ -218,7 +235,7 @@ DWORD apply(const Handoff& h, HANDLE parent, bool reopen) {
         (!OpenProcessToken(parent, TOKEN_QUERY | TOKEN_DUPLICATE, &original.value) ||
          !DuplicateTokenEx(original.value, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, nullptr,
                            SecurityImpersonation, TokenPrimary, &token.value)))
-        return ERROR_ACCESS_DENIED;
+        return cannotRestartAsUser;
     Bytes data;
     Release release{};
     Staged stage{h.target + L"." + h.id + L".new"};
@@ -280,7 +297,8 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
     wstring file = module();
     Handoff h(file, wstring(id, id + 32));
     if (!same(file, h.target) || !regular(file)) return ERROR_BAD_PATHNAME;
-    if (installed(file) ? !trustedFolder() : IsUserAnAdmin()) return ERROR_ACCESS_DENIED;
+    const bool managed = installed(file);
+    if (auto status = checkInstall(managed)) return status;
     Handle map(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, (DWORD)package.size(),
                                   h.name(L".data").c_str()));
     if (!map || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_INVALID_HANDLE;
@@ -295,7 +313,7 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
     if (!started || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_INVALID_HANDLE;
     wstring args = h.args(reopen ? L"prepare-open" : L"prepare", GetCurrentProcessId());
     Handle child;
-    if (installed(file)) {
+    if (managed) {
         SHELLEXECUTEINFOW exec{};
         exec.cbSize = sizeof(exec);
         exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
@@ -309,6 +327,7 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
         HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         DWORD error = ShellExecuteExW(&exec) ? ERROR_SUCCESS : GetLastError();
         if (SUCCEEDED(com)) CoUninitialize();
+        if (error == ERROR_ACCESS_DENIED) return approvalDenied;
         if (error) return error;
         child.reset(exec.hProcess);
     } else if (!launch(file, args, child))
@@ -350,10 +369,15 @@ bool command(const wchar_t* line, DWORD& result) {
         openAfter = action == L"--update-finish-open";
         return false;
     }
-    result = ERROR_ACCESS_DENIED;
+    result = ERROR_BAD_PATHNAME;
     if (!regular(file) || !regular(h.target)) return true;
-    if (installed(h.target) ? (!IsUserAnAdmin() || !trustedFolder()) : IsUserAnAdmin()) return true;
-    Handle old(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, pid));
+    const bool managed = installed(h.target);
+    result = ERROR_ELEVATION_REQUIRED;
+    if (managed && !IsUserAnAdmin()) return true;
+    result = checkInstall(managed);
+    if (result) return true;
+    result = cannotVerifyParent;
+    Handle old(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
     if (action == L"--update-clean") {
         if (old &&
             (!sourceProcess(old.value, h.helper) || WaitForSingleObject(old.value, 10000) != WAIT_OBJECT_0))

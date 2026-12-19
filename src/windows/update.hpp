@@ -47,6 +47,19 @@ struct Request {
 };
 
 void check(Request& request);
+// Application errors survive the helper process exit code without colliding with Win32 errors.
+enum InstallError : DWORD {
+    portableAdmin = APPLICATION_ERROR_MASK + 1,
+    unsafeFolderOwner,
+    unsafeFileOwner,
+    unsafeFolderPermissions,
+    unsafeFilePermissions,
+    cannotInspectInstall,
+    approvalDenied,
+    cannotVerifyParent,
+    cannotRestartAsUser
+};
+DWORD checkPermissions(PSID owner, PACL acl, bool folder);
 DWORD install(HWND owner, const Bytes& package, bool reopen);
 bool command(const wchar_t* line, DWORD& result);
 bool finish(bool& reopen);

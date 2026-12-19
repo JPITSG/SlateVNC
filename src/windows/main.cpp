@@ -55,6 +55,37 @@ Text field(HWND h) {
 int fitDpi(int dpi, RECT work) {
     return std::min({dpi, int(work.right - work.left) * 96 / 940, int(work.bottom - work.top) * 96 / 600});
 }
+void drawNumber(HDC dc, RECT r, const Text& number) {
+    namespace G = Gdiplus;
+    G::FontFamily face(L"Segoe UI Semibold");
+    const bool semibold = face.GetLastStatus() == G::Ok;
+    const auto* family = semibold ? &face : G::FontFamily::GenericSansSerif();
+    const auto style = semibold ? G::FontStyleRegular : G::FontStyleBold;
+    G::GraphicsPath path;
+    G::RectF ink{};
+    // Center the entire visible outline, excluding the font's side bearings and line spacing.
+    if (family &&
+        path.AddString(number.c_str(), -1, family, style, r.bottom * 0.5f, G::PointF{},
+                       G::StringFormat::GenericTypographic()) == G::Ok &&
+        path.Flatten(nullptr, 0.05f) == G::Ok && path.GetBounds(&ink) == G::Ok && ink.Width > 0 &&
+        ink.Height > 0) {
+        G::Graphics g(dc);
+        g.SetSmoothingMode(G::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
+        g.TranslateTransform((r.right - ink.Width) / 2 - ink.X, (r.bottom - ink.Height) / 2 - ink.Y);
+        G::SolidBrush brush(G::Color::White);
+        if (g.FillPath(&brush, &path) == G::Ok) return;
+    }
+    // Keep Identify usable even if the system font has no outline.
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, light.base);
+    HFONT font = CreateFontW(-r.bottom / 2, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
+    auto old = SelectObject(dc, font);
+    DrawTextW(dc, number.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
 LRESULT CALLBACK badge(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TIMER) {
         DestroyWindow(h);
@@ -68,14 +99,7 @@ LRESULT CALLBACK badge(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(h, &r);
         SetDCBrushColor(dc, light.button);
         FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, light.base);
-        HFONT font = CreateFontW(-r.bottom / 2, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
-        auto old = SelectObject(dc, font);
-        DrawTextW(dc, field(h).c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dc, old);
-        DeleteObject(font);
+        drawNumber(dc, r, field(h));
         EndPaint(h, &ps);
         return 0;
     }
@@ -95,7 +119,7 @@ void identify(const std::vector<Display>& monitors, int size) {
                             cls.lpszClassName, std::to_wstring(i + 1).c_str(), WS_POPUP, r.x + (r.w - n) / 2,
                             r.y + (r.h - n) / 2, n, n, nullptr, nullptr, cls.hInstance, nullptr);
         if (h) {
-            SetWindowRgn(h, CreateRoundRectRgn(0, 0, n, n, n / 4, n / 4), FALSE);
+            SetWindowRgn(h, CreateRoundRectRgn(0, 0, n + 1, n + 1, n / 4, n / 4), FALSE);
             ShowWindow(h, SW_SHOWNOACTIVATE);
             SetTimer(h, 1, 2200, nullptr);
         }

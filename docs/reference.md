@@ -26,7 +26,17 @@ Slate VNC fetches [a signed release record](../updater/slate.ticket) over HTTPS 
 
 The app verifies the record with its embedded RSA public key, then checks the executable's length, SHA-256 digest and x64 image type. The installer repeats those checks and verifies the staged file's Windows version and original filename before closing the current copy. If the repository changes between requests, a mismatched download is rejected. Check again in a moment.
 
-For `Program Files\SlateVNC`, the installed executable requests Windows approval and checks that the folder and application have restricted write permissions. A temporary helper replaces only `SlateVNC.exe` in the same folder and starts it under the original user account. If the new app fails to launch or exits before confirming startup, the helper attempts to restore the previous version. If startup stalls, it leaves a `.bak` file beside the executable. Keep that file until you confirm the new version works.
+For `Program Files\SlateVNC`, Slate VNC checks the folder and executable **before** requesting administrator approval. Both must be owned by Administrators, SYSTEM or TrustedInstaller. Other accounts must not have write or delete access or permission to change ownership or permissions. The elevated helper checks again, replaces only `SlateVNC.exe` in the same folder and starts it under the original user account. If the new app fails to launch or exits before confirming startup, the helper attempts to restore the previous version. If startup stalls, it leaves a `.bak` file beside the executable. Keep that file until you confirm the new version works.
+
+### If an update is blocked
+
+Versions 1.0.3 and 1.0.4 could show **Windows denied the update** even when Slate VNC stopped the update before requesting approval. Version 1.0.5 distinguishes the following cases.
+
+- **Portable copy running as administrator.** Exit Slate VNC from the tray. Open `SlateVNC.exe` normally from a writable folder in your profile, such as `%LOCALAPPDATA%\Programs\SlateVNC`. Avoid **Run as administrator**.
+- **Untrusted owner or unsafe permissions.** Have an administrator check **Properties → Security → Advanced** on both the application and its folder. If necessary, have them create a fresh SlateVNC folder under Program Files and copy the verified executable into it. Keep the inherited permissions. Do not give Users write access to Program Files.
+- **Windows blocked administrator approval.** Ask an administrator to review the elevation policy or install the verified release manually.
+
+If the old updater cannot install the fix, exit from the tray and use the [latest executable](../dist/SlateVNC.exe) after checking its [SHA-256 checksum](../dist/SHA256SUMS). Keep the name `SlateVNC.exe`. The same Windows account retains its saved profile. If you change folders, update **Start at sign-in** too.
 
 ## Performance
 

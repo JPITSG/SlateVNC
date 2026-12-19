@@ -207,18 +207,57 @@ void Dialog::action(int id) {
             return;
         }
         applying = false;
-        if (result == ERROR_ACCESS_DENIED)
-            status(L"Windows denied the update",
-                   L"Use a standard account for a portable copy. In Program Files, check the permissions on "
-                   L"SlateVNC.exe and its folder.",
-                   Tone::Error);
-        else if (result == ERROR_CANCELLED)
-            status(L"Update cancelled", L"Windows approval was cancelled. Your current copy is unchanged.");
-        else
-            status(L"Could not prepare the update",
-                   L"Keep the filename SlateVNC.exe and check folder permissions. Windows error " +
-                       std::to_wstring(result) + L".",
-                   Tone::Error);
+        switch (result) {
+        case portableAdmin:
+            return status(L"Portable copy running as administrator",
+                          L"Exit from the tray. Open SlateVNC.exe normally in a folder you can write to, "
+                          L"then try again.",
+                          Tone::Error);
+        case unsafeFolderOwner:
+        case unsafeFileOwner:
+            return status(result == unsafeFolderOwner ? L"Untrusted owner of the SlateVNC folder"
+                                                      : L"Untrusted owner of SlateVNC.exe",
+                          L"Ask an administrator to reinstall in a fresh SlateVNC folder under Program Files "
+                          L"or run a portable copy in your own folder.",
+                          Tone::Error);
+        case unsafeFolderPermissions:
+        case unsafeFilePermissions:
+            return status(result == unsafeFolderPermissions ? L"Unsafe permissions on the SlateVNC folder"
+                                                            : L"Unsafe permissions on SlateVNC.exe",
+                          L"Ask an administrator to restore Program Files permissions. Only administrators "
+                          L"and trusted system accounts should have write access.",
+                          Tone::Error);
+        case cannotInspectInstall:
+            return status(L"Could not verify the installation",
+                          L"Check that the SlateVNC folder in Program Files is not a link and that you can "
+                          L"read its permissions.",
+                          Tone::Error);
+        case ERROR_BAD_PATHNAME:
+            return status(L"Unexpected application path",
+                          L"Use the name SlateVNC.exe and run the actual file instead of a symbolic link.",
+                          Tone::Error);
+        case ERROR_CANCELLED:
+            return status(L"Update cancelled",
+                          L"Windows approval was cancelled. Your current copy is unchanged.");
+        case approvalDenied:
+        case ERROR_ELEVATION_REQUIRED:
+            return status(
+                L"Windows blocked administrator approval",
+                L"Ask your administrator to check the elevation policy or install the update manually.",
+                Tone::Error);
+        case cannotVerifyParent:
+        case cannotRestartAsUser:
+            return status(result == cannotVerifyParent ? L"Could not verify the running copy"
+                                                       : L"Could not prepare a restart as your account",
+                          L"Exit from the tray and reopen Slate VNC normally. If this keeps happening, "
+                          L"install the update manually.",
+                          Tone::Error);
+        default:
+            return status(L"Could not prepare the update",
+                          L"Windows error " + std::to_wstring(result) +
+                              L". Check folder permissions and try again.",
+                          Tone::Error);
+        }
 #endif
     }
 }
