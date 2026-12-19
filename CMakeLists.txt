@@ -50,6 +50,12 @@ if(WIN32)
   option(SLATE_UI_TEST "Build a non-listening window with invented displays" OFF)
   if(SLATE_UI_TEST)
     target_compile_definitions(SlateVNC PRIVATE SLATE_UI_TEST)
+  elseif(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+    add_custom_target(dist ALL
+      COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:SlateVNC>"
+              "-DDIST=${PROJECT_SOURCE_DIR}/dist" "-DRELEASE=${PROJECT_VERSION}"
+              "-DCONFIG=$<CONFIG>" -P "${PROJECT_SOURCE_DIR}/cmake/dist.cmake"
+      DEPENDS SlateVNC VERBATIM)
   endif()
   target_compile_definitions(SlateVNC PRIVATE SLATE_VERSION=L"${PROJECT_VERSION}")
   target_link_libraries(SlateVNC PRIVATE rfb d3d11 dxgi dxguid gdiplus gdi32 crypt32
@@ -83,6 +89,7 @@ if(BUILD_TESTING)
     endif()
   endforeach()
   add_test(NAME unit COMMAND slate_tests)
+  add_test(NAME distribution COMMAND "${CMAKE_COMMAND}" -P "${PROJECT_SOURCE_DIR}/tests/dist.cmake")
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
     add_test(NAME wire COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py $<TARGET_FILE:slate_fixture>)

@@ -11,11 +11,12 @@ cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release --output-on-failure
 ```
 
-Check that CTest runs both **unit** and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
+Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare a reconstructed viewer with 500 randomized steps including skipped frames and partial requests.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
-- The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The two screenshots in this folder were taken using that build under Wine at 200% scale.
+- The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
+- The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
 
 ## Independent clients
 
@@ -46,6 +47,12 @@ The probe connects as a shared viewer. It sends no input or clipboard data. It d
 - Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
 - Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
+
+## Results for 1.0.2
+
+The Windows x64 release was built with MinGW-w64 GCC 16.2. The unit and loopback tests passed on Linux and under Wine 5.0.2. A view-only client connected to the packaged executable on loopback, received GDI pixels and disconnected when **Disconnect all** was clicked. The tray icon alternated between its normal and red states during the connection.
+
+The initial public `dist/` also includes rebuilds from the 1.0.0 and 1.0.1 source tags. All three use a static winpthreads build with relative source paths. Use [the current checksums](../dist/SHA256SUMS) to verify these executables.
 
 ## Results for 1.0.1
 
