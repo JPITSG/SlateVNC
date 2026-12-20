@@ -464,7 +464,6 @@ void Dialog::drawButton(HDC dc, const DRAWITEMSTRUCT& item) {
         g.box({2, 8, 16, 16}, 4, on ? fg : t.base, focus ? t.focus : on ? fg : t.edge);
         if (on) g.icon(Check, 3, 9, 14, t.base);
         g.label({26, 0, w - 26, h}, text, Small, fg);
-        if (focus) g.line(26, 25, g.width(text, Small), t.focus);
     } else {
         auto fill = primary ? (down ? t.subtle : t.button) : (down ? t.hover : t.base);
         g.box({0, 0, w, h}, 7, fill, focus ? t.focus : primary ? fill : t.edge);
