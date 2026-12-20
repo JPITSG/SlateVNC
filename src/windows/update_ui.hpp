@@ -18,6 +18,7 @@ class Dialog {
     Text ignored, available, heading, message, advice, caption = L"App updates";
     enum class Tone { Normal, Error, Success } tone{};
     const Theme& palette() const { return night ? dark : light; }
+    bool setCaption(Text label);
     void refresh();
     void status(Text title, Text detail, Tone style = Tone::Normal);
     void fail(Problem problem);
@@ -27,9 +28,9 @@ class Dialog {
     void progress(int percent);
     void show();
     void action(int id);
-    void layout();
-    void paint();
-    void drawButton(DRAWITEMSTRUCT& item);
+    bool layout();
+    void paint(HDC dc);
+    void drawButton(HDC dc, const DRAWITEMSTRUCT& item);
     static INT_PTR CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
 
   public:

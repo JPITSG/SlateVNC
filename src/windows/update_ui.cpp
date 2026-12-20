@@ -9,6 +9,35 @@ enum { CheckNow = 500, Automatic, Reopen, Ignore, Apply, Exit, Inspect, CopyDeta
 constexpr int width = 584, normalFooter = 268, maxHeight = 440, footerHeight = 60;
 constexpr Rect statusHeading{24, 122, 536, 21};
 constexpr int messageBottom = 190;
+
+// Owner-drawn buttons receive separate paint requests for focus, press and
+// release. Present each complete control in one copy, just like the dialog.
+void buffered(HDC front, const RECT& r, auto draw) {
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    HDC buffer = CreateCompatibleDC(front);
+    HBITMAP image = CreateCompatibleBitmap(front, w, h);
+    auto old = buffer && image ? SelectObject(buffer, image) : nullptr;
+    HDC dc = old ? buffer : front;
+    int saved = old ? 0 : SaveDC(front);
+    if (old) SetViewportOrgEx(dc, -r.left, -r.top, nullptr);
+    SetBkMode(dc, TRANSPARENT);
+    draw(dc);
+    if (old) {
+        SetViewportOrgEx(dc, 0, 0, nullptr);
+        BitBlt(front, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+    } else if (saved)
+        RestoreDC(front, saved);
+    if (image) DeleteObject(image);
+    if (buffer) DeleteDC(buffer);
+}
+
+void buttonText(HWND button, const wchar_t* text) {
+    wchar_t currentText[100]{};
+    GetWindowTextW(button, currentText, 100);
+    if (wcscmp(currentText, text)) SetWindowTextW(button, text);
+}
 } // namespace
 
 void Dialog::init(HWND parent, bool restored) {
@@ -44,6 +73,13 @@ void Dialog::shutdown() {
         worker.get();
     }
     request.reset();
+}
+
+bool Dialog::setCaption(Text label) {
+    if (caption == label) return false;
+    caption = std::move(label);
+    InvalidateRect(owner, nullptr, FALSE);
+    return true;
 }
 
 void Dialog::status(Text title, Text detail, Tone style) {
@@ -108,27 +144,23 @@ void Dialog::start(bool automaticCheck) {
     } catch (const std::exception&) {
         request.reset();
         unreadFailure = automaticCheck;
-        caption = automaticCheck ? L"Check failed" : L"App updates";
+        setCaption(automaticCheck ? L"Check failed" : L"App updates");
         fail({L"Could not start the update check", L"Slate VNC could not start the background download task.",
               L"Wait a moment and click Check now. If the problem persists, restart Slate VNC."});
         return;
     }
-    caption = L"Checking…";
+    setCaption(L"Checking…");
     status(L"Checking GitHub…", L"Looking for a signed Slate VNC release.");
 }
 
 void Dialog::cancel() {
     if (!checking() || request->cancel.exchange(true)) return;
-    caption = L"Stopping…";
+    setCaption(L"Stopping…");
     status(caption, L"Discarding the download.");
 }
 
 void Dialog::progress(int percent) {
-    Text label = L"Checking (" + std::to_wstring(percent) + L"%)…";
-    if (caption == label) return;
-    caption = std::move(label);
-    InvalidateRect(owner, nullptr, FALSE);
-    if (!window) return;
+    if (!setCaption(L"Checking (" + std::to_wstring(percent) + L"%)…") || !window) return;
 
     // The controls and layout stay fixed throughout a download.
     constexpr wchar_t detail[] = L"Downloading Slate VNC and checking it against the signed release.";
@@ -152,13 +184,13 @@ void Dialog::poll() {
             return;
         }
         worker.get();
-        caption = L"App updates";
+        setCaption(L"App updates");
         if (request->cancel)
             status(L"Check cancelled", L"The download was discarded.");
         else if (request->error) {
             if (request->available.size) available = request->available.version.text();
             unreadFailure = request->automatic;
-            if (unreadFailure) caption = L"Check failed";
+            if (unreadFailure) setCaption(L"Check failed");
             fail(std::move(request->error));
         } else {
             auto version = request->available.version;
@@ -189,7 +221,7 @@ void Dialog::click() {
     }
     if (unreadFailure) {
         unreadFailure = false;
-        caption = L"App updates";
+        setCaption(L"App updates");
     } else if (!pending)
         start(false);
     show();
@@ -237,7 +269,7 @@ void Dialog::action(int id) {
         Text details = L"Slate VNC " + current.text();
         if (!available.empty()) details += L" (available " + available + L")";
         details += L"\r\n" + heading + L"\r\n" + message + L"\r\n" + advice;
-        SetWindowTextW(GetDlgItem(window, CopyDetails), setText(owner, details) ? L"Copied" : L"Retry copy");
+        buttonText(GetDlgItem(window, CopyDetails), setText(owner, details) ? L"Copied" : L"Retry copy");
     } else if (id == Automatic) {
         DWORD value = !automatic;
 #ifndef SLATE_UI_TEST
@@ -248,10 +280,10 @@ void Dialog::action(int id) {
                          L"Check your account permissions. You can still check for updates manually."});
 #endif
         automatic = value != 0;
-        refresh();
+        InvalidateRect(GetDlgItem(window, id), nullptr, FALSE);
     } else if (id == Reopen && ready && !blocked) {
         reopen = !reopen;
-        refresh();
+        InvalidateRect(GetDlgItem(window, id), nullptr, FALSE);
     } else if (id == Ignore && ready && newer) {
 #ifndef SLATE_UI_TEST
         if (RegSetKeyValueW(HKEY_CURRENT_USER, key, L"IgnoredUpdateVersion", REG_SZ, available.c_str(),
@@ -288,7 +320,7 @@ void Dialog::action(int id) {
     }
 }
 
-void Dialog::layout() {
+bool Dialog::layout() {
     const int optionsHeight = ready && !blocked ? 77 : 55;
     int nextFooter = normalFooter;
     if (!advice.empty()) {
@@ -305,7 +337,8 @@ void Dialog::layout() {
         SelectObject(dc, old);
         ReleaseDC(window, dc);
     }
-    if (footer != nextFooter) {
+    bool changed = footer != nextFooter;
+    if (changed) {
         HWND anchorWindow = footer ? window : owner;
         RECT anchor{};
         GetWindowRect(anchorWindow, &anchor);
@@ -322,54 +355,64 @@ void Dialog::layout() {
         footer = nextFooter;
         SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    auto move = [&](int id, int x, int y, int w, int h = 32) {
-        MoveWindow(GetDlgItem(window, id), fonts->px(x), fonts->px(y), fonts->px(w), fonts->px(h), TRUE);
+    // Move or show controls only when their bounds or visibility change.
+    // Repaint once after the new layout is complete.
+    auto place = [&](int id, Rect r, bool visible = true) {
+        HWND child = GetDlgItem(window, id);
+        bool shown = (GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (!visible && !shown) return;
+        int x = fonts->px(r.x), y = fonts->px(r.y), w = fonts->px(r.w), h = fonts->px(r.h);
+        RECT bounds{};
+        GetWindowRect(child, &bounds);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&bounds), 2);
+        if (shown == visible && bounds.left == x && bounds.top == y && bounds.right == x + w &&
+            bounds.bottom == y + h)
+            return;
+        SetWindowPos(child, nullptr, x, y, w, h,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
+                         (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        changed = true;
     };
-    move(Exit, width - 47, 1, 46, 42);
-    move(Inspect, 416, 68, 144);
+    const bool canInstall = ready && !blocked;
     const int optionsTop = advice.empty() ? 191 : footer - optionsHeight;
-    move(CopyDetails, 432, optionsTop, 128);
-    move(Automatic, 22, optionsTop, 396);
-    move(Reopen, 22, optionsTop + 32, 445);
-    move(CheckNow, 20, footer + 14, 122);
-    move(Ignore, 147, footer + 14, 124);
-    move(IDCANCEL, ready && !blocked ? 276 : 464, footer + 14, 100);
-    move(Apply, 384, footer + 14, 180);
+    place(Exit, {width - 47, 1, 46, 42});
+    place(Inspect, {416, 68, 144, 32});
+    place(CopyDetails, {432, optionsTop, 128, 32}, !advice.empty());
+    place(Automatic, {22, optionsTop, 396, 32});
+    place(Reopen, {22, optionsTop + 32, 445, 32}, canInstall);
+    place(CheckNow, {20, footer + 14, 122, 32});
+    place(Ignore, {147, footer + 14, 124, 32}, canInstall && newer);
+    place(IDCANCEL, {canInstall ? 276 : 464, footer + 14, 100, 32});
+    place(Apply, {384, footer + 14, 180, 32}, canInstall);
+    return changed;
 }
 
 void Dialog::refresh() {
-    InvalidateRect(owner, nullptr, FALSE);
     if (!window) return;
     auto button = [&](int id) { return GetDlgItem(window, id); };
-    SetWindowTextW(button(CheckNow),
-                   checking() ? (request->cancel ? L"Stopping…" : L"Stop check") : L"Check now");
-    SetWindowTextW(button(Apply), newer ? L"Install and restart" : L"Reinstall and restart");
+    auto enable = [&](int id, bool enabled) {
+        HWND child = button(id);
+        if (bool(IsWindowEnabled(child)) != enabled) EnableWindow(child, enabled);
+    };
+    buttonText(button(CheckNow),
+               checking() ? (request->cancel ? L"Stopping…" : L"Stop check") : L"Check now");
+    buttonText(button(Apply), newer ? L"Install and restart" : L"Reinstall and restart");
+    buttonText(button(CopyDetails), L"Copy details");
     for (int id : {Automatic, Reopen, Ignore, Apply, Exit})
-        EnableWindow(button(id), !applying);
-    EnableWindow(button(IDCANCEL), !applying);
-    EnableWindow(button(CheckNow), !applying && !(checking() && request->cancel));
-    EnableWindow(button(Inspect), !applying && !checking());
-    SetWindowTextW(button(CopyDetails), L"Copy details");
-    ShowWindow(button(CopyDetails), advice.empty() ? SW_HIDE : SW_SHOWNA);
-    ShowWindow(button(Reopen), ready && !blocked ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(button(Apply), ready && !blocked ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(button(Ignore), ready && newer ? SW_SHOWNA : SW_HIDE);
-    layout();
-    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        enable(id, !applying);
+    enable(IDCANCEL, !applying);
+    enable(CheckNow, !applying && !(checking() && request->cancel));
+    enable(Inspect, !applying && !checking());
+    if (layout()) {
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+    } else {
+        RECT dirty{fonts->px(24), fonts->px(83), fonts->px(560),
+                   fonts->px(advice.empty() ? messageBottom : footer - 54)};
+        InvalidateRect(window, &dirty, FALSE);
+    }
 }
 
-void Dialog::paint() {
-    PAINTSTRUCT ps{};
-    HDC front = BeginPaint(window, &ps);
-    // Present the background and new text together, even for a single changing line.
-    const auto& r = ps.rcPaint;
-    int w = r.right - r.left, h = r.bottom - r.top;
-    HDC buffer = CreateCompatibleDC(front);
-    HBITMAP image = CreateCompatibleBitmap(front, w, h);
-    auto old = buffer && image ? SelectObject(buffer, image) : nullptr;
-    HDC dc = old ? buffer : front;
-    if (old) SetViewportOrgEx(dc, -r.left, -r.top, nullptr);
-    SetBkMode(dc, TRANSPARENT);
+void Dialog::paint(HDC dc) {
     const auto& t = palette();
     Draw g{dc, *fonts, t};
     g.box({0, 0, width, footer + footerHeight}, 0, t.base, t.edge);
@@ -396,17 +439,9 @@ void Dialog::paint() {
     }
     g.box({1, footer, width - 2, footerHeight - 1}, 0, t.panel);
     g.line(1, footer, width - 2, t.line);
-    if (old) {
-        SetViewportOrgEx(dc, 0, 0, nullptr);
-        BitBlt(front, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, old);
-    }
-    if (image) DeleteObject(image);
-    if (buffer) DeleteDC(buffer);
-    EndPaint(window, &ps);
 }
 
-void Dialog::drawButton(DRAWITEMSTRUCT& item) {
+void Dialog::drawButton(HDC dc, const DRAWITEMSTRUCT& item) {
     auto id = item.CtlID;
     const auto& t = palette();
     bool down = item.itemState & ODS_SELECTED, focus = item.itemState & ODS_FOCUS,
@@ -414,11 +449,11 @@ void Dialog::drawButton(DRAWITEMSTRUCT& item) {
     bool checkbox = id == Automatic || id == Reopen;
     bool primary = id == Apply, stop = id == CheckNow && checking();
     int w = fonts->dip(item.rcItem.right), h = fonts->dip(item.rcItem.bottom);
-    Draw g{item.hDC, *fonts, t};
-    SetBkMode(g.dc, TRANSPARENT);
+    Draw g{dc, *fonts, t};
     auto fg = disabled ? t.muted : primary ? t.onButton : stop ? t.red : t.text;
     auto bg = checkbox || id == Exit ? t.base : t.panel;
-    g.box({0, 0, w, h}, 0, bg);
+    SetDCBrushColor(dc, bg);
+    FillRect(dc, &item.rcItem, (HBRUSH)GetStockObject(DC_BRUSH));
     wchar_t text[100]{};
     GetWindowTextW(item.hwndItem, text, 100);
     if (id == Exit) {
@@ -503,12 +538,21 @@ INT_PTR CALLBACK Dialog::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_ERASEBKGND:
         return TRUE;
-    case WM_PAINT:
-        self->paint();
+    case WM_CTLCOLORBTN:
+        // The buffered button paints its entire background, including the corners.
+        return reinterpret_cast<INT_PTR>(GetStockObject(NULL_BRUSH));
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC front = BeginPaint(hwnd, &ps);
+        buffered(front, ps.rcPaint, [&](HDC dc) { self->paint(dc); });
+        EndPaint(hwnd, &ps);
         return TRUE;
-    case WM_DRAWITEM:
-        self->drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+        buffered(item.hDC, item.rcItem, [&](HDC dc) { self->drawButton(dc, item); });
         return TRUE;
+    }
     case WM_DESTROY:
         self->window = nullptr;
         return TRUE;

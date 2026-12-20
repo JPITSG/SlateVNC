@@ -54,6 +54,8 @@ On a Windows test machine with UAC enabled, start 1.0.12 or later normally from 
 
 On a slow connection, open **App updates** and watch the percentage change in both themes. Once the download starts, only the progress heading should change inside the dialog. Check that the buttons stay still, keyboard focus stays visible and the text never flashes or leaves old digits behind. Try **Stop check**, then **Check now** and let the download finish.
 
+With an update ready, toggle both checkboxes by mouse and with Tab and Space. Only the check marks and focus indicators should change. Click **Check installation** twice and confirm that the buttons stay in place. If an error appears, click **Copy details** and toggle automatic checks. The copy confirmation should stay visible. Repeat at 125% display scaling and restore your original settings.
+
 ## Independent clients
 
 To check a local installation of LibVNCClient on Linux, first build the test targets above. Run `build/test/slate_fixture 15999` and leave its standard input open. The fixture binds only to loopback. Run the following in a second shell.
