@@ -147,7 +147,7 @@ struct App final : Events {
     int hot{}, pressed{}, focus{}, firstRow{}, maxRows = 3, logOffset = 0, logRows = 1;
     int width = 1080, height = 724;
     bool night = false, startup = false, trayAdded = false, blink = false, locked = false, failed = false;
-    bool changes = false, initialized = false, settingFields = false;
+    bool changes = false, initialized = false, settingFields = false, hideWhenTrayReady = false;
     update::Dialog updates{server, locked, night};
     UINT taskbarCreated{};
     unsigned ticks{}, retries{};
@@ -248,11 +248,22 @@ struct App final : Events {
             trayAdded = false;
             return;
         }
-        if (!Shell_NotifyIconW(trayAdded ? NIM_MODIFY : NIM_ADD, &n)) {
-            trayAdded = false;
-            if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
-        } else
-            trayAdded = true;
+        // Explorer can lose the icon or still have it after a taskbar reset.
+        trayAdded = Shell_NotifyIconW(trayAdded ? NIM_MODIFY : NIM_ADD, &n) ||
+                    Shell_NotifyIconW(trayAdded ? NIM_ADD : NIM_MODIFY, &n);
+        if (trayAdded && hideWhenTrayReady) {
+            hideWhenTrayReady = false;
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_HIDE);
+        } else if (!trayAdded && initialized && !IsWindowVisible(hwnd)) {
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            hideWhenTrayReady = true;
+        }
+    }
+    void hideToTray() {
+        // Verify the icon before taking away the taskbar button.
+        notification();
+        ShowWindow(hwnd, trayAdded ? SW_HIDE : SW_MINIMIZE);
+        hideWhenTrayReady = !trayAdded;
     }
     void updateStats() {
         auto now = server.stats();
@@ -644,7 +655,7 @@ struct App final : Events {
                 L"Connect your viewer to the bind address and port. For all interfaces, use this PC’s "
                 L"network address. "
                 L"Use a VPN or SSH tunnel on untrusted networks. Classic VNC is unencrypted.\n\n"
-                L"Slate VNC starts in the system tray. Click the icon to open this window. A flashing red "
+                L"Click X to hide Slate VNC in the system tray. Click the icon to reopen it. A flashing red "
                 L"icon means a viewer is connected. Right-click to stop sharing or exit. "
                 L"Start server and Stop server also set the state for the next launch.\n\n"
                 L"Turn off View only to allow remote input. Text clipboard shares new text with viewers. "
@@ -1062,6 +1073,7 @@ struct App final : Events {
             return 0;
         }
         case WM_SIZE:
+            if (wp != SIZE_MINIMIZED) hideWhenTrayReady = false;
             if (initialized) redraw();
             return 0;
         case WM_PAINT:
@@ -1178,10 +1190,7 @@ struct App final : Events {
             if (wp) DestroyWindow(hwnd);
             return 0;
         case WM_CLOSE:
-            if (trayAdded)
-                ShowWindow(hwnd, SW_HIDE);
-            else
-                DestroyWindow(hwnd);
+            hideToTray();
             return 0;
         case WM_DESTROY:
             shutdown();

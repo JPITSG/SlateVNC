@@ -14,7 +14,9 @@
 
 ## Tray and storage
 
-Slate VNC launches in the system tray. Click the icon or run the executable again to open the window. Close the window or press Esc to hide it. Windows may place the icon in the tray overflow. If Windows cannot add the icon, Slate VNC opens the window instead. The tray icon alternates between graphite and red every half second while a viewer is connected.
+Slate VNC launches in the system tray. Click the icon or run the executable again to open the window. Click **X**, press **Esc** or use **Alt+F4** to hide the window in the tray. The server keeps its current state and viewers stay connected. The **–** button minimizes to the taskbar.
+
+Windows may place the icon in the tray overflow. The icon alternates between graphite and red every half second while a viewer is connected. If the tray is unavailable at launch, Slate VNC opens its window. If you click **X** while the tray is unavailable, the window minimizes to the taskbar, then hides when the icon returns unless you have already restored the window.
 
 Right-click the icon to start or stop the server, disconnect viewers or exit. A successful **Start server** saves the profile and enables sharing on subsequent launches. **Stop server** disables it until the next successful start. **Exit**, signing out and restarting after an update preserve that choice. Without a readable profile and a saved enabled state, the server stays off. Profiles from 1.0.17 and earlier retain their settings and need one manual start to record the enabled state.
 

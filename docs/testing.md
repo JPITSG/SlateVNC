@@ -24,7 +24,7 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
 
-## Tray startup in 1.0.18
+## Tray startup and window controls
 
 Use an isolated Windows account and a loopback address. Run the following checks with the tray icon available.
 
@@ -33,6 +33,8 @@ Use an isolated Windows account and a loopback address. Run the following checks
 3. Choose **Stop server** in the tray. Check that the window stays hidden and the port closes. Exit, relaunch and confirm the server stays off. Repeat using the window's stop button.
 4. With **Start at sign-in** checked, repeat both states across sign-out and sign-in. Reserve the saved port during a launch with the server enabled. Check that releasing it lets the server start, then repeat and choose **Stop server** while waiting. The next retry and the next launch should both leave the port closed.
 5. Launch with a profile saved by 1.0.17. Check that the server stays off, the existing password and display choices work on manual start, and the next launch resumes sharing.
+6. With a viewer connected, click the main window's **X**. Verify that its taskbar button disappears, the tray icon continues flashing and the same connection receives another frame. Reopen from the tray and repeat with **Esc** and **Alt+F4**. Check that the **–** button still minimizes to the taskbar.
+7. Simulate an unavailable tray and click **X**. Check that the window stays accessible on the taskbar and hides once the icon returns. Repeat, restoring the window before the tray recovers, and verify it stays open. Use the tray's **Exit** command to confirm the listener closes.
 
 ## Publishing updates
 

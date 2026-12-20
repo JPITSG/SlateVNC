@@ -33,7 +33,7 @@ Upgrading from 1.0.17 or earlier? Those versions saved your profile without the 
 | Change the shared area | Click **Share** or **Hide** while connected. Gaps between shared monitors appear black. Some viewers need to reconnect after a resize. |
 | Check connections | Look at the viewer count and **Activity** log. The tray icon flashes red while a viewer is connected. |
 | Disconnect viewers | Click **Disconnect all** to leave the server listening, or **Stop server** to stop accepting connections. |
-| Run in the background | Press **Esc** or close the window. Right-click the tray icon to reopen, stop, or exit. |
+| Run in the background | Click **X** or press **Esc** to minimize to the system tray. Viewers stay connected. Click the tray icon to reopen the window, or right-click it and choose **Exit** to quit. |
 | Adjust performance | Stop the server to change **GPU capture** or the frame rate limit. Start with the default 60 fps and use Tight encoding with full color in the viewer. |
 
 <details>
