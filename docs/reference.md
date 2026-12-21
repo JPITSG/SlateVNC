@@ -89,7 +89,7 @@ If the old updater cannot install the fix, exit from the tray and use the [lates
 
 ## Protocol coverage
 
-The server implements RFB directly over TCP. It accepts up to six concurrent connections including handshakes and throttles repeated unsuccessful connections by source address. An authenticated viewer requesting exclusive access disconnects other viewers.
+The server implements RFB directly over TCP. It accepts up to six concurrent connections including handshakes and throttles repeated unsuccessful connections by source address. An authenticated viewer requesting exclusive access disconnects other viewers. Stopping the server or disconnecting viewers does not wait for them to close their side. A viewer has 12 seconds to finish signing in. After that, the server drops it if it accepts no data for 8 seconds while an update is waiting.
 
 | Area | Support |
 | --- | --- |

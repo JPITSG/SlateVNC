@@ -14,6 +14,8 @@
 #include <mstcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -30,6 +32,13 @@ using Len = int;
 void closeSocket(Socket s) {
     closesocket(s);
 }
+bool setNonBlocking(Socket s) {
+    u_long on = 1;
+    return !ioctlsocket(s, FIONBIO, &on);
+}
+bool wouldBlock() {
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+}
 #else
 using Socket = int;
 constexpr Socket invalid = -1;
@@ -37,22 +46,23 @@ using Len = socklen_t;
 void closeSocket(Socket s) {
     close(s);
 }
+bool setNonBlocking(Socket s) {
+    int flags = fcntl(s, F_GETFL);
+    return flags >= 0 && !fcntl(s, F_SETFL, flags | O_NONBLOCK);
+}
+bool wouldBlock() {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
 #endif
 void option(Socket s, int level, int key, int value) {
     setsockopt(s, level, key, reinterpret_cast<const char*>(&value), sizeof(value));
 }
-void timeout(Socket s, int key, int seconds) {
-#ifdef _WIN32
-    option(s, SOL_SOCKET, key, seconds * 1000);
-#else
-    timeval t{seconds, 0};
-    setsockopt(s, SOL_SOCKET, key, &t, sizeof(t));
-#endif
-}
+constexpr int sendBuffer = 256 * 1024;
 struct Closed {};
 struct Wire {
     Socket socket;
-    Clock::time_point deadline = Clock::now() + 12s;
+    const std::atomic<bool>& cancel;
+    Clock::time_point deadline;
     std::atomic<std::uint64_t>& sent;
     char input[4096]{};
     size_t pos = 0, end = 0;
@@ -67,6 +77,29 @@ struct Wire {
         unsigned count = (next[2] << 8) | next[3];
         return available >= 4 + 4 * count;
     }
+    // Windows does not promise that shutdown() wakes a blocked recv() or send()
+    // in another thread. Without that, a viewer that keeps its side open could
+    // hold up Stop indefinitely. Wait in short steps and check for ourselves.
+    void wait(bool output, Clock::time_point limit) const {
+        for (;;) {
+            if (cancel || Clock::now() > limit) throw Closed{};
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(socket, &set);
+            timeval step{0, 100000};
+            // The next call on the socket reports any error found here.
+            if (select(int(socket) + 1, output ? nullptr : &set, output ? &set : nullptr, nullptr, &step))
+                return;
+        }
+    }
+    size_t receive(char* p, size_t n) const {
+        for (;;) {
+            int got = recv(socket, p, int(n), 0);
+            if (got > 0) return size_t(got);
+            if (!got || !wouldBlock()) throw Closed{};
+            wait(false, deadline);
+        }
+    }
     void read(void* output, size_t n) {
         char* p = static_cast<char*>(output);
         while (n) {
@@ -76,16 +109,13 @@ struct Wire {
                 bool handshake = deadline != Clock::time_point::max();
                 if (handshake && Clock::now() > deadline) throw Closed{};
                 if (handshake || n >= sizeof(input)) {
-                    int got = recv(socket, p, int(n), 0);
-                    if (got <= 0) throw Closed{};
+                    auto got = receive(p, n);
                     p += got;
                     n -= got;
                     continue;
                 }
-                int got = recv(socket, input, sizeof(input), 0);
-                if (got <= 0) throw Closed{};
+                end = receive(input, sizeof(input));
                 pos = 0;
-                end = size_t(got);
             }
             auto take = std::min(n, end - pos);
             std::memcpy(p, input + pos, take);
@@ -124,7 +154,14 @@ struct Wire {
 #else
             int flags = MSG_NOSIGNAL;
 #endif
-            int n = send(socket, reinterpret_cast<const char*>(v.data()), int(v.size()), flags);
+            // Bound the system memory used to buffer each call.
+            int n = send(socket, reinterpret_cast<const char*>(v.data()),
+                         int(std::min<size_t>(v.size(), sendBuffer)), flags);
+            if (n < 0 && wouldBlock()) {
+                // Drop a viewer that accepts nothing for this long.
+                wait(true, Clock::now() + 8s);
+                continue;
+            }
             if (n <= 0) throw Closed{};
             sent.fetch_add(n, std::memory_order_relaxed);
             v = v.subspan(n);
@@ -283,7 +320,7 @@ struct Server::Impl {
 #endif
         if (family == AF_INET6) option(listener, IPPROTO_IPV6, IPV6_V6ONLY, 1);
         if (bind(listener, reinterpret_cast<sockaddr*>(&addr), family == AF_INET ? sizeof(v4) : sizeof(v6)) ||
-            listen(listener, 8)) {
+            listen(listener, 8) || !setNonBlocking(listener)) {
             stop();
             throw BindError("Address or port unavailable. Check your adapter or retry shortly.");
         }
@@ -351,15 +388,13 @@ struct Server::Impl {
                         q.push_back(now);
                 }
             }
-            if (!allow) {
+            if (!allow || !setNonBlocking(s)) {
                 closeSocket(s);
                 continue;
             }
             option(s, IPPROTO_TCP, TCP_NODELAY, 1);
             option(s, SOL_SOCKET, SO_KEEPALIVE, 1);
-            option(s, SOL_SOCKET, SO_SNDBUF, 256 * 1024);
-            timeout(s, SO_SNDTIMEO, 8);
-            timeout(s, SO_RCVTIMEO, 12);
+            option(s, SOL_SOCKET, SO_SNDBUF, sendBuffer);
             try {
                 if (!slot->reader.joinable()) startReader(*slot);
                 slot->peer.emplace(s, ++next, host);
@@ -439,13 +474,12 @@ struct Server::Impl {
         // Linux's hint is transient. Arm it after sending ServerInit.
         option(peer.socket, IPPROTO_TCP, TCP_QUICKACK, 1);
 #endif
-        timeout(peer.socket, SO_RCVTIMEO, 0);
         wire.deadline = Clock::time_point::max();
         return screen;
     }
 
     void session(Peer& peer) {
-        Wire wire{peer.socket, Clock::now() + 12s, bytes};
+        Wire wire{peer.socket, peer.cancel, Clock::now() + 12s, bytes};
         std::thread writer;
         bool authenticated = false;
         try {

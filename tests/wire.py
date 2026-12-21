@@ -4,6 +4,7 @@ import io
 import socket
 import subprocess
 import sys
+import time
 import zlib
 from pathlib import Path
 from struct import pack, unpack
@@ -567,6 +568,54 @@ def test_initial_strips():
                     assert result == expected
 
 
+def test_held_connections():
+    # A viewer that never closes its side must not hold up Disconnect or Stop.
+    with contextlib.ExitStack() as held, fixture() as (port, signal, _):
+        signal("large")
+
+        def open_viewer():
+            s = held.enter_context(socket.socket())
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(3)
+            s.connect(("127.0.0.1", port))
+            return s
+
+        def greet():
+            assert read(open_viewer(), 12) == VERSION
+
+        def log_in():
+            s = open_viewer()
+            authenticate(s)
+            s.sendall(b"\x01")
+            server_init(s, 3840, 2160)
+            return s
+
+        def stall():
+            s = log_in()
+            s.sendall(enc(0) + request(0, 0, 0, 3840, 2160))
+            assert read(s, 1) == b"\0"
+
+        # Fill every slot with viewers waiting for input, output and login.
+        for _ in range(2):
+            log_in()
+            stall()
+        greet()
+        greet()
+        assert open_viewer().recv(1) == b""
+        signal("disconnect")
+        # All six slots must be free again without any viewer closing.
+        end = time.monotonic() + 2
+        for viewer in [log_in, stall, log_in, stall, greet, greet]:
+            while True:
+                try:
+                    viewer()
+                    break
+                except (AssertionError, OSError):
+                    assert time.monotonic() < end, "Disconnect waited for a viewer"
+                    time.sleep(0.05)
+        # Leaving the fixture stops the server while these are still open.
+
+
 def test_protocol():
     with fixture() as (port, signal, events):
         for minor in (3, 7, 8):
@@ -713,4 +762,5 @@ if __name__ == "__main__":
     test_tight_batches()
     test_rgbx_viewer()
     test_initial_refresh()
+    test_held_connections()
     test_protocol()
