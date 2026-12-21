@@ -141,12 +141,16 @@ struct Command {
 };
 struct Options {
     int encoding = Raw;
+    bool copy = false, zlib = false, rre = false;
     bool cursor = false, position = false, resize = false, extended = false, continuous = false,
          fence = false;
     void set(const std::vector<int>& enc) {
         auto has = [&](int e) { return std::find(enc.begin(), enc.end(), e) != enc.end(); };
         auto best = std::find_if(enc.begin(), enc.end(), supported);
         encoding = best == enc.end() ? Raw : *best;
+        copy = has(CopyRect);
+        zlib = has(Zlib);
+        rre = has(Rre);
         cursor = has(RichCursor);
         position = cursor && has(PointerPos);
         resize = has(DesktopSize);
@@ -583,7 +587,7 @@ struct Server::Impl {
         Damage damage;
         Format format;
         bool requested = false, full = false, stream = false, refreshCursor = false;
-        bool announcedStream = false, announcedFence = false;
+        bool announcedStream = false, announcedFence = false, complete = false;
         Rect region{}, continuousRegion{};
         Packet deferred;
         Cursor last;
@@ -629,6 +633,7 @@ struct Server::Impl {
                 case 0:
                     format = c.format;
                     damage = {};
+                    complete = false;
                     refreshCursor = true;
                     if (!format.color) {
                         Packet p;
@@ -637,7 +642,9 @@ struct Server::Impl {
                     }
                     break;
                 case 2: {
+                    bool hadCursor = options.cursor;
                     options.set(c.encodings);
+                    if (hadCursor != options.cursor) complete = false;
                     refreshCursor = true;
                     Packet announcements;
                     if (options.fence && !announcedFence) {
@@ -680,6 +687,7 @@ struct Server::Impl {
                 }
             }
             if (!f || (!requested && !stream) || (seen == f && commands.empty())) continue;
+            auto previous = std::move(seen);
             seen = f;
             Rect next = f->layout.screen();
             bool resized = next != screen;
@@ -693,15 +701,40 @@ struct Server::Impl {
             }
             Rect area =
                 intersect(screen, stream ? unite(continuousRegion, requested ? region : Rect{}) : region);
+            bool initial = !previous && !stream && !resized && !options.extended && area == screen;
             bool shape = options.cursor && (refreshCursor || full || f->cursor.shape != last.shape);
             bool position = options.position && f->cursor.shape && (shape || last != f->cursor);
             auto parts = damage.take(*f, area, full, !options.cursor);
-            if (!shape && !position && parts.empty() && !(requested && area.empty())) continue;
-            encoder.update(*f, parts, options.encoding, format, options.cursor, shape, position,
-                           [&](View packet) {
-                               if (peer.cancel) throw Closed{};
-                               wire.write(packet);
-                           });
+            // Only reuse a known, fully delivered image. Forced requests,
+            // partial coverage and format changes need ordinary pixels.
+            UpdateExtras extras;
+            extras.zlib = options.zlib;
+            extras.rre = options.rre;
+            if (options.copy && complete && previous && !full && area == screen && !parts.empty())
+                extras.copies = findScroll(*previous, *f, !options.cursor, parts);
+            previous.reset();
+            complete = area == screen;
+            if (!shape && !position && parts.empty() && extras.copies.empty() && !(requested && area.empty()))
+                continue;
+            encoder.update(
+                *f, parts, options.encoding, format, options.cursor, shape, position,
+                [&](View packet) {
+                    if (peer.cancel) throw Closed{};
+                    // A viewer may ask for the first image both on
+                    // connect and on its first screenshot. Only fold
+                    // identical full requests already queued BEFORE
+                    // this write. A subsequent refresh must succeed.
+                    if (initial) {
+                        std::lock_guard lock(state);
+                        while (frame == f && !peer.queue.empty()) {
+                            const auto& c = peer.queue.front();
+                            if (c.type != 3 || c.flags || c.area != screen) break;
+                            peer.queue.pop_front();
+                        }
+                    }
+                    wire.write(packet);
+                },
+                extras);
             ++updates;
             peer.shown = f->epoch;
             last = f->cursor;

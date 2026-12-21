@@ -21,6 +21,8 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
 - The fragmented update test makes 128 separate changes and compares every pixel received by a Tight viewer with a second viewer using Raw. It alternates incremental updates with forced partial refreshes to check that the server remembers the unchanged parts of each tile.
+- An RGBX viewer advertises ZRLE, Hextile, Zlib, RRE, CopyRect, Raw, DesktopSize and LastRect. It checks every pixel against Raw through upward and downward scrolls, a one-pixel edit, a translucent pointer, separate panels, changes of format and compression, and bursts of 128 rectangles. The same Zlib decoder handles both serial and parallel batches.
+- CopyRect tests include a skipped frame, a gap between shared displays and changes of monitor identity and layout generation. The startup test sends a second full request while the first frame is blocked on the socket, then checks with a Fence that a later refresh still receives its own response.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
@@ -71,6 +73,8 @@ done
 
 The client verifies every pixel. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
 
+For a scrolling test, type `page` before connecting. Then use `down`, `up` and `edit` to scroll the content inside fixed margins. The last command also edits one pixel inside the moved area. Use `panels` to change the two sides while leaving the center of the desktop still, or `detail` for a high-detail image.
+
 ## Measuring a running server
 
 Install Python 3 and PyCryptodome on the measuring computer. Run the following in a terminal, replacing the loopback address and port with those of a Slate VNC server you have permission to test. Enter the password at the hidden prompt. Use a trusted network or tunnel.
@@ -95,6 +99,24 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## RGBX viewer latency in 1.0.23
+
+The same Python canvas client decoded the 1.0.22 and 1.0.23 Windows x64 server libraries under Wine 5.0.2. It used the RGBX negotiation from the wire test above. A local TCP relay paced server traffic in chunks of up to 64 KiB to simulate two LAN speeds. Real links, graphics drivers and CPU loads can produce different timings.
+
+The table gives median milliseconds over four alternating runs per build and speed. Each run used two warmups and 12 measured samples per workload. Full refreshes start when requesting an existing image. Incremental cases start when the test fixture is told to change its image, including the time to generate the change. All times end when the client has applied the update. They exclude screen capture, screenshot settling, PNG encoding and browser rendering.
+
+| Workload | 1.0.22 at 2.5 Gbps | 1.0.23 at 2.5 Gbps | 1.0.22 at 10 Gbps | 1.0.23 at 10 Gbps |
+| --- | ---: | ---: | ---: | ---: |
+| 2192 × 1464 app screen | 31.2 | 12.2 | 31.2 | 11.5 |
+| 3840 × 1200 mixed desktop | 51.2 | 23.4 | 50.9 | 22.5 |
+| 128 separate changes | 12.1 | 9.2 | 12.2 | 8.8 |
+| Scroll up 73 pixels | 24.5 | 10.9 | 24.9 | 11.4 |
+| Scroll down 113 pixels | 25.6 | 10.8 | 27.2 | 10.8 |
+
+The app screen used [the light theme screenshot](light.png). The scrolling test shifted an 1849 × 1175 pane inside that image with a translucent pointer. The median upward scroll went from 145,708 to 11,595 bytes. The mixed desktop used the fixture's `wide` pattern. Its median refresh increased from 3.76 to 5.42 MB as the server sent detailed strips uncompressed.
+
+Two other tests used the client's 400 ms quiet interval, once per run. At 2.5 Gbps the median time from connecting to a finished PNG fell from 484 to 439 ms. The client received one initial image instead of two. When two side panels changed ten times at 75 ms intervals, the client combined their many small updates into one bounding box on 1.0.22. That made a stationary central region look busy for 1,183 ms. With adjacent rows merged separately on each side, the same region settled in 400 ms on 1.0.23.
 
 ## Capture and Tight delivery in 1.0.22
 

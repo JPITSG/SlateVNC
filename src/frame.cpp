@@ -1,4 +1,5 @@
 #include "frame.hpp"
+#include <array>
 #include <cstring>
 #include <stdexcept>
 
@@ -256,6 +257,14 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
                 runs.push_back(r);
         }
     }
+    // Interleaved runs from two changing windows would otherwise never
+    // meet. Merge equal spans without painting the gap between windows.
+    if (runs.size() > 1)
+        std::sort(runs.begin(), runs.end(), [](Rect a, Rect b) {
+            if (a.x != b.x) return a.x < b.x;
+            if (a.w != b.w) return a.w < b.w;
+            return a.y < b.y;
+        });
     std::vector<Rect> result;
     for (Rect r : runs) {
         if (!result.empty() && result.back().x == r.x && result.back().w == r.w &&
@@ -267,5 +276,153 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
     // Bound rectangle count for fragmented updates and extreme aspect ratios.
     if (result.size() > 4096) return {area};
     return result;
+}
+
+namespace {
+const Pixel* rowAt(const Frame& f, int x, int y) {
+    auto& t = *f.tiles[(y / tileSize) * f.columns + x / tileSize];
+    return t.data + (y % tileSize) * tileSize + x % tileSize;
+}
+
+// Sample a few narrow columns. A repeated row or a hash collision can
+// suggest the wrong displacement, so this is only a hint for verification.
+int scrollOffset(const Frame& before, const Frame& after, Rect box) {
+    constexpr int limit = 2048;
+    std::array<int, 2 * limit + 1> votes{};
+    auto signature = [](const Pixel* row) {
+        unsigned value = 0;
+        for (int i = 0; i < 8; ++i)
+            value = value * 31 + (row[i] & 0xffffff);
+        return (value ^ (value >> 16)) & 4095;
+    };
+    for (int i = 1; i <= 8; ++i) {
+        // Keep the entire sample within one tile.
+        int x = (box.x + i * box.w / 9) & ~7;
+        std::array<int, 4096> index{};
+        for (int y = box.y; y < box.bottom(); ++y)
+            index[signature(rowAt(before, x, y))] = y + 1;
+        for (int y = box.y; y < box.bottom(); y += 4) {
+            unsigned key = signature(rowAt(after, x, y));
+            int source = index[key];
+            int dy = source - 1 - y;
+            if (source && dy && dy >= -limit && dy <= limit && key != signature(rowAt(before, x, y)))
+                ++votes[dy + limit];
+        }
+    }
+    auto best = std::max_element(votes.begin(), votes.end());
+    return *best >= 8 ? int(best - votes.begin()) - limit : 0;
+}
+
+// Find the largest rectangle of verified matches. Each column counts
+// consecutive matching rows. A stack of increasing heights finds the best
+// span ending at this row, even with a scrollbar or fixed header in the way.
+Rect matchingBand(const Frame& before, const Frame& after, Rect box, int dy) {
+    struct Bar {
+        int x, height;
+    };
+    std::vector<int> heights(after.columns);
+    std::vector<Bar> stack;
+    Rect best;
+    for (int y = box.y; y < box.bottom(); y += 8) {
+        int h = std::min(8, box.bottom() - y);
+        stack.clear();
+        for (int x = box.x;;) {
+            int w = std::min(tileSize - x % tileSize, box.right() - x);
+            int height = 0;
+            if (w) {
+                int i = 0;
+                while (i < h && sameRow(rowAt(before, x, y + i + dy), rowAt(after, x, y + i), w))
+                    ++i;
+                auto& column = heights[x / tileSize];
+                column = i == h ? column + h : 0;
+                height = column;
+            }
+            int left = x;
+            while (!stack.empty() && stack.back().height > height) {
+                auto bar = stack.back();
+                stack.pop_back();
+                left = bar.x;
+                if ((x - left) * bar.height > best.w * best.h)
+                    best = {left, y + h - bar.height, x - left, bar.height};
+            }
+            if (!w) break;
+            if (height && (stack.empty() || stack.back().height < height)) stack.push_back({left, height});
+            x += w;
+        }
+    }
+    return best;
+}
+
+int subtract(std::vector<Rect>& areas, Rect remove) {
+    if (remove.empty()) return 0;
+    int removed = 0;
+    std::vector<Rect> rest;
+    for (auto r : areas) {
+        auto cut = intersect(r, remove);
+        if (cut.empty()) {
+            rest.push_back(r);
+            continue;
+        }
+        removed += cut.w * cut.h;
+        if (r.y < cut.y) rest.push_back({r.x, r.y, r.w, cut.y - r.y});
+        if (r.x < cut.x) rest.push_back({r.x, cut.y, cut.x - r.x, cut.h});
+        if (r.right() > cut.right()) rest.push_back({cut.right(), cut.y, r.right() - cut.right(), cut.h});
+        if (r.bottom() > cut.bottom()) rest.push_back({r.x, cut.bottom(), r.w, r.bottom() - cut.bottom()});
+    }
+    areas.swap(rest);
+    return removed;
+}
+} // namespace
+
+std::vector<ScrollCopy> findScroll(const Frame& before, const Frame& after, bool software,
+                                   std::vector<Rect>& pixels) {
+    if (before.epoch != after.epoch || before.layout != after.layout) return {};
+    Rect box;
+    int changed = 0;
+    for (auto r : pixels) {
+        box = unite(box, r);
+        changed += r.w * r.h;
+    }
+    if (changed < 65536 || box.w < 128 || box.h < 96 || box.h > 8192 || changed < box.w * box.h / 8)
+        return {};
+    int dy = scrollOffset(before, after, box);
+    if (!dy) return {};
+    // Copy only within a single shared display, including when unrelated
+    // activity on another monitor also appears in this update.
+    Rect best;
+    for (auto& display : after.layout.displays) {
+        Rect r = intersect(box, after.layout.local(display.bounds));
+        r = intersect(r, {r.x, r.y - dy, r.w, r.h});
+        if (r.w * r.h <= best.w * best.h) continue;
+        Rect band = matchingBand(before, after, r, dy);
+        if (band.w * band.h > best.w * best.h) best = band;
+    }
+    if (best.w * best.h < 32768) return {};
+
+    // Exclude the old cursor translated into destination coordinates and
+    // the new cursor. Neither belongs in a copy of the underlying desktop.
+    std::vector<Rect> bands{best};
+    if (software) {
+        auto old = before.cursor.bounds();
+        old.y -= dy;
+        subtract(bands, old);
+        subtract(bands, after.cursor.bounds());
+    }
+    // Move upward from the top, downward from the bottom. The disjoint
+    // destinations then cannot overwrite another copy's source.
+    std::sort(bands.begin(), bands.end(), [dy](Rect a, Rect b) { return dy > 0 ? a.y < b.y : a.y > b.y; });
+    std::vector<ScrollCopy> copies;
+    int saved = 0, copied = 0;
+    auto remaining = pixels;
+    for (auto dest : bands) {
+        int count = subtract(remaining, dest);
+        if (!count) continue;
+        copies.push_back({dest, dest.y + dy});
+        copied += dest.w * dest.h;
+        saved += count;
+    }
+    if (saved < 32768 || saved < copied / 3 || remaining.size() > 4096) return {};
+    pixels.swap(remaining);
+    return copies;
 }
 } // namespace slate

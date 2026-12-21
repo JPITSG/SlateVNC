@@ -40,12 +40,18 @@ struct Format {
     bool big = false, color = true;
     unsigned red = 255, green = 255, blue = 255;
     int rs = 16, gs = 8, bs = 0;
+    bool rgbx() const {
+        return color && bits == 32 && depth == 24 && !big && red == 255 && green == 255 && blue == 255 &&
+               rs == 0 && gs == 8 && bs == 16;
+    }
     bool valid() const;
     void describe(Packet&) const;
     void palette(Packet&) const;
 };
 enum Encoding : int {
     Raw = 0,
+    CopyRect = 1,
+    Rre = 2,
     Hextile = 5,
     Zlib = 6,
     Tight = 7,
@@ -58,16 +64,21 @@ enum Encoding : int {
     Continuous = -313
 };
 bool supported(int encoding);
+struct UpdateExtras {
+    bool zlib = false, rre = false;
+    std::vector<ScrollCopy> copies;
+};
 struct Deflater {
     z_stream stream{};
     int level = -1;
     Deflater() = default;
     Deflater(const Deflater&) = delete;
     ~Deflater();
-    View compress(View in, Bytes& out, int desired = 2);
+    View compress(View in, Bytes& out, int desired = 2, int parallelStream = -1);
 };
 
 class Encoder {
+    enum class Mode { Default, RGBX, RGBXWithFill };
     Deflater tightStream, zrleStream, zlibStream;
     bool firstPixels = true;
     Packet packet, data, sending;
@@ -75,14 +86,15 @@ class Encoder {
     std::vector<Pixel> pixels;
     struct Worker;
     std::vector<std::unique_ptr<Worker>> workers;
-    void rectangle(const Frame&, Rect, int encoding, const Format&, bool software, int stream = 0);
-    void parallel(const Frame&, const std::vector<Rect>&, const Format&, bool, const Send&);
+    void rectangle(const Frame&, Rect, int encoding, const Format&, bool software, Mode mode = Mode::Default,
+                   int stream = -1);
+    void parallel(const Frame&, const std::vector<Rect>&, int encoding, const Format&, bool, const Send&);
     void cursor(const Cursor&, const Format&);
 
   public:
     Encoder();
     ~Encoder();
     void update(const Frame& frame, const std::vector<Rect>& areas, int encoding, const Format& fmt,
-                bool localCursor, bool shape, bool position, const Send&);
+                bool localCursor, bool shape, bool position, const Send&, const UpdateExtras& = {});
 };
 } // namespace slate

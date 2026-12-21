@@ -69,6 +69,16 @@ struct Frame {
     void read(Rect r, Pixel* out, bool paintCursor) const;
 };
 
+struct ScrollCopy {
+    Rect destination;
+    int sourceY;
+};
+
+// Requires a complete previous framebuffer in the same pixel format.
+// The copies precede the remaining pixel rectangles in the update.
+std::vector<ScrollCopy> findScroll(const Frame& previous, const Frame& next, bool softwareCursor,
+                                   std::vector<Rect>& pixels);
+
 // One producer, immutable snapshots. A slow viewer retains only the snapshot
 // being encoded. No full-size copies on cursor motion or static desktops.
 class Composer {

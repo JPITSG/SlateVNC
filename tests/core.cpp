@@ -99,6 +99,53 @@ int main() {
     CHECK(desktopCopy(true, 3, 0) == DesktopCopy::Full);
     CHECK(desktopCopy(true, 4, 262145) == DesktopCopy::Full);
 
+    // Both displays scroll, with a private gap and partial edge tiles.
+    // A copy must stay within one display and use the exact old RGB, even
+    // when the unused high byte changes and the viewer skipped a frame.
+    {
+        Display left{L"l", L"L", L"1", {-457, -10, 411, 287}};
+        Display right{L"r", L"R", L"2", {0, 3, 341, 313}};
+        auto layout = selectDisplays({left, right}, {L"l", L"r"});
+        Composer scroll(layout, 3);
+        auto draw = [&](int offset, Pixel pad) {
+            for (auto& display : layout.displays) {
+                Rect box = layout.local(display.bounds);
+                std::vector<Pixel> pixels(box.w * box.h);
+                for (int y = 0; y < box.h; ++y)
+                    for (int x = 0; x < box.w; ++x)
+                        pixels[y * box.w + x] = pad | (unsigned(y + offset) << 10) | unsigned(x);
+                scroll.blit(box, pixels.data(), box.w * 4);
+            }
+            return scroll.publish();
+        };
+        auto base = draw(0, 0);
+        draw(17, 0);
+        auto now = draw(41, 0xff000000);
+        std::vector<Rect> pixels{layout.screen()};
+        auto copies = findScroll(*base, *now, false, pixels);
+        CHECK(!copies.empty());
+        for (auto copy : copies) {
+            Rect dst = copy.destination;
+            Rect src{dst.x, copy.sourceY, dst.w, dst.h};
+            CHECK(src.y == dst.y + 41);
+            CHECK(std::any_of(layout.displays.begin(), layout.displays.end(), [&](const Display& display) {
+                Rect r = layout.local(display.bounds);
+                return intersect(src, r) == src && intersect(dst, r) == dst;
+            }));
+        }
+        Frame changed = *now;
+        auto rejected = [&] {
+            std::vector<Rect> all{layout.screen()};
+            return findScroll(*base, changed, false, all).empty() &&
+                   all == std::vector<Rect>{layout.screen()};
+        };
+        ++changed.epoch;
+        CHECK(rejected());
+        changed.epoch = base->epoch;
+        changed.layout.displays.front().id = L"replacement";
+        CHECK(rejected());
+    }
+
     // Switch sources with different padding, then change one pixel and
     // finally present a genuinely black desktop.
     {

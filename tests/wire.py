@@ -378,6 +378,134 @@ def test_tight_batches():
             assert screen == reference
 
 
+def test_rgbx_viewer():
+    # A canvas client asks for RGBX, a software pointer and a shared
+    # connection. Keep an independent Raw viewer as a pixel oracle.
+    width, height = 1024, 768
+    screen = (0, 0, width, height)
+    fmt = pack(">I4B3H3Bxxx", 0, 32, 24, 0, 1, 255, 255, 255, 0, 8, 16)
+    offers = enc(16, 5, 6, 2, 1, 0, -223, -224)
+    with fixture("view-only") as (port, signal, _), contextlib.ExitStack() as stack:
+        signal("page")
+
+        def viewer(encodings):
+            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+            authenticate(sock)
+            sock.sendall(b"\x01")
+            server_init(sock, width, height)
+            sock.sendall(fmt)
+            sock.sendall(encodings)
+            return sock
+
+        client, raw = viewer(offers), viewer(enc(0))
+        image = bytearray(width * height * 4)
+        streams = {6: decoder(6), 16: decoder(16)}
+
+        def receive(sock, target, incremental=False, region=screen):
+            sock.sendall(request(incremental, *region))
+            assert read(sock, 2) == bytes(2)
+            count = unpack(">H", read(sock, 2))[0]
+            kinds = []
+            for _ in range(count):
+                x, y, w, h, kind = unpack(">HHHHi", read(sock, 12))
+                assert w and h and x+w <= width and y+h <= height
+                if sock is raw:
+                    assert kind == 0
+                if kind == 1:
+                    assert incremental and all(k == 1 for k in kinds)
+                    sx, sy = unpack(">HH", read(sock, 4))
+                    assert sx+w <= width and sy+h <= height
+                    # Snapshot the whole source before overwriting overlaps.
+                    data = bytearray()
+                    for row in range(sy, sy+h):
+                        pos = 4 * (width*row + sx)
+                        data.extend(target[pos:pos+4*w])
+                elif kind == 2:
+                    assert number(sock) == 0
+                    data = read(sock, 4) * (w*h)
+                else:
+                    assert kind in (0, 6, 16)
+                    data = decode(sock, kind, streams.get(kind), w, h)
+                assert len(data) == w*h*4 and not any(data[3::4])
+                for row in range(h):
+                    pos = 4 * ((y + row) * width + x)
+                    target[pos:pos+4*w] = data[row*4*w:(row+1)*4*w]
+                kinds.append(kind)
+            return kinds
+
+        def check(incremental=True):
+            kinds = receive(client, image, incremental)
+            reference = bytearray(len(image))
+            receive(raw, reference)
+            assert image == reference
+            return kinds
+
+        assert 6 in check(False)
+        assert image[:4] == b"\x12\x34\x56\0"
+        for action in ("down", "up", "edit", "down"):
+            signal(action)
+            assert 1 in check()
+        # A partial refresh or a format reset invalidates the copy base.
+        assert 1 not in receive(client, image, False, (0, 0, 32, 16))
+        signal("up")
+        assert 1 not in check()
+        client.sendall(fmt)
+        signal("down")
+        assert 1 not in check()
+        client.sendall(enc(16, 6))
+        signal("up")
+        assert 1 not in check()
+        client.sendall(offers)
+        signal("panels")
+        kinds = check()
+        assert kinds.count(2) == 2 and len(kinds) <= 4
+        signal("detail")
+        assert set(check()) == {0}
+        # The Zlib and ZRLE streams both continue through renegotiation.
+        client.sendall(enc(16))
+        assert set(check(False)) == {16}
+        client.sendall(offers)
+        assert 6 in check(False)
+        client.sendall(enc(16))
+        assert set(check(False)) == {16}
+        client.sendall(offers)
+        # A burst of disjoint Zlib blocks must be readable by the same
+        # decompressor before and after serial, mixed-encoding frames.
+        for _ in range(3):
+            signal("patches")
+            assert check().count(6) == 128
+            assert 6 in check(False)
+        signal("change")
+        assert check() == [0]
+
+
+def test_initial_refresh():
+    # Queue a duplicate full request while the first update is still
+    # blocked on the socket. A fence distinguishes it from later refreshes.
+    with fixture() as (port, signal, events):
+        signal("large")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            authenticate(sock)
+            sock.sendall(b"\x01")
+            server_init(sock, 3840, 2160)
+            full = request(0, 0, 0, 3840, 2160)
+            sock.sendall(enc(0, -312) + full)
+            assert read(sock, 9) == fence(0x80000001)
+            assert read(sock, 2) == bytes(2)
+            count = unpack(">H", read(sock, 2))[0]
+            sock.sendall(full + fence(0x80000001) + pack(">BxxxI", 6, 4) + b"sent")
+            assert events.readline().strip() == "paste sent"
+            for _ in range(count):
+                _, _, w, h, kind = unpack(">HHHHi", read(sock, 12))
+                assert kind == 0
+                read(sock, 4*w*h)
+            assert read(sock, 9) == fence(1)
+            sock.sendall(full)
+            assert read(sock, 2) == bytes(2) and unpack(">H", read(sock, 2))[0] > 0
+            assert unpack(">8xi", read(sock, 12))[0] == 0
+            signal("disconnect")
+
+
 def test_initial_strips():
     # Cross the strip limit with a non-aligned region and check every byte
     # across the early rectangle, the rest of the frame and a second refresh.
@@ -550,4 +678,6 @@ if __name__ == "__main__":
     test_initial_strips()
     test_tight_streams()
     test_tight_batches()
+    test_rgbx_viewer()
+    test_initial_refresh()
     test_protocol()

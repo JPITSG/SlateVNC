@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
     s.clipboard = true;
     std::uint64_t epoch = 0;
     unsigned sequence = 0;
+    int top = 0;
     std::unique_ptr<Composer> image;
     auto create = [&](int w, int h, bool mixed = false) {
         Layout layout = selectDisplays({{L"d", L"Monitor", L"display", {-50, 20, w, h}}}, {L"d"});
@@ -65,6 +66,42 @@ int main(int argc, char** argv) {
         if (cmd == "large") create(3840, 2160);
         if (cmd == "wide") create(3840, 1200, true);
         if (cmd == "grid") create(1024, 512);
+        if (cmd == "page" || cmd == "down" || cmd == "up" || cmd == "edit") {
+            if (cmd == "page") {
+                create(1024, 768);
+                top = 0;
+            } else {
+                top += cmd == "up" ? -113 : 73;
+            }
+            // A scrolling pane with fixed margins, a translucent pointer
+            // and an optional one-pixel change inside the moved area.
+            Rect pane{31, 41, 960, 672};
+            std::vector<Pixel> pixels(pane.w * pane.h);
+            for (int y = 0; y < pane.h; ++y) {
+                std::mt19937 noise(unsigned(top + y) + 1);
+                for (int x = 0; x < pane.w; x += 8)
+                    std::fill_n(pixels.data() + y * pane.w + x, 8, noise() & 0xffffff);
+            }
+            if (cmd == "edit") pixels[230 * pane.w + 389] ^= 1;
+            image->blit(pane, pixels.data(), pane.w * 4);
+            auto shape = std::make_shared<CursorShape>(
+                CursorShape{17, 21, 3, 5, std::vector<Pixel>(17 * 21, 0x80e05212)});
+            server.publish(image->publish({517, 285, shape}));
+        }
+        if (cmd == "panels") {
+            std::vector<Pixel> panel(160 * 640, ++sequence * 0x13245);
+            for (int x : {64, 800})
+                image->blit({x, 64, 160, 640}, panel.data(), 160 * 4);
+            server.publish(image->publish());
+        }
+        if (cmd == "detail") {
+            std::mt19937 noise(++sequence);
+            std::vector<Pixel> pixels(512 * 384);
+            for (auto& pixel : pixels)
+                pixel = noise();
+            image->blit({288, 128, 512, 384}, pixels.data(), 512 * 4);
+            server.publish(image->publish());
+        }
         if (cmd == "patches") {
             patches(*image, ++sequence);
             server.publish(image->publish());

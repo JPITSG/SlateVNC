@@ -61,8 +61,9 @@ Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under
 ## Capture and compatibility
 
 - **Lossless updates.** Full-color mode preserves captured RGB values. Slate VNC can send a change as small as one pixel and uses up to four compression streams for large Tight updates.
+- **Fast scrolling.** Viewers that support CopyRect can reuse pixels they already have. Slate VNC verifies the moved area before copying it and sends new rows separately.
 - **GPU capture.** Slate VNC can keep sending desktop changes with GDI while GPU capture starts. Each compatible display switches to DXGI Desktop Duplication when its first full image is ready. Rotated or unsupported displays stay on GDI. Frame rate limits range from 30 to 144 fps.
-- **Standard VNC.** The server supports RFB 3.3, 3.7, and 3.8 over TCP with Raw, Hextile, Zlib, ZRLE, and lossless Tight encoding.
+- **Standard VNC.** The server supports RFB 3.3, 3.7, and 3.8 over TCP with Raw, Hextile, Zlib, ZRLE, lossless Tight, CopyRect and solid RRE fills.
 
 See the [reference](docs/reference.md) for monitor behavior, settings storage, and protocol extensions. The [testing guide](docs/testing.md) includes compatibility results, benchmarks, and a latency probe.
 
