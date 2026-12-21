@@ -51,14 +51,20 @@ Rect Cursor::bounds() const {
 }
 
 void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
-    for (int y = r.y; y < r.bottom(); ++y) {
-        Pixel* row = out + (y - r.y) * r.w;
-        for (int x = r.x; x < r.right();) {
-            const Tile& t = *tiles[(y / tileSize) * columns + x / tileSize];
-            int n = std::min(tileSize - x % tileSize, r.right() - x);
-            std::memcpy(row + (x - r.x), t.data + (y % tileSize) * tileSize + x % tileSize,
-                        n * sizeof(Pixel));
-            x += n;
+    // Finish each tile before moving on. Following desktop rows instead
+    // would jump between distant tiles every 64 pixels.
+    for (int y = r.y, h; y < r.bottom(); y += h) {
+        h = std::min(tileSize - y % tileSize, r.bottom() - y);
+        for (int x = r.x, w; x < r.right(); x += w) {
+            w = std::min(tileSize - x % tileSize, r.right() - x);
+            const Pixel* src = tiles[(y / tileSize) * columns + x / tileSize]->data +
+                               (y % tileSize) * tileSize + x % tileSize;
+            Pixel* dst = out + std::size_t(y - r.y) * r.w + (x - r.x);
+            for (int row = 0; row < h; ++row, src += tileSize, dst += r.w)
+                if (w == tileSize) // A constant size compiles to a few vector moves.
+                    std::memcpy(dst, src, tileSize * sizeof(Pixel));
+                else
+                    std::memcpy(dst, src, w * sizeof(Pixel));
         }
     }
     if (!paintCursor || !cursor.shape) return;

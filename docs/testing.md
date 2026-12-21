@@ -15,6 +15,7 @@ ctest --test-dir build/test -C Release --output-on-failure
 Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames and partial requests.
+- The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
@@ -73,7 +74,7 @@ do
 done
 ```
 
-The client verifies every pixel. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
+The client verifies every pixel. Type `large` in the fixture terminal and repeat the loop to check a 3840 × 2160 desktop, which large Tight, ZRLE and Zlib updates compress on several threads. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
 
 For a scrolling test, type `page` before connecting. Then use `down`, `up` and `edit` to scroll the content inside fixed margins. The last command also edits one pixel inside the moved area. Use `panels` to change the two sides while leaving the center of the desktop still, or `detail` for a high-detail image.
 
@@ -101,6 +102,27 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Parallel ZRLE and Zlib in 1.0.26
+
+Windows x64 builds of the same benchmark, linked to the 1.0.25 and 1.0.26 encoders, ran in alternating order under Wine 5.0.2 on a busy shared host. The table gives the median of three runs per build, each with two warmups and 30 samples per case. Times are in milliseconds and cover encoding only. Run `slate_bench --photo` and `slate_bench --wide` to repeat the test.
+
+| Workload | Viewer | 1.0.25 | 1.0.26 | 1.0.25 first write | 1.0.26 first write | Size change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Grainy photo, 1920 × 1080 | Tight | 96.0 | 33.0 | 19.88 | 5.23 | +1.0% |
+| | ZRLE | 125.4 | 42.9 | 7.50 | 3.80 | +0.5% |
+| | Zlib | 171.1 | 53.7 | 9.78 | 3.90 | −0.1% |
+| | Canvas | 163.0 | 57.5 | 10.12 | 5.65 | +6.4% |
+| Mixed desktop, 3840 × 1200 | Tight | 26.3 | 23.2 | 0.44 | 0.29 | 0.0% |
+| | ZRLE | 80.9 | 30.4 | 0.57 | 0.38 | −1.2% |
+| | Zlib | 101.6 | 54.1 | 1.32 | 0.63 | −18.2% |
+| | Canvas | 34.4 | 24.7 | 1.13 | 0.37 | −8.4% |
+
+Updates of 64 × 64 pixels took under 0.05 ms in both versions. A 512 × 512 canvas refresh inside the random panel rose from 0.5 to 0.8 ms because it now wakes the compression threads for pixels that are sent uncompressed.
+
+A second test sent full refreshes of the mixed desktop over TCP loopback to a Python client. It pooled 56 requests per build and viewer from four alternating runs. The median time from request to complete receipt fell from 82.4 to 30.1 ms for ZRLE and from 105.2 to 55.2 ms for Zlib. Tight went from 30.3 to 23.1 ms and canvas from 39.5 to 38.0 ms, within the variation between runs on this host.
+
+The live app under Wine served a 2560 × 1600 desktop to Tight, ZRLE and Zlib viewers. Every pixel in 12 refreshes matched a Raw capture taken just before or after it. LibVNCClient verified the 3840 × 2160 fixture in all five encodings on Linux.
 
 ## RGBX viewer latency in 1.0.23
 
@@ -227,10 +249,11 @@ The Windows app was exercised on an isolated Wine desktop. Checks included setti
 cmake --build build/test --config Release --target slate_bench
 build/test/slate_bench
 build/test/slate_bench --wide
+build/test/slate_bench --photo
 build/test/slate_bench --patches
 ```
 
-With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The optional `--wide` run measures Tight on the mixed desktop described above. The `--patches` run measures Tight encoding of 128 separate changes per update. It generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
+With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. It generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
 
 One run of the original 1.0.0 Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
 

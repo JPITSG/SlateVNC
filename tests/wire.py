@@ -38,10 +38,10 @@ def fixture(*args):
         port = probe.getsockname()[1]
     proc = subprocess.Popen([sys.argv[1], str(port), *args], stdin=-1, stdout=-1, text=True)
 
-    def signal(cmd):
+    def signal(cmd, wait=True):
         proc.stdin.write(cmd + "\n")
         proc.stdin.flush()
-        assert proc.stdout.readline().strip() == "ok"
+        assert not wait or proc.stdout.readline().strip() == "ok"
 
     try:
         assert proc.stdout.readline().strip() == "ready"
@@ -300,9 +300,11 @@ def test_startup():
         with socket.create_connection(address, timeout=4) as s:
             authenticate(s)
             assert events.readline().strip() == "authenticated"
-            signal("suspend")
+            # The dropped session can report its release before the fixture
+            # acknowledges the command.
+            signal("suspend", wait=False)
             assert s.recv(1) == b""
-            assert events.readline().strip() == "released"
+            assert {events.readline().strip() for _ in range(2)} == {"ok", "released"}
 
     with fixture() as (port, _, _), contextlib.ExitStack() as stack:
         viewers = [stack.enter_context(connect(port)) for _ in range(6)]

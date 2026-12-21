@@ -68,13 +68,16 @@ struct UpdateExtras {
     bool zlib = false, rre = false;
     std::vector<ScrollCopy> copies;
 };
+enum class Method { Match, Entropy, Store };
 struct Deflater {
     z_stream stream{};
-    int level = -1;
+    Method current{};
+    bool history = false;
     Deflater() = default;
     Deflater(const Deflater&) = delete;
     ~Deflater();
-    View compress(View in, Bytes& out, int desired = 2, int parallelStream = -1);
+    View compress(View in, Bytes& out, Method = Method::Match, bool wrapped = true);
+    void forget(); // Later output will not refer to earlier input.
 };
 
 class Encoder {
@@ -88,8 +91,10 @@ class Encoder {
     std::vector<std::unique_ptr<Worker>> workers;
     void rectangle(const Frame&, Rect, int encoding, const Format&, bool software, Mode mode = Mode::Default,
                    int stream = -1);
-    void parallel(const Frame&, const std::vector<Rect>&, int encoding, const Format&, bool, const Send&);
+    void parallel(const Frame&, const std::vector<Rect>&, int encoding, const Format&, bool, Mode,
+                  const Send&);
     void cursor(const Cursor&, const Format&);
+    void forget();
 
   public:
     Encoder();

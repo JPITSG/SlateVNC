@@ -3,6 +3,8 @@
 #include "windows/cadence.hpp"
 #include "windows/duplication.hpp"
 #include "windows/profile.hpp"
+#include <array>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -11,10 +13,182 @@ using namespace slate;
     do {                                                                                                     \
         if (!(test)) {                                                                                       \
             std::cerr << "Failed at " << __LINE__ << ": " #test "\n";                                        \
-            return 1;                                                                                        \
+            std::exit(1);                                                                                    \
         }                                                                                                    \
     } while (0)
+// One viewer keeps its decompressors for a whole connection. Rectangles from
+// different workers, methods and encodings must all continue those streams.
+struct Viewer {
+    Rect screen;
+    std::vector<Pixel> image;
+    z_stream streams[6]{}; // Four for Tight, then Zlib and ZRLE.
+    Bytes wire, plain;
+    size_t pos = 0;
+    explicit Viewer(Rect r) : screen(r), image(r.w * r.h, 0xff000000) {
+        for (auto& stream : streams)
+            CHECK(inflateInit(&stream) == Z_OK);
+    }
+    ~Viewer() {
+        for (auto& stream : streams)
+            inflateEnd(&stream);
+    }
+    unsigned number(int bytes) {
+        unsigned v = 0;
+        while (bytes--)
+            v = v << 8 | wire.at(pos++);
+        return v;
+    }
+    const Byte* take(size_t n) {
+        CHECK(wire.size() - pos >= n);
+        pos += n;
+        return wire.data() + pos - n;
+    }
+    // Allow a little extra space to detect output beyond the rectangle.
+    const Byte* expand(z_stream& stream, size_t length, size_t limit) {
+        plain.resize(limit + 1);
+        stream.next_in = const_cast<Byte*>(take(length));
+        stream.avail_in = uInt(length);
+        stream.next_out = plain.data();
+        stream.avail_out = uInt(plain.size());
+        CHECK(inflate(&stream, Z_SYNC_FLUSH) == Z_OK && !stream.avail_in);
+        plain.resize(plain.size() - stream.avail_out);
+        return plain.data();
+    }
+    void apply(const Format& format) {
+        pos = 0;
+        CHECK(number(2) == 0);
+        for (int count = int(number(2)); count--;) {
+            Rect r;
+            for (int* value : {&r.x, &r.y, &r.w, &r.h})
+                *value = int(number(2));
+            const int kind = int(number(4)), size = r.w * r.h;
+            CHECK(!r.empty() && intersect(r, screen) == r);
+            // Pixels in Tight are always RGB. The others follow the format.
+            auto color = [&](const Byte* p, bool rgb) {
+                return rgb ? Pixel(p[0] << 16 | p[1] << 8 | p[2]) : Pixel(p[2] << 16 | p[1] << 8 | p[0]);
+            };
+            auto paint = [&](Rect part, const Byte* p, int bytes, bool rgb, bool flat = false) {
+                for (int y = part.y; y < part.bottom(); ++y)
+                    for (int x = part.x; x < part.right(); ++x, p += flat ? 0 : bytes)
+                        image[y * screen.w + x] = color(p, rgb);
+            };
+            const bool rgbx = format.rgbx();
+            if (kind == Raw)
+                paint(r, take(size * 4), 4, rgbx);
+            else if (kind == Rre) {
+                CHECK(number(4) == 0);
+                paint(r, take(4), 4, rgbx, true);
+            } else if (kind == Zlib) {
+                auto* data = expand(streams[4], number(4), size * 4);
+                CHECK(plain.size() == size_t(size) * 4);
+                paint(r, data, 4, rgbx);
+            } else if (kind == Zrle) {
+                auto* data = expand(streams[5], number(4), size * 3 + (r.w / 64 + 1) * (r.h / 64 + 1));
+                auto* end = data + plain.size();
+                for (int y = r.y; y < r.bottom(); y += 64)
+                    for (int x = r.x; x < r.right(); x += 64) {
+                        Rect tile = intersect(r, {x, y, 64, 64});
+                        CHECK(data < end && *data <= 1);
+                        const bool flat = *data++ == 1;
+                        const int length = flat ? 3 : tile.w * tile.h * 3;
+                        CHECK(end - data >= length);
+                        paint(tile, data, 3, rgbx, flat);
+                        data += length;
+                    }
+                CHECK(data == end);
+            } else {
+                CHECK(kind == Tight);
+                const unsigned control = number(1);
+                if (control == 0x80) {
+                    paint(r, take(3), 3, true, true);
+                    continue;
+                }
+                CHECK(!(control & 0xcf));
+                if (size * 3 < 12) {
+                    paint(r, take(size * 3), 3, true);
+                    continue;
+                }
+                unsigned length = 0;
+                for (int shift = 0; shift < 21; shift += 7) {
+                    unsigned v = number(1);
+                    length |= (shift < 14 ? v & 127 : v) << shift;
+                    if (!(v & 128)) break;
+                }
+                auto* data = expand(streams[control >> 4], length, size * 3);
+                CHECK(plain.size() == size_t(size) * 3);
+                paint(r, data, 3, true);
+            }
+        }
+        CHECK(pos == wire.size());
+    }
+};
+
+void testStreams() {
+    const Rect screen{0, 0, 1100, 700};
+    std::mt19937 random(7);
+    auto upTo = [&](int n) { return int(random() % n); };
+    Composer source(selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"}), 1);
+    std::vector<Pixel> pixels(screen.w * screen.h), expected(pixels.size());
+    source.blit(screen, pixels.data(), screen.w * 4);
+    auto frame = source.publish();
+    std::unique_ptr<Encoder> encoder;
+    std::unique_ptr<Viewer> viewer;
+    Damage damage;
+    for (int step = 0; step < 144; ++step) {
+        const bool connect = step % 12 == 0;
+        if (connect) {
+            encoder = std::make_unique<Encoder>();
+            viewer = std::make_unique<Viewer>(screen);
+            damage = {};
+            // Start on noise or a flat color. Neither needs Zlib, so a later
+            // rectangle has to supply the header of a canvas viewer's stream.
+            const Pixel base = random();
+            for (int j = 0; j < screen.w * screen.h * 2 / 3; ++j)
+                pixels[j] = step % 24 ? base : Pixel(random());
+            source.blit({0, 0, screen.w, screen.h * 2 / 3}, pixels.data(), screen.w * 4);
+        }
+        // Alternate a few large windows with many scattered changes.
+        const bool scattered = !connect && upTo(3) == 0;
+        for (int i = connect ? 0 : scattered ? 150 : 1 + upTo(3); i--;) {
+            int w = 1 + upTo(scattered ? 90 : screen.w), h = 1 + upTo(scattered ? 90 : screen.h);
+            Rect r{upTo(screen.w - w + 1), upTo(screen.h - h + 1), w, h};
+            const int content = upTo(4);
+            const Pixel base = random() & 0x7f7f7f;
+            for (int j = 0; j < w * h; ++j) {
+                Pixel p = base; // Flat, text-like, grain or uniform noise.
+                if (content == 1 && (j % 7 == 0 || j / w % 5 == 0)) p = base ^ 0x404040;
+                if (content == 2) p += random() & 0x1f1f1f;
+                if (content == 3) p = random();
+                pixels[j] = p;
+            }
+            source.blit(r, pixels.data(), w * 4);
+        }
+        if (auto next = source.publish()) frame = std::move(next);
+        Format format;
+        UpdateExtras extras;
+        int encoding = std::array{Raw, Tight, Zlib, Zrle, Zrle, Zrle}[upTo(6)];
+        if (connect) encoding = Zrle;
+        if (connect || upTo(2)) {
+            format.rs = 0;
+            format.bs = 16;
+            extras.zlib = connect || upTo(4) != 0;
+            extras.rre = upTo(2) != 0;
+        }
+        viewer->wire.clear();
+        encoder->update(
+            *frame, damage.take(*frame, screen, upTo(4) == 0, false), encoding, format, true, false, false,
+            [&](View packet) { viewer->wire.insert(viewer->wire.end(), packet.begin(), packet.end()); },
+            extras);
+        viewer->apply(format);
+        frame->read(screen, expected.data(), false);
+        for (auto& p : expected)
+            p &= 0xffffff;
+        CHECK(viewer->image == expected);
+    }
+}
+
 int main() {
+    testStreams();
     using namespace std::chrono_literals;
     auto start = std::chrono::steady_clock::time_point{};
     for (int fps : {30, 60, 90, 120, 144}) {

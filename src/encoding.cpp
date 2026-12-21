@@ -51,36 +51,43 @@ bool supported(int e) {
 Deflater::~Deflater() {
     if (stream.state) deflateEnd(&stream);
 }
-View Deflater::compress(View in, Bytes& out, int desired, int parallelStream) {
+View Deflater::compress(View in, Bytes& out, Method method, bool wrapped) {
+    const int desired = method == Method::Store ? 0 : 2;
+    const int matching = method == Method::Entropy ? Z_HUFFMAN_ONLY : Z_DEFAULT_STRATEGY;
     if (!stream.state) {
-        // Zlib has one decoder per viewer. The sender always encodes the
-        // first batch and owns the only wrapper. Other workers contribute
-        // byte-aligned DEFLATE blocks to that same stream.
-        int window = parallelStream > 0 ? -MAX_WBITS : MAX_WBITS;
-        if (deflateInit2(&stream, desired, Z_DEFLATED, window, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        if (deflateInit2(&stream, desired, Z_DEFLATED, wrapped ? MAX_WBITS : -MAX_WBITS, 8, matching) != Z_OK)
             throw std::runtime_error("deflateInit2");
-        level = desired;
+        current = method;
     }
     auto bound = deflateBound(&stream, static_cast<uLong>(in.size())) + 32;
     if (out.size() < bound) out.resize(bound);
     stream.next_out = out.data();
     stream.avail_out = uInt(out.size());
-    // Every previous rectangle ended with a flush. Switch levels
+    // Every previous rectangle ended with a flush. Switch methods
     // before setting the next input so the decoder keeps its history.
-    if (level != desired) {
+    if (current != method) {
         stream.next_in = nullptr;
-        if (deflateParams(&stream, desired, Z_DEFAULT_STRATEGY) != Z_OK)
-            throw std::runtime_error("deflateParams");
-        level = desired;
+        if (deflateParams(&stream, desired, matching) != Z_OK) throw std::runtime_error("deflateParams");
+        current = method;
     }
     stream.next_in = const_cast<Byte*>(in.data());
     stream.avail_in = uInt(in.size());
-    // Parallel output cannot refer back to a worker's private history.
-    // Full flush also lets the sender safely resume sequential compression.
-    int flush = parallelStream >= 0 ? Z_FULL_FLUSH : Z_SYNC_FLUSH;
-    if (deflate(&stream, flush) != Z_OK || stream.avail_in || !stream.avail_out)
+    if (deflate(&stream, Z_SYNC_FLUSH) != Z_OK || stream.avail_in || !stream.avail_out)
         throw std::runtime_error("deflate");
+    history = true;
     return View(out).first(out.size() - stream.avail_out);
+}
+void Deflater::forget() {
+    if (!history) return;
+    // The previous flush ended on a byte boundary. A full flush now adds
+    // only an empty block, which the viewer never needs to see.
+    Byte unused[64];
+    stream.next_in = nullptr;
+    stream.avail_in = 0;
+    stream.next_out = unused;
+    stream.avail_out = sizeof(unused);
+    if (deflate(&stream, Z_FULL_FLUSH) != Z_OK || !stream.avail_out) throw std::runtime_error("deflate");
+    history = false;
 }
 
 namespace {
@@ -198,8 +205,8 @@ bool solid(const Pixel* src, int w, int h, int pitch) {
 // A detailed photo can cost several milliseconds to compress without
 // saving bytes. Try excerpts from paired scanlines before spending that
 // time. Flat UI and text usually reject the fast path on the first row.
-bool incompressible(const Pixel* src, Rect r) {
-    if (r.w < 128 || r.h < 16 || r.w * r.h < 16384) return false;
+Method sampleMethod(const Pixel* src, Rect r) {
+    if (r.w < 128 || r.h < 16 || r.w * r.h < 16384) return Method::Match;
     constexpr int pairs = 8, span = 128;
     Byte sample[pairs * 2 * span * 3];
     for (int i = 0; i < pairs; ++i) {
@@ -208,7 +215,7 @@ bool incompressible(const Pixel* src, Rect r) {
         auto* line = src + y * r.w + x;
         if (!std::memcmp(line, line + r.w, 8 * sizeof(Pixel)) ||
             !std::memcmp(line, line + 1, 7 * sizeof(Pixel)))
-            return false;
+            return Method::Match;
         for (int j = 0; j < 2; ++j) {
             auto* p = sample + (i * 2 + j) * span * 3;
             for (int k = 0; k < span; ++k) {
@@ -219,9 +226,16 @@ bool incompressible(const Pixel* src, Rect r) {
             }
         }
     }
-    Byte trial[sizeof(sample) + 128];
-    uLongf length = sizeof(trial);
-    return compress2(trial, &length, sample, sizeof(sample), 2) == Z_OK && length >= sizeof(sample);
+    Deflater matched, entropy;
+    Bytes trial;
+    auto size = matched.compress(sample, trial, Method::Match).size();
+    if (size >= sizeof(sample)) return Method::Store;
+    // Grainy photos and video seldom repeat. Searching them for matches
+    // takes most of the time while variable-length codes save the bytes.
+    if (size < sizeof(sample) / 2) return Method::Match;
+    return entropy.compress(sample, trial, Method::Entropy).size() <= size + sizeof(sample) / 100
+               ? Method::Entropy
+               : Method::Match;
 }
 
 // For large updates, separate detailed panels from flat UI. A quick
@@ -296,14 +310,19 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
     const auto* src = pixels.data();
     // RGBX viewers can inflate Zlib directly into display order. Skip
     // compression and tile decoding for tiny changes and noisy panels.
+    auto method = Method::Match;
     if (mode != Mode::Default) {
-        if (mode == Mode::RGBXWithFill && pixels.size() > 2 && solid(src, r.w, r.h, r.w)) {
+        // The first Zlib block on a connection carries the stream header.
+        // In a parallel batch it has to come from the sender's codec.
+        const bool header = stream == 0 && !zlibStream.stream.state;
+        if (!header && mode == Mode::RGBXWithFill && pixels.size() > 2 && solid(src, r.w, r.h, r.w)) {
             packet.rect(r, Rre);
             packet.u32(0); // Background only, no subrectangles.
             Writer(fmt, Rre).put(packet, src, 1);
             return;
         }
-        encoding = pixels.size() <= 16 || incompressible(src, r) ? Raw : Zlib;
+        method = sampleMethod(src, r);
+        encoding = !header && (pixels.size() <= 16 || method == Method::Store) ? Raw : Zlib;
     }
     packet.rect(r, encoding);
     Writer writer(fmt, encoding);
@@ -325,13 +344,16 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
             packet.append(data);
             return;
         }
-        const bool store = writer.rgb && incompressible(src, r);
-        compressed = tightStream.compress(data, packed, store ? 0 : 2);
+        if (writer.rgb) method = sampleMethod(src, r);
+        compressed = tightStream.compress(data, packed, method);
         compact(packet, unsigned(compressed.size()));
     } else {
+        if (mode == Mode::Default && encoding != Hextile && writer.bytes >= 3) method = sampleMethod(src, r);
+        // Padding still compresses when the color channels do not.
+        if (method == Method::Store && writer.bytes == 4) method = Method::Entropy;
         if (encoding == Zlib) {
             writer.put(data, src, r.w * r.h);
-            compressed = zlibStream.compress(data, packed, 2, stream);
+            compressed = zlibStream.compress(data, packed, method, stream <= 0);
         } else {
             const bool hex = encoding == Hextile;
             Packet& dst = hex ? packet : data;
@@ -350,7 +372,7 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
                     }
                 }
             if (hex) return;
-            compressed = zrleStream.compress(data, packed);
+            compressed = zrleStream.compress(data, packed, method, stream <= 0);
         }
         packet.u32(unsigned(compressed.size()));
     }
@@ -373,9 +395,11 @@ void Encoder::cursor(const Cursor& c, const Format& format) {
             if ((s.pixels[y * s.w + x] >> 24) >= 96) packet[off + y * pitch + x / 8] |= 128 >> (x % 8);
 }
 
-// Tight has four independent histories. Zlib shares one stream, with
-// independent blocks during parallel work. Worker zero borrows the sender's
-// codec so small synchronous updates can continue on the same connection.
+// Tight has four independent histories. Zlib and ZRLE each have a single
+// decoder per viewer. Workers contribute byte-aligned DEFLATE blocks to that
+// stream and forget their private history before starting another batch.
+// Worker zero borrows the sender's codec, which owns the only wrapper, so
+// small synchronous updates can continue on the same connection.
 // Only the sender touches "sending" while the workers own their codecs.
 struct Encoder::Worker {
     std::unique_ptr<Encoder> local;
@@ -386,6 +410,7 @@ struct Encoder::Worker {
     Format format;
     int encoding{};
     bool software{};
+    Mode mode{};
     std::exception_ptr error;
     std::thread thread;
     Worker(int stream, Encoder& parent)
@@ -396,8 +421,9 @@ struct Encoder::Worker {
                   if (!frame) return;
                   try {
                       error = nullptr;
+                      codec.forget();
                       for (Rect r : areas)
-                          codec.rectangle(*frame, r, encoding, format, software, Mode::Default, stream);
+                          codec.rectangle(*frame, r, encoding, format, software, mode, stream);
                   } catch (...) {
                       error = std::current_exception();
                   }
@@ -410,11 +436,15 @@ struct Encoder::Worker {
         thread.join();
     }
 };
+void Encoder::forget() {
+    zlibStream.forget();
+    zrleStream.forget();
+}
 Encoder::Encoder() = default;
 Encoder::~Encoder() = default;
 
 void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int encoding, const Format& fmt,
-                       bool software, const Send& send) {
+                       bool software, Mode mode, const Send& send) {
     if (workers.empty()) workers.resize(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
     // A moving window can leave hundreds of small, disjoint rectangles.
     // Batch them in wire order without including the pixels between them.
@@ -430,7 +460,9 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
         remaining = remaining.subspan(n);
         return batch;
     };
-    constexpr int batchPixels = 24576;
+    // Rectangles in a batch share their compression history. Larger batches
+    // offset the history lost where another worker takes over the stream.
+    const int batchPixels = encoding == Tight ? 24576 : 65536;
     auto first = take(4096);
     size_t submitted = 1, finished = 1;
     auto submit = [&] {
@@ -444,6 +476,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
         w.encoding = encoding;
         w.format = fmt;
         w.software = software;
+        w.mode = mode;
         w.areas = take(batchPixels);
         ++submitted;
         w.start.release();
@@ -453,7 +486,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
             submit();
         // Start sending promptly while the other streams start up.
         for (Rect r : first)
-            rectangle(f, r, encoding, fmt, software, Mode::Default, 0);
+            rectangle(f, r, encoding, fmt, software, mode, 0);
         sending.swap(packet);
         if (!remaining.empty()) submit();
         send(sending);
@@ -467,6 +500,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
             if (!remaining.empty()) submit();
             send(sending);
         }
+        forget();
     } catch (...) {
         // Finish outstanding reads before releasing the caller's frame.
         while (finished < submitted)
@@ -485,8 +519,12 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
     auto divide = [&](Rect r) {
         // Keep detailed windows from forcing compression work on the entire
         // desktop. Balance the strips so the last worker gets a fair share.
-        int width = adaptive ? 8192 : 2048, budget = 131072;
         int area = r.w * r.h;
+        // Zlib and ZRLE split large areas finely enough to keep every worker
+        // busy. A panel that fits in one strip stays whole, so a solid one
+        // still needs only a single fill.
+        const bool fine = (encoding == Zlib || encoding == Zrle) && area > 131072;
+        int width = adaptive ? 8192 : fine ? 1024 : 2048, budget = fine ? 65536 : 131072;
         if (encoding == Tight && (r.h >= 128 || area >= 65536)) {
             int strips = (r.w + 511) / 512;
             width = (r.w + strips - 1) / strips;
@@ -502,7 +540,7 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         }
     };
     for (Rect r : areas) {
-        if ((encoding == Tight || adaptive) && r.w * r.h > 262144 && r.w >= 256 && r.h >= 128)
+        if (encoding != Raw && encoding != Hextile && r.w * r.h > 262144 && r.w >= 256 && r.h >= 128)
             splitPanels(frame, r, divide);
         else
             divide(r);
@@ -542,18 +580,12 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         send(packet);
         packet.clear();
     }
-    if ((encoding == Tight || adaptive) && chunks.size() >= 2) {
-        int total = 0, largest = 0;
-        for (Rect r : chunks) {
+    if (encoding != Raw && encoding != Hextile && chunks.size() >= 2) {
+        int total = 0;
+        for (Rect r : chunks)
             total += r.w * r.h;
-            largest = std::max(largest, r.w * r.h);
-        }
-        if (encoding == Tight && total >= 49152)
-            return parallel(frame, chunks, Tight, fmt, !localCursor, send);
-        // Keep full desktop strips on the adaptive path. Only fragmented
-        // updates justify giving up Zlib's cross-rectangle compression.
-        if (adaptive && chunks.size() >= 8 && total >= 131072 && largest <= 65536)
-            return parallel(frame, chunks, Zlib, fmt, !localCursor, send);
+        if (total >= (encoding == Tight ? 49152 : 131072))
+            return parallel(frame, chunks, encoding, fmt, !localCursor, mode, send);
     }
     for (auto r : chunks) {
         rectangle(frame, r, encoding, fmt, !localCursor, mode);

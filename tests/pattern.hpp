@@ -16,6 +16,21 @@ inline std::vector<slate::Pixel> pattern(slate::Rect screen, bool wide) {
     return pixels;
 }
 
+// Smooth color with independent grain in each channel. Pixels rarely repeat,
+// so nearly all the savings come from variable-length codes.
+inline std::vector<slate::Pixel> photo(slate::Rect screen) {
+    std::vector<slate::Pixel> pixels(screen.w * screen.h);
+    std::mt19937 noise(42);
+    for (int y = 0; y < screen.h; ++y)
+        for (int x = 0; x < screen.w; ++x) {
+            unsigned grain = noise() & 0x0f0f0f;
+            unsigned r = 40 + x * 160 / screen.w, g = 40 + y * 160 / screen.h,
+                     b = 40 + (x + y) * 160 / (screen.w + screen.h);
+            pixels[y * screen.w + x] = (r << 16 | g << 8 | b) + grain;
+        }
+    return pixels;
+}
+
 // 128 disjoint changes inside a 1024 x 512 desktop. Short runs of color
 // keep the workload between flat UI and incompressible random noise.
 inline void patches(slate::Composer& source, unsigned seed) {
