@@ -12,6 +12,7 @@ namespace slate {
 namespace {
 constexpr wchar_t windowClass[] = L"SlateVNC.Main";
 constexpr UINT trayEvent = WM_APP + 10, pendingEvent = WM_APP + 11;
+constexpr UINT_PTR passwordTimer = 5;
 enum Action {
     Idle,
     AppUpdates,
@@ -28,6 +29,7 @@ enum Action {
     Address,
     Port,
     Pass,
+    RevealPassword,
     Addresses,
     ViewOnly,
     Clipboard,
@@ -148,6 +150,7 @@ struct App final : Events {
     int width = 1080, height = 724;
     bool night = false, startup = false, trayAdded = false, blink = false, locked = false, failed = false;
     bool changes = false, initialized = false, settingFields = false, hideWhenTrayReady = false;
+    bool passwordVisible = false;
     update::Dialog updates{server, locked, night};
     UINT taskbarCreated{};
     unsigned ticks{}, retries{};
@@ -170,7 +173,9 @@ struct App final : Events {
     void connected() override { capture.wake(); }
     void log(std::string text) override { queue(false, std::move(text)); }
     void paste(std::string text) override { queue(true, std::move(text)); }
-    void pointer(ClientId id, Byte b, int x, int y) override { input.pointer(id, b, x, y); }
+    bool pointer(ClientId id, Byte b, int x, int y, const Display& target) override {
+        return input.pointer(id, b, x, y, target);
+    }
     void key(ClientId id, bool down, std::uint32_t sym) override { input.key(id, down, sym); }
     void release(ClientId id) override { input.release(id); }
     void record(const Text& message) {
@@ -260,6 +265,7 @@ struct App final : Events {
         }
     }
     void hideToTray() {
+        maskPassword();
         // Verify the icon before taking away the taskbar button.
         notification();
         ShowWindow(hwnd, trayAdded ? SW_HIDE : SW_MINIMIZE);
@@ -267,6 +273,7 @@ struct App final : Events {
     }
     void updateStats() {
         auto now = server.stats();
+        if (now.viewers) maskPassword();
         if (stats.viewers != now.viewers) {
             stats = now;
             blink = stats.viewers != 0;
@@ -353,11 +360,47 @@ struct App final : Events {
     void activateLayout() {
         selected = selectDisplays(active, prefs.selected);
         if (running()) {
-            capture.configure(locked ? Layout{} : selected, prefs.acceleration, prefs.fps);
+            capture.configure(locked ? Layout{} : selected, prefs.acceleration, prefs.fps, passwordVisible);
             input.clear();
         }
         notification();
         redraw();
+    }
+    void maskPassword() {
+        if (!passwordVisible) return;
+        passwordVisible = false;
+        KillTimer(hwnd, passwordTimer);
+        ShowWindow(edits[2], SW_SHOWNA);
+        // A viewer may have authenticated while the preview was open.
+        // Repaint the masked field before allowing the first capture.
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (running()) {
+            GdiFlush();
+            DwmFlush();
+            activateLayout();
+        }
+    }
+    void togglePassword() {
+        if (passwordVisible) return maskPassword();
+        if (locked || (!GetWindowTextLengthW(edits[2]) && !prefs.settings.password.valid())) return;
+        if (server.stats().viewers || !SetTimer(hwnd, passwordTimer, 10000, nullptr)) return;
+        passwordVisible = true;
+        if (running()) activateLayout();
+        ShowWindow(edits[2], SW_HIDE);
+        redraw();
+    }
+    void drawPassword(Draw& g, Rect r) {
+        // Never put a saved secret in the editable text, selection or undo buffer.
+        wchar_t value[65]{};
+        int length = GetWindowTextW(edits[2], value, 65);
+        if (!length && prefs.settings.password.valid())
+            for (auto c : prefs.settings.password.value)
+                value[length++] = wchar_t(c);
+        RECT area{px(r.x + 10), px(r.y), px(r.right() - 35), px(r.bottom())};
+        SelectObject(g.dc, fonts.font[Mono]);
+        SetTextColor(g.dc, g.t.text);
+        DrawTextW(g.dc, value, length, &area, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SecureZeroMemory(value, sizeof(value));
     }
     void scan(bool force) {
 #ifdef SLATE_UI_TEST
@@ -463,6 +506,7 @@ struct App final : Events {
     }
 
     void start(bool resume = false) {
+        maskPassword();
 #ifdef SLATE_UI_TEST
         (void)resume;
         return;
@@ -605,6 +649,7 @@ struct App final : Events {
     }
 
     void action(int id) {
+        if (id != RevealPassword) maskPassword();
         if (id >= Share && id < Share + int(active.size())) {
             const auto& d = active[id - Share];
             if (d.id.empty()) return;
@@ -625,6 +670,9 @@ struct App final : Events {
             return;
         }
         switch (id) {
+        case RevealPassword:
+            togglePassword();
+            break;
         case MinButton:
             ShowWindow(hwnd, SW_MINIMIZE);
             break;
@@ -891,9 +939,14 @@ struct App final : Events {
         g.box({20, y, mid - 27, 154}, 10, t.base, t.line);
         g.box({mid + 7, y, w - mid - 27, 154}, 10, t.base, t.line);
         g.label({37, y + 9, 159, 28}, L"Connection", Strong, t.text);
+        bool onEye = hot == RevealPassword || (focus == RevealPassword && GetFocus() == hwnd);
         g.label({mid - 238, y + 9, 214, 28},
-                serverEnabled() ? L"Stop the server to edit" : L"VNC authentication", Small, t.muted,
-                DT_RIGHT);
+                passwordVisible          ? L"Password hides after 10 seconds"
+                : onEye && stats.viewers ? L"Disconnect viewers to reveal"
+                : onEye                  ? L"Show password"
+                : serverEnabled()        ? L"Stop the server to edit"
+                                         : L"VNC authentication",
+                Small, t.muted, DT_RIGHT);
         int portX = mid - 275, passX = mid - 185;
         auto edit = [&](int index, int x, int width, const Text& title) {
             HWND e = edits[index];
@@ -901,7 +954,7 @@ struct App final : Events {
             g.label({x, y + 44, width, 20}, title, Small, t.subtle);
             Rect r{x, y + 69, width, 33};
             g.box(r, 7, t.base, focused ? t.focus : t.edge);
-            int textWidth = width - (index ? 19 : 45);
+            int textWidth = width - (index == 1 ? 19 : 45);
             int top = px(r.y + 8), left = px(x + 10), eh = px(19);
             RECT current{};
             GetWindowRect(e, &current);
@@ -913,11 +966,18 @@ struct App final : Events {
             if (index == 0)
                 button(Addresses, {x + width - 32, r.y + 2, 29, 29}, Chevron, L"", false, false,
                        !serverEnabled());
+            if (index == 2) {
+                if (passwordVisible) drawPassword(g, r);
+                button(RevealPassword, {r.right() - 32, r.y + 2, 29, 29}, passwordVisible ? Hide : Eye, L"",
+                       false, false, !locked && (prefs.settings.password.valid() || GetWindowTextLengthW(e)));
+            }
         };
         edit(0, 37, portX - 47, L"Bind address");
         edit(1, portX, 80, L"Port");
         edit(2, passX, 161,
-             prefs.settings.password.valid() ? L"Password  ·  saved" : L"Password  ·  8 characters");
+             !prefs.settings.password.valid() ? L"Password  ·  8 characters"
+             : GetWindowTextLengthW(edits[2]) ? L"Password  ·  new"
+                                              : L"Password  ·  saved");
         g.icon(Lock, 37, y + 119, 15, t.muted);
         g.label({59, y + 111, mid - 87, 31}, L"Unencrypted session. Use a private network or secure tunnel.",
                 Small, t.subtle);
@@ -1014,6 +1074,7 @@ struct App final : Events {
         return Idle;
     }
     void tab(bool previous) {
+        maskPassword();
         std::vector<int> order;
         for (auto& h : hits)
             if (h.id < MinButton || h.id > CloseButton) order.push_back(h.id);
@@ -1072,7 +1133,11 @@ struct App final : Events {
                          rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) maskPassword();
+            break;
         case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) maskPassword();
             if (wp != SIZE_MINIMIZED) hideWhenTrayReady = false;
             if (initialized) redraw();
             return 0;
@@ -1087,6 +1152,7 @@ struct App final : Events {
             SetBkColor((HDC)wp, palette().base);
             return (LRESULT)fieldBrush;
         case WM_COMMAND:
+            if (HIWORD(wp) == EN_SETFOCUS) maskPassword();
             if (HIWORD(wp) == EN_CHANGE && initialized && !settingFields) changed();
             if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) redraw();
             break;
@@ -1108,6 +1174,7 @@ struct App final : Events {
             SetFocus(hwnd);
             focus = 0;
             pressed = at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (pressed != RevealPassword) maskPassword();
             if (pressed) SetCapture(hwnd);
             redraw();
             return 0;
@@ -1137,6 +1204,7 @@ struct App final : Events {
         case WM_DISPLAYCHANGE:
         case WM_DEVICECHANGE:
             if (initialized) {
+                maskPassword();
                 if (running()) {
                     capture.pause();
                     input.clear();
@@ -1147,6 +1215,7 @@ struct App final : Events {
         case WM_WTSSESSION_CHANGE:
             if (wp == WTS_SESSION_LOCK || wp == WTS_CONSOLE_DISCONNECT || wp == WTS_REMOTE_DISCONNECT) {
                 locked = true;
+                maskPassword();
                 activateLayout();
             } else if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT || wp == WTS_REMOTE_CONNECT) {
                 locked = false;
@@ -1155,6 +1224,7 @@ struct App final : Events {
             }
             return 0;
         case WM_TIMER:
+            if (wp == passwordTimer) maskPassword();
             if (wp == 1 && initialized) {
                 tick();
                 updates.poll();

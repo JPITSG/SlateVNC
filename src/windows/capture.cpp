@@ -337,12 +337,14 @@ void Capture::pause() {
     worker.request_stop();
     server.layout({}, ++epoch, true);
 }
-void Capture::configure(const Layout& l, bool hardware, int fps) {
+void Capture::configure(const Layout& l, bool hardware, int fps, bool hold) {
     worker.request_stop();
     server.layout(l, ++epoch);
     if (worker.joinable()) worker.join();
     accelerated = -1;
-    if (server.running() && l.valid()) {
+    // Keep the listener and negotiated geometry available during a local
+    // password preview, but never start a pixel source until it is hidden.
+    if (!hold && server.running() && l.valid()) {
         worker = std::jthread([this, l, hardware, fps, id = epoch](std::stop_token stop) {
             try {
                 loop(stop, l, id, hardware, fps);

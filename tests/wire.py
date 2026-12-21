@@ -232,6 +232,36 @@ def test_setup_delivery():
             assert read(s, 1) == b"\x05"
 
 
+def test_pointer_boundaries():
+    def pointer(x, y, buttons=0):
+        return pack(">BBHH", 5, buttons, x, y)
+
+    def barrier():
+        # A clipboard marker follows all earlier input on the reader thread.
+        sock.sendall(pack(">BxxxI", 6, 4) + b"done")
+        assert events.readline().strip() == "paste done"
+
+    with fixture() as (port, signal, events), connect(port) as sock:
+        sock.sendall(request())
+        assert header(sock) == (0, 0, 131, 75, 0)
+        read(sock, 131*75*4)
+        signal("split")
+        sock.sendall(pointer(0, 0))  # Still looking at the old layout.
+        barrier()
+        sock.sendall(request())
+        assert header(sock) == (0, 0, 131, 75, 0)
+        read(sock, 131*75*4)
+        sock.sendall(pointer(50, 25) + pointer(80, 74, 8) + pointer(81, 14, 4) +
+                     pointer(131, 15) + pointer(0, 75) + pointer(65535, 65535))
+        barrier()
+        sock.sendall(pointer(49, 74, 1) + pointer(70, 50, 1) + pointer(81, 15, 1) +
+                     pointer(130, 74) + pointer(130, 74, 1) + pointer(0, 0))
+        for expected in ("mouse 1 -1 94", "mouse 0 31 35", "mouse 0 80 94",
+                         "mouse 1 80 94", "mouse 0 -50 20"):
+            assert events.readline().strip() == expected
+        barrier()
+
+
 def test_handoff():
     with fixture("view-only") as (port, signal, _), connect(port) as s:
         streams = decoder(7)
@@ -673,6 +703,7 @@ if __name__ == "__main__":
     test_probe()
     test_probe_writes()
     test_setup_delivery()
+    test_pointer_boundaries()
     test_startup()
     test_handoff()
     test_initial_strips()

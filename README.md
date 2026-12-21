@@ -26,11 +26,13 @@ Slate VNC remembers whether the server was on or off. **Exit** closes the app an
 
 Upgrading from 1.0.17 or earlier? Those versions saved your profile without the server state. Click **Start server** once to enable automatic resumption. Leave the password field empty to reuse your saved password.
 
+Click the eye in **Password · saved** to check your password. Click it again to hide it. The preview closes after 10 seconds or when you leave the window. If you type a replacement, the eye shows the new entry. Disconnect viewers before revealing a password.
+
 ## While sharing
 
 | Task | What to do |
 | --- | --- |
-| Change the shared area | Click **Share** or **Hide** while connected. Gaps between shared monitors appear black. Some viewers need to reconnect after a resize. |
+| Change the shared area | Click **Share** or **Hide** while connected. Gaps between shared monitors appear black. Remote pointer input is limited to shared screens. Some viewers need to reconnect after a resize. |
 | Check connections | Look at the viewer count and **Activity** log. The tray icon flashes red while a viewer is connected. |
 | Disconnect viewers | Click **Disconnect all** to leave the server listening, or **Stop server** to stop accepting connections. |
 | Run in the background | Click **X** or press **Esc** to minimize to the system tray. Viewers stay connected. Click the tray icon to reopen the window, or right-click it and choose **Exit** to quit. |

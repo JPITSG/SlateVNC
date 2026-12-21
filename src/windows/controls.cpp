@@ -138,6 +138,11 @@ void Draw::icon(Icon i, int x, int y, int size, Color c) {
         lines({{12, 3}, {12, 15}});
         lines({{7, 10}, {12, 15}, {17, 10}});
         break;
+    case Eye:
+        g.DrawBezier(&p, 2, 12, 7, 3, 17, 3, 22, 12);
+        g.DrawBezier(&p, 2, 12, 7, 21, 17, 21, 22, 12);
+        ellipse(9, 9, 6);
+        break;
     case Hide:
         lines({{3, 3}, {21, 21}});
         g.DrawBezier(&p, 3, 11, 6, 5, 11, 3, 17, 7);

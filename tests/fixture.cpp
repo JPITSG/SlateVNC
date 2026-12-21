@@ -21,8 +21,10 @@ struct Observer : Events {
     void key(ClientId, bool down, std::uint32_t sym) override {
         print("key " + std::to_string(down) + " " + std::to_string(sym));
     }
-    void pointer(ClientId, Byte buttons, int x, int y) override {
+    bool pointer(ClientId, Byte buttons, int x, int y, const Display& target) override {
+        if (!target.bounds.contains(x, y)) throw std::logic_error("Pointer outside target");
         print("mouse " + std::to_string(buttons) + " " + std::to_string(x) + " " + std::to_string(y));
+        return true;
     }
     void paste(std::string s) override { print("paste " + s); }
 };
@@ -63,6 +65,17 @@ int main(int argc, char** argv) {
     for (std::string cmd; std::getline(std::cin, cmd);) {
         if (cmd == "quit") break;
         if (cmd == "resize") create(90, 65);
+        if (cmd == "split") {
+            // Same outer bounds as the initial desktop. The middle monitor
+            // and the space above the shorter right monitor are private.
+            Layout layout = selectDisplays({{L"a", L"Left", L"1", {-50, 20, 50, 75}, true},
+                                            {L"b", L"Middle", L"2", {0, 20, 31, 75}},
+                                            {L"c", L"Right", L"3", {31, 35, 50, 60}}},
+                                           {L"a", L"c"});
+            server.layout(layout, ++epoch);
+            image = std::make_unique<Composer>(layout, epoch);
+            server.publish(image->publish());
+        }
         if (cmd == "large") create(3840, 2160);
         if (cmd == "wide") create(3840, 1200, true);
         if (cmd == "grid") create(1024, 512);

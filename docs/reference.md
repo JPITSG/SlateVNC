@@ -4,7 +4,8 @@
 
 ## Displays and privacy
 
-- The shared view spans the selected monitors in Windows desktop coordinates. Only selected outputs are captured. Holes, including a private display between two shared ones, stay black. Remote pointer events in a hole are rejected.
+- The shared view spans the selected monitors in Windows desktop coordinates. Only selected outputs are captured. Holes, including a private display between two shared ones, stay black. Slate VNC rejects remote moves, clicks and scrolling in these areas. If a drag enters a gap, release the button before starting another drag.
+- Before moving the Windows pointer, Slate VNC checks the target monitor and the current Windows cursor limits. A viewer can draw its own pointer over a black gap, but those coordinates cannot move the host pointer. The person at the PC can still use the local mouse on private displays.
 - Selection follows Windows monitor interface IDs. Moving a cable to another port, installing a driver or changing a mirror group can change an ID. Check the selection after changing hardware. An unrecognized monitor stays private. A mirrored desktop represents one view.
 - A disconnected selection is remembered until it returns or you click **Forget unavailable**. When the last selected screen disappears, the server disconnects viewers and suspends access. Reconnect after a selected screen returns. A client without a resize extension needs to reconnect when the view changes size.
 - Changing the display list while the server is running applies and saves it immediately. While stopped, start the server to save changes. Use F5 to rescan. The wheel scrolls long display lists and the activity log.
@@ -13,6 +14,10 @@
 - The server disconnects viewers on session lock or loss of the interactive desktop. It cannot operate at the sign-in screen or through a secure UAC prompt. Windows may block input to elevated processes under [User Interface Privilege Isolation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput).
 
 ## Tray and storage
+
+Use the eye inside **Password · saved** to preview the saved password without changing it. The preview works while stopped or listening with no viewers. The field stays empty for reuse of the saved password. If you type a replacement, the eye shows that entry and **Start server** saves it on success. Clear the entry to check the saved value again.
+
+Click the eye again to hide the password. It also hides after 10 seconds, on focus loss, when the window is hidden or minimized, and on session lock. If a viewer connects during a preview, Slate VNC hides the password before starting capture. The preview is unavailable while a viewer is connected.
 
 Slate VNC launches in the system tray. Click the icon or run the executable again to open the window. Click **X**, press **Esc** or use **Alt+F4** to hide the window in the tray. The server keeps its current state and viewers stay connected. The **–** button minimizes to the taskbar.
 

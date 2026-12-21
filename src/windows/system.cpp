@@ -404,13 +404,30 @@ void Input::key(ClientId id, bool down, std::uint32_t sym) {
     held[sym] = vk;
     injectKey(vk, true, sym == 0xff8d);
 }
-void Input::pointer(ClientId id, Byte buttons, int x, int y) {
+bool Input::pointer(ClientId id, Byte buttons, int x, int y, const Display& target) {
     std::lock_guard lock(guard);
+    // Check the live Windows target too. Another application can constrain
+    // SetCursorPos to a different display, even for an in-bounds request.
+    POINT point{x, y};
+    RECT clip{};
+    if (!target.bounds.contains(x, y) || !GetClipCursor(&clip) || !PtInRect(&clip, point)) return false;
+    HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info) || target.device != info.szDevice) return false;
+    auto r = info.rcMonitor;
+    if (r.left != target.bounds.x || r.top != target.bounds.y || r.right != target.bounds.right() ||
+        r.bottom != target.bounds.bottom() || bool(info.dwFlags & MONITORINFOF_PRIMARY) != target.primary)
+        return false;
+    if (!SetCursorPos(x, y)) return false;
     auto& old = clients[id].buttons;
-    if (SetCursorPos(x, y)) {
+    if (old != buttons) {
+        POINT actual{};
+        if (!GetCursorPos(&actual) || actual.x != x || actual.y != y) return false;
         buttonsChanged(old, buttons);
         old = buttons;
     }
+    return true;
 }
 void Input::release(ClientId id) {
     std::lock_guard lock(guard);

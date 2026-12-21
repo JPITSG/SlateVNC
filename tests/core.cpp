@@ -62,6 +62,8 @@ int main() {
     auto l = selectDisplays({a, b, c}, {L"a", L"c"});
     CHECK((l.bounds == Rect{-100, -20, 240, 160}));
     CHECK(l.allows(-100, -20) && !l.allows(1, 1) && l.allows(139, 139) && !l.allows(140, 140));
+    CHECK(l.displayAt(-1, 79) == &l.displays[0] && l.displayAt(50, 20) == &l.displays[1]);
+    CHECK(!l.displayAt(0, 79) && !l.displayAt(49, 20) && !l.displayAt(50, 19));
     CHECK(!selectDisplays({b}, {L"a", L"c"}).valid());
     CHECK(!selectDisplays({a, a}, {L"a"}).valid());
     CHECK(selectDisplays({c, b}, {L"c"}).bounds == c.bounds);
@@ -191,6 +193,15 @@ int main() {
     canvas.blit(l.local(c.bounds), padded.data(), 96 * 4);
     auto first = canvas.publish();
     CHECK(first && !canvas.publish());
+    {
+        Frame edge = *first;
+        edge.cursor = {
+            99, 50,
+            std::make_shared<CursorShape>(CursorShape{3, 1, 0, 0, {0xffffffff, 0xffffffff, 0xffffffff}})};
+        Pixel row[3]{};
+        edge.read({99, 50, 3, 1}, row, true);
+        CHECK(row[0] == 0xffffff && !row[1] && !row[2]);
+    }
     std::vector<Pixel> reference(l.bounds.w * l.bounds.h);
     first->read(l.screen(), reference.data(), false);
     for (int y = 0; y < l.bounds.h; ++y)

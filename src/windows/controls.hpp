@@ -41,6 +41,7 @@ enum Icon {
     Info,
     Sliders,
     Arrow,
+    Eye,
     Hide,
     Download
 };

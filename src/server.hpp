@@ -22,7 +22,7 @@ struct Events {
     virtual void connected() {}
     virtual void log(std::string) {}
     virtual void key(ClientId, bool, std::uint32_t) {}
-    virtual void pointer(ClientId, Byte, int, int) {}
+    virtual bool pointer(ClientId, Byte, int, int, const Display&) { return false; }
     virtual void release(ClientId) {}
     virtual void paste(std::string) {}
 };

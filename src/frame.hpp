@@ -32,7 +32,8 @@ struct Layout {
     Rect bounds; // physical Windows coordinates, possibly negative
     std::vector<Display> displays;
     bool valid() const;
-    bool allows(int desktopX, int desktopY) const;
+    const Display* displayAt(int desktopX, int desktopY) const;
+    bool allows(int x, int y) const { return displayAt(x, y) != nullptr; }
     bool sameSources(const Layout&) const;
     Rect local(Rect r) const {
         r.x -= bounds.x;

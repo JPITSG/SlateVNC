@@ -204,6 +204,7 @@ struct Server::Impl {
         std::string name;
         std::atomic<bool> cancel{};
         std::atomic<std::uint64_t> shown{};
+        Byte blockedButtons{};
         std::deque<Command> queue;
         Peer(Socket s, ClientId id, const char* host) : socket(s), id(id), name(host) {}
         void end() {
@@ -537,10 +538,15 @@ struct Server::Impl {
                 std::lock_guard guard(state);
                 x += layout.bounds.x;
                 y += layout.bounds.y;
-                if (peer.shown == epoch && layout.allows(x, y))
-                    events.pointer(peer.id, buttons, x, y);
-                else
+                auto* target = peer.shown == epoch && layout.valid() ? layout.displayAt(x, y) : nullptr;
+                peer.blockedButtons &= buttons;
+                if (!target ||
+                    !events.pointer(peer.id, Byte(buttons & ~peer.blockedButtons), x, y, *target)) {
+                    // End a drag at the boundary. Holding a button through
+                    // a private area must not start a new click on re-entry.
+                    peer.blockedButtons = buttons;
                     events.release(peer.id);
+                }
             }
             return;
         }

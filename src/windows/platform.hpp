@@ -33,7 +33,7 @@ class Input {
     std::map<ClientId, State> clients;
 
   public:
-    void pointer(ClientId, Byte, int, int);
+    bool pointer(ClientId, Byte, int, int, const Display&);
     void key(ClientId, bool, std::uint32_t);
     void release(ClientId);
     void clear();
@@ -53,6 +53,6 @@ class Capture {
     ~Capture();
     void wake();
     void pause();
-    void configure(const Layout&, bool hardware, int fps);
+    void configure(const Layout&, bool hardware, int fps, bool hold = false);
 };
 } // namespace slate

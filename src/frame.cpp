@@ -20,8 +20,10 @@ bool Layout::valid() const {
     return !displays.empty() && !bounds.empty() && bounds.w <= 65535 && bounds.h <= 65535 &&
            std::int64_t(bounds.w) * bounds.h <= 40000000;
 }
-bool Layout::allows(int x, int y) const {
-    return std::any_of(displays.begin(), displays.end(), [&](auto& d) { return d.bounds.contains(x, y); });
+const Display* Layout::displayAt(int x, int y) const {
+    for (const auto& d : displays)
+        if (d.bounds.contains(x, y)) return &d;
+    return nullptr;
 }
 bool Layout::sameSources(const Layout& other) const {
     // Friendly monitor names are UI labels. Match every physical target
@@ -65,7 +67,10 @@ void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
         for (int x = clip.x; x < clip.right(); ++x) {
             Pixel p = cursor.shape->pixels[(y - c.y) * c.w + x - c.x];
             unsigned a = p >> 24;
-            if (!a) continue;
+            // The hotspot may be shared while the arrow extends into a gap.
+            if (!a ||
+                (layout.displays.size() > 1 && !layout.allows(x + layout.bounds.x, y + layout.bounds.y)))
+                continue;
             Pixel& bg = out[(y - r.y) * r.w + x - r.x];
             Pixel mixed = 0;
             for (int shift : {0, 8, 16})
