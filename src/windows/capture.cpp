@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <mmsystem.h>
 #include <chrono>
+#include <future>
 #include <stdexcept>
 #include <system_error>
 
@@ -138,10 +139,10 @@ struct Duplication final : Source {
                 ComPtr<IDXGIOutput1> output1;
                 if (FAILED(output.As(&output1))) return false;
                 auto& cached = adapters.devices[ai];
-                if (!cached && FAILED(D3D11CreateDevice(
-                                   adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
-                                   nullptr, 0, D3D11_SDK_VERSION, cached.GetAddressOf(), nullptr, nullptr)))
+                if (!cached &&
+                    FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                             cached.GetAddressOf(), nullptr, nullptr)))
                     return false;
                 device = cached;
                 device->GetImmediateContext(context.GetAddressOf());
@@ -169,8 +170,8 @@ struct Duplication final : Source {
         return !regions.empty() && regions.size() <= 192;
     }
 
-    void prepare() { valid = queueCopies(); }
-    bool queueCopies() {
+    void prepare(UINT timeout) { valid = queueCopies(timeout); }
+    bool queueCopies(UINT timeout) {
         regions.clear();
         if (acquired) {
             acquired = false;
@@ -178,7 +179,7 @@ struct Duplication final : Source {
         }
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
-        HRESULT hr = duplicator->AcquireNextFrame(0, &info, resource.GetAddressOf());
+        HRESULT hr = duplicator->AcquireNextFrame(timeout, &info, resource.GetAddressOf());
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return true;
         if (FAILED(hr)) return false;
         acquired = true;
@@ -241,9 +242,9 @@ struct Output {
     }
 };
 
-// Only the first frame uses a helper. Each output has its own DC and
-// bitmap. Flush before handing them over and join before composing tiles.
-void firstRead(std::vector<Output>& outputs) {
+// Read two GDI displays at a time during startup. Each has its own DC
+// and bitmap. Flush before handing them over and join before composition.
+void startupRead(std::vector<Output>& outputs) {
     auto read = [&](size_t i, size_t step) {
         for (; i < outputs.size(); i += step)
             if (outputs[i].gdi) outputs[i].gdi->prepare();
@@ -373,6 +374,8 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 budget -= pixels;
             }
         }
+        if (stop.stop_requested()) return;
+        Composer canvas(l, id, server.stats().viewers ? 0 : budget * sizeof(Pixel));
         {
             std::unique_lock lock(idle);
             if (!arrival.wait(lock, stop, [&] { return server.stats().viewers > 0; })) return;
@@ -384,23 +387,41 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             continue;
         }
         CaptureTimer timer;
-        Composer canvas(l, id);
         Pointer pointer;
         for (auto& output : outputs)
             output.openGdi(l);
         Cadence cadence(fps, Clock::now());
+        UINT acquireWait = 0;
         Clock::time_point gpuDeadline{};
-        bool failed = false, first = true, validate = true;
+        using Sources = std::vector<std::unique_ptr<Duplication>>;
+        std::future<Sources> starting;
+        bool failed = false, first = true, validate = true, ready = true;
         while (!stop.stop_requested() && server.stats().viewers) {
             if (!interactive()) {
                 failed = true;
                 break;
             }
-            if (first) firstRead(outputs);
+            // Keep GDI live during device creation. Only a missing display
+            // needs to wait for setup. get() transfers exclusive ownership
+            // of the devices and contexts before any acquisition or copy.
+            if (starting.valid() && (!ready || starting.wait_for(0ms) != std::future_status::timeout)) {
+                auto sources = starting.get();
+                if (!current()) {
+                    failed = true;
+                    break;
+                }
+                for (size_t i = 0; i < outputs.size(); ++i)
+                    outputs[i].gpu = std::move(sources[i]);
+                gpuDeadline = Clock::now() + 800ms;
+                validate = true;
+            }
+            bool startup = first || starting.valid();
+            if (startup) startupRead(outputs);
             // Issue all GPU copies before the first blocking staging map.
             for (auto& output : outputs)
-                if (output.gpu) output.gpu->prepare();
-            bool ready = true;
+                if (output.gpu) output.gpu->prepare(acquireWait);
+            if (acquireWait) cadence = Cadence(fps, Clock::now());
+            ready = true;
             int gpu = 0;
             for (auto& output : outputs) {
                 auto& dxgi = output.gpu;
@@ -424,20 +445,20 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                         continue;
                     }
                 }
-                if (!first && output.gdi) output.gdi->prepare();
+                if (!startup && output.gdi) output.gdi->prepare();
                 if (!output.gdi || !output.gdi->grab(canvas)) {
                     output.gdi.reset();
                     ready = false;
                     // If GDI is unavailable, wait for DXGI as before. Never
                     // publish an incomplete desktop.
-                    if (!dxgi && !(first && hardware)) {
+                    if (!dxgi && !(startup && hardware)) {
                         failed = true;
                         break;
                     }
                 }
             }
             if (failed || stop.stop_requested()) break;
-            if (validate && !current()) {
+            if ((validate || startup) && !current()) {
                 failed = true;
                 break;
             }
@@ -451,20 +472,25 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                     server.publish(std::move(f));
                 }
             }
-            // Let the sender encode the first snapshot while the driver
-            // creates devices and starts desktop duplication.
+            // The initializer owns its sources until completion. The future
+            // joins before this session's layout can go out of scope.
             if (first && hardware) {
-                Adapters adapters;
-                for (auto& output : outputs) {
-                    if (stop.stop_requested() || !server.stats().viewers) break;
-                    auto src = std::make_unique<Duplication>(output.display, l);
-                    if (src->open(adapters)) output.gpu = std::move(src);
-                }
-                gpuDeadline = Clock::now() + 800ms;
-                validate = true;
+                starting = std::async([this, &l, stop] {
+                    Sources sources(l.displays.size());
+                    Adapters adapters;
+                    for (size_t i = 0; i < sources.size(); ++i) {
+                        if (stop.stop_requested() || !server.stats().viewers) break;
+                        auto src = std::make_unique<Duplication>(l.displays[i], l);
+                        if (src->open(adapters)) sources[i] = std::move(src);
+                    }
+                    return sources;
+                });
             }
             first = false;
-            timer.waitUntil(cadence.next(Clock::now(), idleGpu));
+            // After a quiet poll, one DXGI output can wake on the next
+            // presentation. Never let a quiet display delay another one.
+            acquireWait = idleGpu && outputs.size() == 1 ? UINT(Cadence::idleInterval.count()) : 0;
+            if (!acquireWait) timer.waitUntil(cadence.next(Clock::now(), idleGpu));
         }
         if (failed && !stop.stop_requested()) {
             events.log("Desktop unavailable or locked. Viewers disconnected.");

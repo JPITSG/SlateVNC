@@ -132,7 +132,9 @@ int main() {
         CHECK(std::all_of(pixels.begin(), pixels.end(), [](Pixel value) { return value == 0; }));
     }
 
-    Composer canvas(l, 1);
+    // Prime the first row and part of the second. Both preallocated and
+    // on-demand tiles must keep gaps black across partial, padded writes.
+    Composer canvas(l, 1, 5 * sizeof(Tile) + 1);
     std::vector<Pixel> source(10000, 0x123456);
     canvas.blit(l.local(a.bounds), source.data(), 400);
     // Two displays, a padded pitch and black gaps within and between tiles.
@@ -154,6 +156,9 @@ int main() {
     Damage d;
     auto all = d.take(*first, l.screen(), false, true);
     CHECK(all.size() == 1 && all.front() == l.screen());
+    CHECK(d.take(*first, l.screen(), false, true).empty());
+    Rect partial{38, 42, 59, 39};
+    CHECK(d.take(*first, partial, true, true) == std::vector<Rect>{partial});
     CHECK(d.take(*first, l.screen(), false, true).empty());
     canvas.blit(l.local(a.bounds), source.data(), 400);
     CHECK(!canvas.publish());

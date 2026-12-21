@@ -7,11 +7,12 @@ import sys
 import zlib
 from pathlib import Path
 from struct import pack, unpack
+from types import SimpleNamespace
 from unittest.mock import Mock
 from Crypto.Cipher import DES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from latency import Probe, ENCODINGS
+from latency import ENCODINGS, Probe, startup
 
 VERSION = b"RFB 003.008\n"
 KEY = bytes(int(f"{c:08b}"[::-1], 2) for c in b"Test123!")
@@ -159,6 +160,13 @@ def decoder(encoding):
 
 def test_probe():
     with fixture("view-only") as (port, signal, _):
+        # A static desktop times out only the optional second request. The
+        # probe must still measure the first frame and reconnect cleanly.
+        args = SimpleNamespace(host="127.0.0.1", port=port, encoding="tight", samples=2, observe=0.05)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            startup(args, KEY)
+        assert "complete first frame: n=2" in output.getvalue()
+        assert "0/2 connections" in output.getvalue()
         with socket.create_connection(("127.0.0.1", port), timeout=4) as sock, sock.makefile("rb") as stream:
             probe = Probe(sock, stream)
             assert probe.login(KEY) == (131, 75)
@@ -314,6 +322,60 @@ def test_tight_streams():
         s.sendall(request(0, 0, 0, 3840, 1200))
         assert read(s, 2) == bytes(2)
         signal("disconnect")
+
+
+def test_tight_batches():
+    # Accumulate a real viewer image across batches, single rectangles and
+    # forced strips. Compare it with an independent Raw viewer after each set.
+    width, height = 1024, 512
+    full = (0, 0, width, height)
+    with fixture("view-only") as (port, signal, _), contextlib.ExitStack() as stack:
+        signal("grid")
+        sockets = []
+        for encoding in (7, 0):
+            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+            authenticate(sock)
+            sock.sendall(b"\x01")
+            server_init(sock, width, height)
+            sock.sendall(enc(encoding))
+            sockets.append(sock)
+        tight, raw = sockets
+        streams = decoder(7)
+        screen = bytearray(width * height * 3)
+
+        def receive(sock, target, region, incremental=False):
+            sock.sendall(request(incremental, *region))
+            assert read(sock, 2) == bytes(2)
+            count = unpack(">H", read(sock, 2))[0]
+            remaining = {(x, y, 60, 60) for x in range(2, width, 64) for y in range(2, height, 64)}
+            for _ in range(count):
+                x, y, w, h, kind = unpack(">HHHHi", read(sock, 12))
+                assert w and h and x+w <= width and y+h <= height
+                if incremental:
+                    remaining.remove((x, y, w, h))
+                if sock is tight:
+                    assert kind == 7
+                    rgb = tight_rgb(sock, streams, w, h)
+                else:
+                    assert kind == 0
+                    data = read(sock, w*h*4)
+                    rgb = bytearray(w*h*3)
+                    for channel in range(3):
+                        rgb[channel::3] = data[2-channel::4]
+                for row in range(h):
+                    offset = 3 * ((y + row) * width + x)
+                    target[offset:offset+3*w] = rgb[3*w*row:3*w*(row+1)]
+            assert not incremental or not remaining
+
+        receive(tight, screen, full)
+        for region in [(13, 9, 256, 256), (5, 6, 40, 37), full]:
+            signal("patches")
+            receive(tight, screen, full, True)
+            reference = bytearray(len(screen))
+            receive(raw, reference, full)
+            assert screen == reference
+            receive(tight, screen, region)
+            assert screen == reference
 
 
 def test_initial_strips():
@@ -487,4 +549,5 @@ if __name__ == "__main__":
     test_handoff()
     test_initial_strips()
     test_tight_streams()
+    test_tight_batches()
     test_protocol()

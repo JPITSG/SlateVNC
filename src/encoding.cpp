@@ -346,7 +346,7 @@ struct Encoder::Worker {
     Encoder& codec;
     std::binary_semaphore start{0}, done{0};
     const Frame* frame{};
-    Rect area;
+    std::span<const Rect> areas;
     Format format;
     bool software{};
     std::exception_ptr error;
@@ -359,7 +359,8 @@ struct Encoder::Worker {
                   if (!frame) return;
                   try {
                       error = nullptr;
-                      codec.rectangle(*frame, area, Tight, format, software, stream);
+                      for (Rect r : areas)
+                          codec.rectangle(*frame, r, Tight, format, software, stream);
                   } catch (...) {
                       error = std::current_exception();
                   }
@@ -378,6 +379,22 @@ Encoder::~Encoder() = default;
 void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, const Format& fmt, bool software,
                        const Send& send) {
     if (workers.empty()) workers.resize(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+    // A moving window can leave hundreds of small, disjoint rectangles.
+    // Batch them in wire order without including the pixels between them.
+    // Each batch needs only one worker wakeup and one socket write.
+    std::span<const Rect> remaining = chunks;
+    auto take = [&](int budget) {
+        size_t n = 0;
+        do {
+            Rect r = remaining[n++];
+            budget -= r.w * r.h;
+        } while (n < remaining.size() && remaining[n].w * remaining[n].h <= budget);
+        auto batch = remaining.first(n);
+        remaining = remaining.subspan(n);
+        return batch;
+    };
+    constexpr int batchPixels = 24576;
+    auto first = take(4096);
     size_t submitted = 1, finished = 1;
     auto submit = [&] {
         // Start each stream's first job immediately, overlapping it with
@@ -389,26 +406,27 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, const Fo
         w.frame = &f;
         w.format = fmt;
         w.software = software;
-        w.area = chunks[submitted++];
+        w.areas = take(batchPixels);
+        ++submitted;
         w.start.release();
     };
     try {
-        while (submitted < std::min(workers.size(), chunks.size()))
+        while (submitted < workers.size() && !remaining.empty())
             submit();
-        // Encode the first remaining rectangle on this thread while the
-        // other streams start up.
-        rectangle(f, chunks.front(), Tight, fmt, software);
+        // Start sending promptly while the other streams start up.
+        for (Rect r : first)
+            rectangle(f, r, Tight, fmt, software);
         sending.swap(packet);
-        if (submitted < chunks.size()) submit();
+        if (!remaining.empty()) submit();
         send(sending);
-        while (finished < chunks.size()) {
+        while (finished < submitted) {
             Worker& w = *workers[finished++ % workers.size()];
             w.done.acquire();
             if (w.error) std::rethrow_exception(w.error);
             // Start the next job in this stream before the socket can block.
             // At most one job per stream, all reading the same snapshot.
             sending.swap(w.codec.packet);
-            if (submitted < chunks.size()) submit();
+            if (!remaining.empty()) submit();
             send(sending);
         }
     } catch (...) {
@@ -426,14 +444,17 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
     auto divide = [&](Rect r) {
         // Keep detailed windows from forcing compression work on the entire
         // desktop. Balance the strips so the last worker gets a fair share.
-        int width = 2048;
-        if (encoding == Tight && r.h >= 128) {
+        int width = 2048, budget = 131072;
+        int area = r.w * r.h;
+        if (encoding == Tight && (r.h >= 128 || area >= 65536)) {
             int strips = (r.w + 511) / 512;
             width = (r.w + strips - 1) / strips;
+            // Share a medium rectangle (e.g. 256 x 256) across streams.
+            // Keep the larger strips for full desktops.
+            if (area >= 65536 && area <= 262144) budget = 16384;
         }
         for (int x = r.x; x < r.right(); x += width) {
             int w = std::min(width, r.right() - x);
-            int budget = encoding == Tight && r.w * r.h <= 262144 ? 65536 : 131072;
             int height = std::max(64, (budget / w / 64) * 64);
             for (int y = r.y; y < r.bottom(); y += height)
                 chunks.push_back({x, y, w, std::min(height, r.bottom() - y)});
@@ -470,9 +491,13 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         send(packet);
         packet.clear();
     }
-    if (encoding == Tight && chunks.size() >= 2 &&
-        std::any_of(chunks.begin(), chunks.end(), [](Rect r) { return r.w * r.h >= 32768; }))
-        return parallel(frame, chunks, fmt, !localCursor, send);
+    if (encoding == Tight && chunks.size() >= 2) {
+        int total = 0;
+        for (Rect r : chunks) {
+            total += r.w * r.h;
+            if (total >= 49152) return parallel(frame, chunks, fmt, !localCursor, send);
+        }
+    }
     for (auto r : chunks) {
         rectangle(frame, r, encoding, fmt, !localCursor);
         if (packet.size() >= 16384) {

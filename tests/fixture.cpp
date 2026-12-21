@@ -37,6 +37,7 @@ int main(int argc, char** argv) {
     s.viewOnly = argc > 2;
     s.clipboard = true;
     std::uint64_t epoch = 0;
+    unsigned sequence = 0;
     std::unique_ptr<Composer> image;
     auto create = [&](int w, int h, bool mixed = false) {
         Layout layout = selectDisplays({{L"d", L"Monitor", L"display", {-50, 20, w, h}}}, {L"d"});
@@ -63,6 +64,11 @@ int main(int argc, char** argv) {
         if (cmd == "resize") create(90, 65);
         if (cmd == "large") create(3840, 2160);
         if (cmd == "wide") create(3840, 1200, true);
+        if (cmd == "grid") create(1024, 512);
+        if (cmd == "patches") {
+            patches(*image, ++sequence);
+            server.publish(image->publish());
+        }
         if (cmd == "suspend") server.layout({}, ++epoch);
         if (cmd == "copy") server.copy("outbound");
         if (cmd == "disconnect") server.disconnect();

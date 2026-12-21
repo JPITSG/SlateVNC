@@ -82,7 +82,7 @@ class Composer {
     bool first = true, pending = false;
 
   public:
-    Composer(const Layout&, std::uint64_t epoch);
+    Composer(const Layout&, std::uint64_t epoch, std::size_t blankBytes = 0);
     Composer(const Composer&) = delete;
     Composer& operator=(const Composer&) = delete;
     void blit(Rect target, const void* src, int pitch);

@@ -20,6 +20,7 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
 - Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
+- The fragmented update test makes 128 separate changes and compares every pixel received by a Tight viewer with a second viewer using Raw. It alternates incremental updates with forced partial refreshes to check that the server remembers the unchanged parts of each tile.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
@@ -86,6 +87,37 @@ The probe connects as a shared viewer. It sends no input or clipboard data. It d
 - Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
 - Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
+
+To measure the transition from the first frame to live updates, run this command while a shared display shows continuous motion.
+
+```sh
+python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
+```
+
+In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Capture and Tight delivery in 1.0.22
+
+The 1.0.21 and 1.0.22 capture loops ran in alternating order under Wine 5.0.2 with a single 3840 × 1200 virtual display. The first test measured the time from waking an idle capture thread to publishing the complete GDI snapshot. The second test changed one pixel when that snapshot arrived and simulated a driver that took 90 ms to report DXGI unavailable. It measured the time until the changed pixel reached the next published snapshot at a 60 fps limit.
+
+| Capture interval | Pairs | 1.0.21 median | 1.0.22 median | 1.0.21 p95 | 1.0.22 p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First snapshot | 100 | 15.71 ms | 12.57 ms | 22.07 ms | 17.22 ms |
+| Change during simulated setup | 30 | 101.39 ms | 16.27 ms | 108.66 ms | 19.97 ms |
+
+These are capture timings only. The simulated delay isolates the effect of running GDI during setup. Actual driver initialization and contention vary by hardware.
+
+For the delivery test, both versions of the server library used the same Windows x64 loopback fixture under Wine. Four runs per build alternated order, with two warmups and 30 measured requests per case in each run. Each entry below measures a Tight request through receipt of the complete update, excluding capture and viewer rendering. The `grid` fixture command creates a 1024 × 512 desktop. Before each incremental request, `patches` changes 128 separate 60 × 60 regions. The forced requests used centered squares of the resulting image and the complete `wide` desktop.
+
+| Tight update | 1.0.21 median | 1.0.22 median | 1.0.21 p95 | 1.0.22 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 128 separate changes | 9.53 ms | 3.24 ms | 12.71 ms | 4.36 ms |
+| 64 × 64 | 0.04 ms | 0.04 ms | 0.08 ms | 0.07 ms |
+| 256 × 256 | 1.21 ms | 0.53 ms | 1.82 ms | 0.66 ms |
+| 512 × 512 | 1.76 ms | 1.52 ms | 2.39 ms | 2.17 ms |
+| 3840 × 1200 | 4.51 ms | 4.47 ms | 6.61 ms | 5.76 ms |
+
+The median fragmented update grew from 552,086 to 552,091 bytes. The wide refresh grew from 3,890,979 to 3,895,740 bytes. These small size differences come from how rectangles share compression streams. Link speed, CPU load and desktop content affect the results.
 
 ## Viewer startup in 1.0.17
 
@@ -171,9 +203,10 @@ The Windows app was exercised on an isolated Wine desktop. Checks included setti
 cmake --build build/test --config Release --target slate_bench
 build/test/slate_bench
 build/test/slate_bench --wide
+build/test/slate_bench --patches
 ```
 
-With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The optional `--wide` run measures Tight on the mixed desktop described above. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
+With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The optional `--wide` run measures Tight on the mixed desktop described above. The `--patches` run measures Tight encoding of 128 separate changes per update. It generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
 
 One run of the original 1.0.0 Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
 

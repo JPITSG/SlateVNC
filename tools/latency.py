@@ -166,12 +166,47 @@ class Probe:
             print(f"  Median bytes={statistics.median(s[2] for s in samples):.0f}")
 
 
-def measure(sock, infile, key, args, started):
-    probe = Probe(sock, infile)
+def first_frame(probe, key, encoding, started):
     w, h = probe.login(key)
-    first, end, size = probe.update(w, h, encoding=args.encoding)
+    first, end, size = probe.update(w, h, encoding=encoding)
     auth = (probe.authenticated - started) * 1000
     requested = (probe.requested - started) * 1000
+    return auth, requested, first, end, size
+
+
+def startup(args, key):
+    auth, first, complete, changes = [], [], [], []
+    for i in range(args.samples):
+        if i:
+            time.sleep(0.5)
+        started = now()
+        with socket.create_connection((args.host, args.port), timeout=10) as sock:
+            with sock.makefile("rb", buffering=65536) as stream:
+                probe = Probe(sock, stream)
+                login, request, begin, end, _ = first_frame(probe, key, args.encoding, started)
+                auth.append(login)
+                first.append(request + begin)
+                complete.append(request + end)
+                # Ask immediately, before any fence probes or forced refreshes.
+                if args.observe:
+                    sock.settimeout(args.observe)
+                    try:
+                        changes.append(probe.update(probe.width, probe.height, True)[0])
+                    except socket.timeout:
+                        pass  # A static desktop may never send another update.
+    print("From connection start to authentication:", stats(auth))
+    print("From connection start to first update byte:", stats(first))
+    print("From connection start to complete first frame:", stats(complete))
+    if args.observe:
+        print(f"Next incremental update received on {len(changes)}/{args.samples} connections")
+        if changes:
+            print("  Request to first byte including wait for change:", stats(changes))
+
+
+def measure(sock, infile, key, args, started):
+    probe = Probe(sock, infile)
+    auth, requested, first, end, size = first_frame(probe, key, args.encoding, started)
+    w, h = probe.width, probe.height
     print(f"Shared view {w} x {h}")
     print(f"From connection start   authenticated={auth:.2f} ms  first byte={requested+first:.2f} ms  "
           f"complete={requested+end:.2f} ms")
@@ -199,14 +234,18 @@ def main():
     parser.add_argument("host")
     parser.add_argument("--port", type=int, default=5900)
     parser.add_argument("--encoding", choices=ENCODINGS, default="tight")
-    parser.add_argument("--samples", type=int, default=10, help="measured requests per region")
-    parser.add_argument("--observe", type=float, default=0, help="seconds of passive incremental requests")
+    parser.add_argument("--startup", action="store_true", help="measure fresh connections only")
+    parser.add_argument("--samples", type=int, default=10, help="requests per region or connections with --startup")
+    parser.add_argument("--observe", type=float, default=0,
+                        help="passive observation seconds or next update timeout with --startup")
     args = parser.parse_args()
     check(1 <= args.samples <= 100 and 0 <= args.observe <= 60, "Use 1–100 samples and 0–60 seconds")
     password = getpass.getpass("VNC password: ")
     check(len(password) == 8 and password.isascii(), "Expected an eight-character ASCII password")
     key = bytes(int(f"{c:08b}"[::-1], 2) for c in password.encode("ascii"))
     del password
+    if args.startup:
+        return startup(args, key)
     started = now()
     with socket.create_connection((args.host, args.port), timeout=10) as sock:
         with sock.makefile("rb", buffering=65536) as stream:

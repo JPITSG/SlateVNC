@@ -74,13 +74,18 @@ void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
         }
 }
 
-Composer::Composer(const Layout& l, std::uint64_t epoch) {
+Composer::Composer(const Layout& l, std::uint64_t epoch, std::size_t blankBytes) {
     if (!l.valid()) throw std::invalid_argument("Invalid display layout");
     frame.layout = l;
     frame.epoch = epoch;
     frame.columns = (l.bounds.w + tileSize - 1) / tileSize;
     frame.tiles.resize(frame.columns * ((l.bounds.h + tileSize - 1) / tileSize));
     staging.resize(frame.tiles.size());
+    // Preallocate only blank tiles. Zeroes supply the background for a
+    // partial first write across an edge or a gap between displays.
+    auto count = std::min(staging.size(), blankBytes / sizeof(Tile));
+    for (size_t i = 0; i < count; ++i)
+        staging[i].tile = std::make_shared<Tile>();
 }
 
 // GDI and DXGI can supply different high bytes for identical desktop RGB.
@@ -231,7 +236,8 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
             auto& tile = *f.tiles[i];
             Rect r = intersect(area, {tx * tileSize, ty * tileSize, tileSize, tileSize});
             Rect covered = r;
-            if (!force && intersect(cache.area, r) == r) {
+            bool knownArea = intersect(cache.area, r) == r;
+            if (!force && knownArea) {
                 // A skipped generation needs the entire requested part of the
                 // tile. A one-step delta is safe only with its exact base.
                 if (cache.stamp == tile.stamp)
@@ -240,7 +246,10 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
                     r = intersect(r, unite(cache.repaint, tile.delta));
                 if (r.empty()) continue;
             }
-            cache = {tile.stamp, covered, {}};
+            // A forced refresh inside an unchanged tile must not shrink
+            // the viewer's known area. Keep cursor invalidations conservative.
+            if (!knownArea || cache.stamp != tile.stamp || !cache.repaint.empty())
+                cache = {tile.stamp, covered, {}};
             if (!runs.empty() && runs.back().y == r.y && runs.back().h == r.h && runs.back().right() == r.x)
                 runs.back().w += r.w;
             else

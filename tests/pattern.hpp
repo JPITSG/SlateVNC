@@ -15,3 +15,16 @@ inline std::vector<slate::Pixel> pattern(slate::Rect screen, bool wide) {
         }
     return pixels;
 }
+
+// 128 disjoint changes inside a 1024 x 512 desktop. Short runs of color
+// keep the workload between flat UI and incompressible random noise.
+inline void patches(slate::Composer& source, unsigned seed) {
+    std::mt19937 noise(seed);
+    std::vector<slate::Pixel> patch(60 * 60);
+    for (int y = 2; y < 512; y += 64)
+        for (int x = 2; x < 1024; x += 64) {
+            for (size_t i = 0; i < patch.size(); i += 3)
+                std::fill_n(patch.data() + i, 3, noise() & 0xffffff);
+            source.blit({x, y, 60, 60}, patch.data(), 60 * 4);
+        }
+}
