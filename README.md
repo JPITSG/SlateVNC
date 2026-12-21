@@ -17,7 +17,7 @@
 > Use a VPN or SSH tunnel for remote access. Slate VNC requires a password, but [classic VNC authentication](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.2.2) leaves screen, input, and clipboard traffic unencrypted. Never expose the listening port directly to the internet.
 
 1. Run `SlateVNC.exe`, then click its icon in the Windows system tray. Check the hidden icons if needed. On first launch, only the primary display is selected and sharing is off.
-2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one and check the **Shared view** diagram.
+2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one. The **Shared view** diagram uses the same numbers, with green monitors for included displays and gray monitors for private ones.
 3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **Port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC leaves firewall rules unchanged.
 4. Set a unique password of exactly eight printable ASCII characters. Leave **View only** enabled for screen sharing. Turn it off only if you trust the viewer to control the signed-in desktop.
 5. Click **Start server**. Connect with a viewer that supports VNC password authentication. For a local test with TigerVNC Viewer, enter `127.0.0.1::5900`.

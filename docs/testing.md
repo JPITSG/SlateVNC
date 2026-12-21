@@ -27,6 +27,7 @@ Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build 
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
+- In the UI fixture, check that **Windows layout** shows monitors 3, 1 and 2 from left to right. The portrait monitor on the left should be gray. Hiding display 2 should leave only display 1 green. Sharing display 2 again should restore the 4480 × 1440 summary. Check both themes and narrow the window to verify that the numbers still match **Identify** when the table scrolls.
 
 ## Tray startup and window controls
 
@@ -115,7 +116,7 @@ The table gives median milliseconds over four alternating runs per build and spe
 | Scroll up 73 pixels | 24.5 | 10.9 | 24.9 | 11.4 |
 | Scroll down 113 pixels | 25.6 | 10.8 | 27.2 | 10.8 |
 
-The app screen used [the light theme screenshot](light.png). The scrolling test shifted an 1849 × 1175 pane inside that image with a translucent pointer. The median upward scroll went from 145,708 to 11,595 bytes. The mixed desktop used the fixture's `wide` pattern. Its median refresh increased from 3.76 to 5.42 MB as the server sent detailed strips uncompressed.
+The app screen used [the light theme screenshot at 1.0.23](https://github.com/JPITSG/SlateVNC/blob/bcead2dc31d08c87e3668716b59c6300dad5d40b/docs/light.png). The scrolling test shifted an 1849 × 1175 pane inside that image with a translucent pointer. The median upward scroll went from 145,708 to 11,595 bytes. The mixed desktop used the fixture's `wide` pattern. Its median refresh increased from 3.76 to 5.42 MB as the server sent detailed strips uncompressed.
 
 Two other tests used the client's 400 ms quiet interval, once per run. At 2.5 Gbps the median time from connecting to a finished PNG fell from 484 to 439 ms. The client received one initial image instead of two. When two side panels changed ten times at 75 ms intervals, the client combined their many small updates into one bounding box on 1.0.22. That made a stationary central region look busy for 1,183 ms. With adjacent rows merged separately on each side, the same region settled in 400 ms on 1.0.23.
 

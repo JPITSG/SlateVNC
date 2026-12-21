@@ -4,6 +4,7 @@
 
 ## Displays and privacy
 
+- With multiple monitors, **Shared view** shows their numbers from **Identify**. Green indicates an included display and gray indicates a private one. **Windows layout** shows their relative positions. If the numbers would be too small to read, **Displays** lists them in the same order as the table. Use **Share** and **Hide** in the table to change the selection.
 - The shared view spans the selected monitors in Windows desktop coordinates. Only selected outputs are captured. Holes, including a private display between two shared ones, stay black. Slate VNC rejects remote moves, clicks and scrolling in these areas. If a drag enters a gap, release the button before starting another drag.
 - Before moving the Windows pointer, Slate VNC checks the target monitor and the current Windows cursor limits. A viewer can draw its own pointer over a black gap, but those coordinates cannot move the host pointer. The person at the PC can still use the local mouse on private displays.
 - Selection follows Windows monitor interface IDs. Moving a cable to another port, installing a driver or changing a mirror group can change an ID. Check the selection after changing hardware. An unrecognized monitor stays private. A mirrored desktop represents one view.

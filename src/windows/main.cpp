@@ -790,6 +790,56 @@ struct App final : Events {
         }
     }
 
+    void displayMap(Draw& g, int top, int left, int right) const {
+        Rect desktop{};
+        for (const auto& d : active)
+            desktop = unite(desktop, d.bounds);
+        if (desktop.empty() || active.size() < 2 || right <= left) return;
+
+        Text caption = L"Windows layout";
+        int labelWidth = g.width(caption, Small) + 12;
+        if (right - left < labelWidth + 120) labelWidth = 0;
+        int limit = right - left - labelWidth;
+        double scale = std::min(double(limit) / desktop.w, 36.0 / desktop.h);
+        auto scaled = [scale](int v) { return int(v * scale + 0.5); };
+        std::vector<Rect> cells;
+        int mapWidth = scaled(desktop.w), mapHeight = scaled(desktop.h);
+        // Even when the list is scrolled, use the numbering from Identify.
+        // Round both edges in desktop coordinates so neighbors stay aligned.
+        int minWidth = g.width(std::to_wstring(active.size()), Medium) + 8;
+        for (const auto& d : active) {
+            int dx = scaled(d.bounds.x - desktop.x), dy = scaled(d.bounds.y - desktop.y);
+            Rect cell{dx, dy, scaled(d.bounds.right() - desktop.x) - dx,
+                      scaled(d.bounds.bottom() - desktop.y) - dy};
+            if (cell.w < minWidth || cell.h < 16) break;
+            cells.push_back(cell);
+        }
+        // A very tall or dense desktop may leave no room for legible
+        // numbers. Use a labeled list rather than imply a false layout.
+        if (cells.size() != active.size()) {
+            caption = L"Displays";
+            labelWidth = g.width(caption, Small) + 12;
+            int step = std::min(40, (right - left - labelWidth) / int(active.size()));
+            if (step < minWidth) return;
+            mapWidth = step * int(active.size());
+            mapHeight = 28;
+            cells.clear();
+            for (int i = 0; i < int(active.size()); ++i)
+                cells.push_back({i * step, 0, step, mapHeight});
+        }
+        int group = labelWidth + mapWidth;
+        int x = std::clamp((width - group) / 2, left, right - group);
+        int y = top + (48 - mapHeight) / 2;
+        if (labelWidth) g.label({x, top, labelWidth, 46}, caption, Small, g.t.subtle);
+        x += labelWidth;
+        for (int i = 0; i < int(active.size()); ++i) {
+            auto cell = cells[i];
+            cell.x += x;
+            cell.y += y;
+            g.monitor(cell, i + 1, prefs.selected.count(active[i].id) != 0);
+        }
+    }
+
     void paint(Draw& g) {
         const auto& t = g.t;
         auto num = [](int n) { return std::to_wstring(n); };
@@ -910,30 +960,29 @@ struct App final : Events {
                        : selected.displays.empty() ? L"No displays"
                                                    : L"Size limit exceeded";
         g.label({161, bottom, 167, 46}, summary, Mono, t.subtle);
-        // Preserve the actual orientation, origin and gaps in a scaled overview.
-        Rect desktop{};
-        for (auto& d : active)
-            desktop = unite(desktop, d.bounds);
-        if (!desktop.empty() && active.size() > 1) {
-            double scale = std::min(124.0 / desktop.w, 30.0 / desktop.h);
-            for (auto& d : active) {
-                auto r = d.bounds;
-                int x = 322 + int((r.x - desktop.x) * scale), dy = int((r.y - desktop.y) * scale);
-                Rect thumb{x, bottom + 8 + dy, std::max(3, int(r.w * scale) - 2),
-                           std::max(3, int(r.h * scale) - 2)};
-                bool on = prefs.selected.count(d.id) != 0;
-                g.box(thumb, 2, on ? t.button : t.base, on ? t.button : t.edge);
-            }
-        }
-        int unavailable = int(prefs.selected.size()) - int(selected.displays.size());
+        int included = int(selected.displays.size());
+        int unavailable = int(prefs.selected.size()) - included;
+        int right = w - 37;
         if (unavailable > 0) {
-            g.label({w - 455, bottom, 227, 46}, num(unavailable) + L" remembered offline", Small, t.amber,
-                    DT_RIGHT);
+            Text offline = num(unavailable) + L" remembered offline";
+            right = w - 228 - g.width(offline, Small);
+            g.label({right, bottom, w - 228 - right, 46}, offline, Small, t.amber);
             button(Forget, {w - 211, bottom + 8, 174, 30}, Trash, L"Forget unavailable", true);
-        } else {
-            g.label({w - 460, bottom, 423, 46}, L"Windows layout  ·  Unshared areas appear black", Small,
-                    t.muted, DT_RIGHT);
+        } else if (count) {
+            auto legend = [&](int n, const Text& status, Color color) {
+                Text text = num(n);
+                if (n == count) text += n == 1 ? L" display" : L" displays";
+                text += L" " + status;
+                int size = g.width(text, Small) + 2;
+                right -= size + 15;
+                g.dot(right + 3, bottom + 23, color);
+                g.label({right + 15, bottom, size, 46}, text, Small, t.subtle);
+                right -= 18;
+            };
+            if (count > included) legend(count - included, L"private", t.muted);
+            if (included) legend(included, L"included", t.green);
         }
+        displayMap(g, bottom, 161 + g.width(summary, Mono) + 24, right - 16);
 
         int y = bottom + 60, mid = w * 54 / 100;
         g.box({20, y, mid - 27, 154}, 10, t.base, t.line);

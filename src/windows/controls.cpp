@@ -119,6 +119,20 @@ int Draw::width(const Text& value, Font f) {
     return fonts.dip(s.cx);
 }
 
+void Draw::monitor(Rect cell, int number, bool included) {
+    Color edge = included ? t.green : t.muted;
+    bool stand = cell.h >= 20;
+    Rect screen{cell.x + 2, cell.y, cell.w - 4, cell.h - (stand ? 6 : 2)};
+    box(screen, 3, included ? t.screenFill : t.base, edge);
+    if (stand) {
+        int x = screen.x + screen.w / 2, y = screen.bottom();
+        int foot = std::min(7, screen.w / 3);
+        box({x - 1, y, 2, 4}, 0, edge);
+        box({x - foot, y + 3, 2 * foot, 1}, 0, edge);
+    }
+    label(screen, std::to_wstring(number), Medium, included ? t.screenText : t.subtle, DT_CENTER);
+}
+
 void Draw::icon(Icon i, int x, int y, int size, Color c) {
     if (i == None) return;
     G::Graphics g(dc);

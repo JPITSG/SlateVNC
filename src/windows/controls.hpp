@@ -5,15 +5,16 @@ namespace slate {
 using Color = COLORREF;
 struct Theme {
     Color base, panel, line, edge, text, subtle, muted, hover, button, onButton, green, amber, red, focus;
+    Color screenFill, screenText;
 };
 constexpr Theme light{RGB(255, 255, 255), RGB(248, 248, 250), RGB(229, 229, 232), RGB(214, 214, 219),
                       RGB(12, 12, 15),    RGB(82, 82, 91),    RGB(120, 120, 130), RGB(242, 242, 245),
                       RGB(24, 24, 27),    RGB(255, 255, 255), RGB(22, 163, 74),   RGB(180, 83, 9),
-                      RGB(210, 38, 38),   RGB(79, 70, 229)};
+                      RGB(210, 38, 38),   RGB(79, 70, 229),   RGB(228, 247, 235), RGB(17, 103, 55)};
 constexpr Theme dark{RGB(12, 12, 14),    RGB(18, 18, 21),    RGB(38, 38, 43),    RGB(54, 54, 61),
                      RGB(247, 247, 248), RGB(179, 179, 188), RGB(133, 133, 145), RGB(30, 30, 35),
                      RGB(244, 244, 245), RGB(12, 12, 15),    RGB(74, 222, 128),  RGB(251, 191, 36),
-                     RGB(248, 113, 113), RGB(148, 155, 255)};
+                     RGB(248, 113, 113), RGB(148, 155, 255), RGB(19, 52, 36),    RGB(134, 239, 172)};
 enum Icon {
     None,
     Monitor,
@@ -67,6 +68,7 @@ struct Draw {
     void line(int x, int y, int w, Color);
     void dot(int x, int y, Color);
     void icon(Icon i, int x, int y, int size, Color);
+    void monitor(Rect, int number, bool included);
     void label(Rect r, const Text&, Font, Color, UINT align = DT_LEFT);
     int width(const Text&, Font);
 };
