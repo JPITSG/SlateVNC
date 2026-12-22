@@ -1,7 +1,11 @@
-"""RFB loopback tests. The only password in use belongs to the synthetic fixture."""
+"""RFB loopback tests. The only password in use belongs to the synthetic fixture.
+
+Pass "encrypted" after the fixture to run them over TLS, along with its own tests.
+"""
 import contextlib
 import io
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -13,10 +17,39 @@ from unittest.mock import Mock
 from Crypto.Cipher import DES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from latency import ENCODINGS, Probe, startup
+from latency import ENCODINGS, Probe, connect as probe_connection, startup
 
 VERSION = b"RFB 003.008\n"
 KEY = bytes(int(f"{c:08b}"[::-1], 2) for c in b"Test123!")
+ENCRYPTED = sys.argv[2:] == ["encrypted"]
+SECURITY = b"\x01\x13" if ENCRYPTED else b"\x01\x02"  # The only type on offer.
+
+
+class Channel:
+    """A viewer's connection, which authenticate() can move to TLS in place."""
+
+    def __init__(self, sock):
+        self.sock = sock
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.sock.close()
+
+
+def dial(port, timeout=4):
+    return Channel(socket.create_connection(("127.0.0.1", port), timeout=timeout))
+
+
+def trusting():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
 
 
 def read(sock, n):
@@ -37,6 +70,7 @@ def fixture(*args):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
+    args += ("tls",) * ENCRYPTED
     proc = subprocess.Popen([sys.argv[1], str(port), *args], stdin=-1, stdout=-1, text=True)
 
     def signal(cmd, wait=True):
@@ -46,6 +80,7 @@ def fixture(*args):
 
     try:
         assert proc.stdout.readline().strip() == "ready"
+        signal.pin = proc.stdout.readline().strip() if ENCRYPTED else None
         yield port, signal, proc.stdout
     finally:
         proc.stdin.close()
@@ -53,10 +88,30 @@ def fixture(*args):
             raise RuntimeError("fixture failed")
 
 
-def authenticate(s, minor=8, wrong=False):
+def greet(s, minor=8):
     assert read(s, 12) == VERSION
     s.sendall(b"RFB 003.00%d\n" % minor)
-    if minor >= 7:
+
+
+def negotiate(s, version=b"\0\x02", kind=261):
+    # VeNCrypt, up to the point where TLS starts.
+    assert read(s, 2) == SECURITY
+    s.sendall(b"\x13")
+    assert read(s, 2) == b"\0\x02"
+    s.sendall(version)
+    if version != b"\0\x02":
+        return read(s, 1) == b"\0"
+    assert read(s, 6) == pack(">BBI", 0, 1, 261)
+    s.sendall(pack(">I", kind))
+    return read(s, 1) == b"\x01"
+
+
+def authenticate(s, minor=8, wrong=False):
+    greet(s, minor)
+    if ENCRYPTED:
+        assert negotiate(s)
+        s.sock = trusting().wrap_socket(s.sock)
+    elif minor >= 7:
         assert read(s, 2) == b"\x01\x02"
         s.sendall(b"\x02")
     else:
@@ -77,7 +132,7 @@ def server_init(s, width=131, height=75):
 
 
 def connect(port, minor=8, wrong=False, shared=True):
-    s = socket.create_connection(("127.0.0.1", port), timeout=4)
+    s = dial(port)
     authenticate(s, minor, wrong)
     if not wrong:
         s.sendall(bytes([shared]))
@@ -168,9 +223,9 @@ def test_probe():
             startup(args, KEY)
         assert "complete first frame: n=2" in output.getvalue()
         assert "0/2 connections" in output.getvalue()
-        with socket.create_connection(("127.0.0.1", port), timeout=4) as sock, sock.makefile("rb") as stream:
-            probe = Probe(sock, stream)
+        with probe_connection(SimpleNamespace(host="127.0.0.1", port=port)) as probe:
             assert probe.login(KEY) == (131, 75)
+            assert probe.pin == signal.pin
             first, total, size = probe.update(131, 75, encoding="tight")
             assert probe.authenticated <= probe.requested and 0 <= first <= total and size > 16
             probe.set_encoding("tight")
@@ -281,13 +336,12 @@ def test_handoff():
 
 def test_startup():
     with fixture("trace") as (port, signal, events):
-        address = ("127.0.0.1", port)
-        with socket.create_connection(address, timeout=4) as s:
+        with dial(port) as s:
             previous = authenticate(s, wrong=True)
             assert s.recv(1) == b""
         # A rejected connection must never have triggered the capture callback.
         signal("change")
-        with socket.create_connection(address, timeout=4) as s:
+        with dial(port) as s:
             assert authenticate(s) != previous
             # Wait for capture to wake before sending ClientInit. A display
             # change here must affect both ServerInit and the first pixels.
@@ -298,7 +352,7 @@ def test_startup():
             assert header(s) == (70, 1, 1, 1, 0)
             assert read(s, 4) == pixel(70, 1) + b"\0"
         assert events.readline().strip() == "released"
-        with socket.create_connection(address, timeout=4) as s:
+        with dial(port) as s:
             authenticate(s)
             assert events.readline().strip() == "authenticated"
             # The dropped session can report its release before the fixture
@@ -309,7 +363,7 @@ def test_startup():
 
     with fixture() as (port, _, _), contextlib.ExitStack() as stack:
         viewers = [stack.enter_context(connect(port)) for _ in range(6)]
-        with socket.create_connection(("127.0.0.1", port), timeout=4) as extra:
+        with dial(port) as extra:
             assert extra.recv(1) == b""
         for i, s in enumerate(viewers):
             s.sendall(request(0, i, 0, 1, 1))
@@ -366,7 +420,7 @@ def test_tight_batches():
         signal("grid")
         sockets = []
         for encoding in (7, 0):
-            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+            sock = stack.enter_context(dial(port, 5))
             authenticate(sock)
             sock.sendall(b"\x01")
             server_init(sock, width, height)
@@ -422,7 +476,7 @@ def test_rgbx_viewer():
         signal("page")
 
         def viewer(encodings):
-            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+            sock = stack.enter_context(dial(port, 5))
             authenticate(sock)
             sock.sendall(b"\x01")
             server_init(sock, width, height)
@@ -521,7 +575,7 @@ def test_initial_refresh():
     # blocked on the socket. A fence distinguishes it from later refreshes.
     with fixture() as (port, signal, events):
         signal("large")
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        with dial(port, 5) as sock:
             authenticate(sock)
             sock.sendall(b"\x01")
             server_init(sock, 3840, 2160)
@@ -553,7 +607,7 @@ def test_initial_strips():
     with fixture() as (port, signal, _):
         signal("large")
         for encoding in (0, 5, 6, 7, 16):
-            with socket.create_connection(("127.0.0.1", port), timeout=4) as s:
+            with dial(port) as s:
                 authenticate(s)
                 s.sendall(b"\x01" + enc(encoding))
                 server_init(s, 3840, 2160)
@@ -663,13 +717,13 @@ def test_held_connections():
         signal("large")
 
         def open_viewer():
-            s = held.enter_context(socket.socket())
+            s = held.enter_context(Channel(socket.socket()))
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             s.settimeout(3)
             s.connect(("127.0.0.1", port))
             return s
 
-        def greet():
+        def wait():
             assert read(open_viewer(), 12) == VERSION
 
         def log_in():
@@ -688,13 +742,13 @@ def test_held_connections():
         for _ in range(2):
             log_in()
             stall()
-        greet()
-        greet()
+        wait()
+        wait()
         assert open_viewer().recv(1) == b""
         signal("disconnect")
         # All six slots must be free again without any viewer closing.
         end = time.monotonic() + 2
-        for viewer in [log_in, stall, log_in, stall, greet, greet]:
+        for viewer in [log_in, stall, log_in, stall, wait, wait]:
             while True:
                 try:
                     viewer()
@@ -705,9 +759,167 @@ def test_held_connections():
         # Leaving the fixture stops the server while these are still open.
 
 
+class Records:
+    """TLS over a connection with every byte that travels in the test's hands."""
+
+    def __init__(self, s):
+        self.s, self.arrived, self.departing = s, ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = trusting().wrap_bio(self.arrived, self.departing)
+
+    def run(self, operation, *args, step=65536):
+        while True:
+            try:
+                result = operation(*args)
+            except ssl.SSLWantReadError:
+                result = None
+            data = self.departing.read()
+            for i in range(0, len(data), step):
+                self.s.sendall(data[i:i+step])
+            if result is not None or operation == self.tls.do_handshake and self.tls.version():
+                return result
+            self.arrived.write(self.s.recv(65536))
+
+    def seal(self, data):
+        self.tls.write(data)
+        return self.departing.read()
+
+
+def test_encryption():
+    key = pack(">BBxxI", 4, 1, 65)
+
+    def closed(s):
+        try:
+            return s.recv(1) == b""
+        except ConnectionError:
+            return True
+
+    with fixture() as (port, signal, events):
+        # Nothing but the offered type leads to a password prompt.
+        with dial(port) as s:
+            greet(s)
+            assert read(s, 2) == SECURITY
+            s.sendall(b"\x02")
+            assert closed(s)
+        with dial(port) as s:
+            greet(s, 3)
+            assert number(s) == 0 and read(s, number(s)) == b"This server requires encryption"
+            assert closed(s)
+        for options in ({"version": b"\0\x01"}, {"kind": 258}):
+            with dial(port) as s:
+                greet(s)
+                assert not negotiate(s, **options) and closed(s)
+        connect(port).close()  # Success clears the limit on failed attempts.
+        for old in ({"maximum_version": ssl.TLSVersion.TLSv1_1}, {"ciphers": "ECDHE-ECDSA-AES128-SHA256"}):
+            with dial(port) as s:
+                greet(s)
+                assert negotiate(s)
+                context = trusting()
+                if "ciphers" in old:
+                    context.maximum_version = ssl.TLSVersion.TLSv1_2
+                    context.set_ciphers(old["ciphers"])
+                else:
+                    context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+                    context.maximum_version = old["maximum_version"]
+                try:
+                    context.wrap_socket(s.sock)
+                    raise RuntimeError("weak TLS accepted")
+                except (ssl.SSLError, ConnectionError):
+                    pass
+        with dial(port) as s:
+            greet(s)
+            assert negotiate(s)
+            s.sendall(bytes(16) + b"\x01")  # A password reply without TLS
+            answer = b""
+            with contextlib.suppress(ConnectionError):
+                while part := s.recv(64):
+                    answer += part
+            assert answer[:1] in (b"", b"\x15") and len(answer) < 16
+
+        # Every connection shows the same key, and the certificate names no PC.
+        certificates = set()
+        for _ in range(2):
+            with connect(port) as s:
+                assert s.version() == "TLSv1.2" and "-GCM-" in s.cipher()[0]
+                certificates.add(s.getpeercert(True))
+        certificate, = certificates
+        assert certificate.count(b"\x06\x03\x55\x04") == certificate.count(b"\x0c\x09Slate VNC") == 2
+
+        # Deliver the handshake and the password one byte at a time.
+        with dial(port) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            greet(s)
+            assert negotiate(s)
+            records = Records(s)
+            records.run(records.tls.do_handshake, step=1)
+            nonce = records.run(records.tls.read, 16)
+            records.run(records.tls.write, DES.new(KEY, DES.MODE_ECB).encrypt(nonce) + b"\x01", step=1)
+            assert records.run(records.tls.read, 4) == bytes(4)
+            assert records.run(records.tls.read, 64)[24:] == b"Slate VNC"
+            # Input only counts once the viewer has an image to act on.
+            s.sendall(records.seal(request(0, 0, 0, 1, 1)))
+            assert records.run(records.tls.read, 64)[16:] == pixel(0, 0) + b"\0"
+            # Several messages in one record, then one message across records.
+            s.sendall(records.seal(key * 2) + records.seal(key[:3]) + records.seal(key[3:]))
+            for _ in range(3):
+                assert events.readline().strip() == "key 1 65"
+            # A changed byte ends the session before the event can take effect.
+            damaged = bytearray(records.seal(key))
+            damaged[-1] ^= 1
+            s.sendall(damaged)
+            while not closed(s):
+                pass
+            signal("copy")  # Confirms that no input event came first.
+
+        # Stop does not wait for a handshake or a record that never completes.
+        with dial(port) as begun, dial(port) as s:
+            greet(begun)
+            assert negotiate(begun)
+            begun.sendall(b"\x16\x03\x01")
+            authenticate(s)
+            started = time.monotonic()
+            signal("disconnect")
+            assert closed(begun) and time.monotonic() - started < 2
+
+
+def test_encrypted_duplex():
+    # Input must arrive in order while large updates occupy the other direction.
+    width, height, frames = 3840, 2160, 3
+    rows = [b"".join(bytes([(x+y) & 255, y, x, 0]) for x in range(256)) * (width//256) for y in range(256)]
+    corner = pixel(0, 0) + b"\0"
+    with fixture() as (port, signal, events):
+        signal("large")
+        with dial(port) as s:
+            authenticate(s)
+            s.sendall(b"\x01" + enc(0))
+            server_init(s, width, height)
+            s.sendall(request(0, 0, 0, 1, 1))
+            header(s)
+            assert read(s, 4) == corner
+            sent = 0
+            for frame in range(frames):
+                s.sendall(request(0, 0, 0, width, height))
+                assert read(s, 2) == bytes(2)
+                area = 0
+                for _ in range(unpack(">H", read(s, 2))[0]):
+                    x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
+                    assert not kind
+                    area += w*h
+                    for i in range(y, y + h):
+                        row = rows[i & 255]
+                        if i < 64:
+                            row = corner * 64 + row[256:]
+                        assert read(s, 4*w) == row[4*x:4*(x+w)]
+                        if not i % 3:
+                            sent += 1
+                            s.sendall(pack(">BBxxI", 4, 1, sent))
+                assert area == width * height
+            for i in range(sent):
+                assert events.readline().strip() == f"key 1 {i+1}"
+
+
 def test_protocol():
     with fixture() as (port, signal, events):
-        for minor in (3, 7, 8):
+        for minor in (7, 8) if ENCRYPTED else (3, 7, 8):
             with connect(port, minor, wrong=True) as s:
                 assert s.recv(1) == b""
             with connect(port, minor) as s:
@@ -816,10 +1028,10 @@ def test_protocol():
             signal("disconnect")
     with fixture() as (port, _, _events):
         # The server never accepts security type None.
-        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+        with dial(port, 3) as s:
             assert read(s, 12) == VERSION
             s.sendall(VERSION)
-            assert read(s, 2) == bytes([1, 2])
+            assert read(s, 2) == SECURITY
             s.sendall(b"\x01")
             assert s.recv(1) == b""
         with connect(port) as first, connect(port) as second:
@@ -834,14 +1046,18 @@ def test_protocol():
         for attempt in range(5):
             with connect(port, wrong=True) as s:
                 assert s.recv(1) == b""
-        with socket.create_connection(("127.0.0.1", port), timeout=3) as blocked:
+        with dial(port, 3) as blocked:
             assert blocked.recv(1) == b""
     print("RFB loopback checks passed")
 
 
 if __name__ == "__main__":
     test_probe()
-    test_probe_writes()
+    if ENCRYPTED:
+        test_encryption()
+        test_encrypted_duplex()
+    else:
+        test_probe_writes()
     test_setup_delivery()
     test_pointer_boundaries()
     test_startup()

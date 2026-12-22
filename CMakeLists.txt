@@ -8,13 +8,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 include(FetchContent)
-# Build only the VNC Auth primitive and its memory cleanup helper.
+# Build only VNC Auth and the TLS server selected in cmake/slate_config.h.
 FetchContent_Declare(mbed
   URL https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
   URL_HASH SHA256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
   SOURCE_SUBDIR slate-no-subproject)
 FetchContent_MakeAvailable(mbed)
-add_library(vncauth STATIC ${mbed_SOURCE_DIR}/library/des.c ${mbed_SOURCE_DIR}/library/platform_util.c)
+set(MBED_FILES des platform platform_util constant_time bignum bignum_core ecp ecp_curves ecdh ecdsa aes aesni gcm
+    cipher cipher_wrap md sha256 sha512 asn1parse asn1write base64 oid pk pk_ecc pk_wrap pkparse pkwrite
+    x509 x509_create x509_crt x509write x509write_crt ssl_ciphersuites ssl_msg ssl_tls ssl_tls12_server)
+list(TRANSFORM MBED_FILES PREPEND ${mbed_SOURCE_DIR}/library/)
+list(TRANSFORM MBED_FILES APPEND .c)
+add_library(vncauth STATIC ${MBED_FILES})
+if(WIN32)
+  target_sources(vncauth PRIVATE src/windows/gcm.cpp)
+  target_link_libraries(vncauth PUBLIC bcrypt)
+endif()
 target_include_directories(vncauth PUBLIC ${mbed_SOURCE_DIR}/include)
 target_compile_definitions(vncauth PUBLIC MBEDTLS_CONFIG_FILE="slate_config.h")
 target_include_directories(vncauth PUBLIC ${PROJECT_SOURCE_DIR}/cmake)
@@ -39,7 +48,7 @@ if(WIN32)
   add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 endif()
 
-add_library(rfb src/frame.cpp src/encoding.cpp src/server.cpp src/auth.cpp)
+add_library(rfb src/frame.cpp src/encoding.cpp src/server.cpp src/auth.cpp src/tls.cpp)
 target_include_directories(rfb PUBLIC src)
 target_link_libraries(rfb PUBLIC Threads::Threads vncauth zlib-ng::zlibstatic)
 if(WIN32)
@@ -114,6 +123,8 @@ if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
     add_test(NAME wire COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py $<TARGET_FILE:slate_fixture>)
-    set_tests_properties(wire PROPERTIES TIMEOUT 45)
+    add_test(NAME wire_encrypted COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py
+             $<TARGET_FILE:slate_fixture> encrypted)
+    set_tests_properties(wire wire_encrypted PROPERTIES TIMEOUT 45)
   endif()
 endif()

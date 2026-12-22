@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace slate {
 using Byte = std::uint8_t;
 using Bytes = std::vector<Byte>;
+using View = std::span<const Byte>;
 using Pixel = std::uint32_t; // Desktop BGRA in little endian memory.
 struct Rect {
     int x{}, y{}, w{}, h{};

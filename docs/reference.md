@@ -28,7 +28,18 @@ Right-click the icon to start or stop the server, disconnect viewers or exit. A 
 
 **Start at sign-in** registers the current executable in the current user’s Run key. Turning it off removes the entry. Moving the executable requires updating this setting. This option controls when the app launches. The same saved server state applies at sign-in and on manual launches. When resuming, Slate VNC retries an unavailable address or port every five seconds for up to two minutes. **Stop server** cancels those retries.
 
-The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The theme preference is stored separately there. Activity retains up to 256 entries in memory, including viewer addresses. Each entry starts with the local date and time as `YYYY-MM-DD HH:MM:SS`. **Copy log** copies them to the clipboard. Review the text before sharing. To uninstall, disable sign-in startup, exit from the tray, remove the executable and optionally delete this registry key.
+## Encryption
+
+- **Encryption** is off by default and can be changed while the server is stopped. Slate VNC saves it immediately, without waiting for **Start server**. If it cannot save the change, it keeps the previous setting and tells you.
+- While encryption is on, the server offers only VeNCrypt 0.2 (security type 19) with X509Vnc (subtype 261). TLS starts before the password exchange. A viewer cannot ask for an unencrypted connection, and RFB 3.3 viewers are refused because that version has no way to negotiate it. If the saved setting or key cannot be read, or the key cannot be saved, the server never falls back to an open connection.
+- The connection uses TLS 1.2 with an ephemeral P-256 key exchange and AES-GCM with 128-bit or 256-bit keys. Older TLS versions, other ciphers, renegotiation and session resumption are not available.
+- The first encrypted start creates a P-256 key and a self-signed certificate for this Windows account. The certificate names only “Slate VNC” and has fixed dates from 2020 to 2049, so it reveals nothing about the PC and does not expire. **Activity** shows the key's `pin-sha256` each time an encrypted server starts. Viewers that remember a key keep recognizing the PC until that key is deleted or becomes unreadable. A new one is then created and logged.
+- Encryption protects the connection. It does not make the eight-character VNC password stronger. Keep using a private network or VPN, and compare the key before accepting it so that nobody can intercept the first connection.
+- A viewer has 12 seconds to negotiate encryption and then 60 seconds to check the certificate and enter the password.
+
+## Settings storage
+
+The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The encryption key and certificate are protected the same way in `Identity`. The encryption choice and the theme are separate values, `Encryption` and `Dark`. To replace the key, exit from the tray and delete `Identity`. Versions before 1.0.30 ignore the encryption setting and listen without it. Activity retains up to 256 entries in memory, including viewer addresses. Each entry starts with the local date and time as `YYYY-MM-DD HH:MM:SS`. **Copy log** copies them to the clipboard. Review the text before sharing. To uninstall, disable sign-in startup, exit from the tray, remove the executable and optionally delete this registry key.
 
 ## Update verification and recovery
 
@@ -86,19 +97,20 @@ If the old updater cannot install the fix, exit from the tray and use the [lates
 - Large **ZRLE** and **Zlib** updates also use up to four threads. Each has a single stream per viewer, so every thread contributes self-contained blocks that any standard decoder can read in order. An update grows slightly where one thread's output follows another's. Updates below 131,072 pixels stay on the sending thread.
 - **Canvas viewers.** When a viewer prefers ZRLE, also accepts Zlib and requests little-endian 32-bit RGBX at depth 24, Slate VNC can send Zlib strips in display order, Raw pixels for tiny or hard-to-compress areas, and solid RRE fills if offered. It joins neighboring changes when that adds no more than 4,096 pixels per rectangle saved, because these viewers often spend more time on each rectangle than on its pixels. The old and new pointer positions stay separate from other changes. It interleaves strips from different panels so transmission and compression can overlap. Full refreshes and large batches of small changes use parallel compression while keeping one Zlib stream on the wire. This favors fast networks and can increase traffic. Request ZRLE alone to keep tiled compression.
 - **Scrolling.** On full-screen incremental requests, a viewer that advertises [CopyRect](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.7.2) can reuse a vertically shifted area from its previous image. Slate VNC verifies every copied RGB pixel inside a single shared display and excludes the old and new software cursor footprints. A partial request, new pixel format or changed layout invalidates the copy source. Forced refreshes always send pixels.
+- **Encryption.** Windows encrypts the traffic through its own AES-GCM, up to 64 KiB before each send. Waiting for the network never blocks input. The cost is small next to compression and most noticeable with Raw on a fast link.
 - Use the [latency probe](testing.md#measuring-a-running-server) to compare Tight, Raw, ZRLE and Zlib on your own link. The activity header counts aggregate updates and traffic across viewers.
 
 ## Protocol coverage
 
-The server implements RFB directly over TCP. It accepts up to six concurrent connections including handshakes and throttles repeated unsuccessful connections by source address. An authenticated viewer requesting exclusive access disconnects other viewers. Stopping the server or disconnecting viewers does not wait for them to close their side. A viewer has 12 seconds to finish signing in. After that, the server drops it if it accepts no data for 8 seconds while an update is waiting.
+The server implements RFB directly over TCP. It accepts up to six concurrent connections including handshakes and throttles repeated unsuccessful connections by source address. An authenticated viewer requesting exclusive access disconnects other viewers. Stopping the server or disconnecting viewers does not wait for them to close their side. A viewer has 12 seconds to finish signing in, or longer [with encryption](#encryption). After that, the server drops it if it accepts no data for 8 seconds while an update is waiting.
 
 | Area | Support |
 | --- | --- |
-| Versions and security | RFB 3.3, 3.7 and 3.8, VNC Authentication type 2 required |
+| Versions and security | RFB 3.3, 3.7 and 3.8 with VNC Authentication (type 2). With encryption on, only 3.7 and 3.8 with VeNCrypt X509Vnc |
 | Encodings | Raw, Hextile, Zlib, lossless Tight, ZRLE, vertical CopyRect and solid RRE fills |
 | Pixel formats | 8, 16 and 32 bits per pixel, both byte orders, true color and a server-supplied 256-entry palette |
 | Updates | Full and incremental regions, ContinuousUpdates, Fence, RichCursor and PointerPos |
 | Size | DesktopSize and ExtendedDesktopSize with one logical screen. Client resize requests are declined |
 | Input | Standard keysyms, Unicode keysyms, mouse buttons, vertical and horizontal wheel, classic text clipboard |
 
-Maximum canvas size is 40 million pixels including gaps, with each dimension limited to 65,535 pixels. The server implements standard TCP RFB. It does not provide a WebSocket gateway, VeNCrypt, proprietary authentication, file transfer or vendor-specific extensions. Compatibility depends on what the viewer requires. See the [RFB protocol specification](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst) and [validation notes](testing.md).
+Maximum canvas size is 40 million pixels including gaps, with each dimension limited to 65,535 pixels. The server implements standard TCP RFB. It does not provide a WebSocket gateway, other VeNCrypt subtypes, proprietary authentication, file transfer or vendor-specific extensions. Compatibility depends on what the viewer requires. See the [RFB protocol specification](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst) and [validation notes](testing.md).

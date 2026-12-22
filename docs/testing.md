@@ -12,12 +12,14 @@ cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release --output-on-failure
 ```
 
-Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
+Check that CTest runs **unit**, **distribution**, **wire**, and **wire_encrypted**. A Windows build runs the native Winsock, random-number and AES-GCM paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
 - The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
+- **wire_encrypted** runs the wire tests again over TLS, with OpenSSL as the viewer. It also checks that a viewer asking for an open connection, RFB 3.3, another VeNCrypt version or subtype, TLS 1.1 or a cipher without AES-GCM never reaches the password. It compares the certificate's key with the one the server reports, delivers a handshake one byte at a time and splits messages across records. A changed byte must end the session without its input taking effect. Another test sends 4,320 key events while three 4K updates arrive, then checks every pixel and the order of every event.
+- Encryption key tests save and reload a key, reject damaged and mismatched ones and confirm that the server refuses to start encrypted without one.
 - The held connection test fills all six slots with viewers that never close their side. Some are idle, some stop reading during a 4K update and some never finish signing in. **Disconnect all** must free every slot within two seconds, and the server must stop while a second set of six is still open. Version 1.0.26 fails this test under Wine.
 - The paused capture test lets a viewer stop requesting updates, pauses capture and checks that the next request wakes it. The viewer must receive nothing until a fresh image is confirmed, then the current pixels. The test also covers a second viewer connecting during a pause, a viewer leaving and a new layout.
 - Canvas viewer tests join neighboring changes in 200 random sets and check that no changed pixel is lost and that both ends of a pointer move stay separate. A flashing icon on the simulated desktop must send nothing by itself and appear once its area is no longer ignored.
@@ -79,11 +81,13 @@ done
 
 The client verifies every pixel. Type `large` in the fixture terminal and repeat the loop to check a 3840 × 2160 desktop, which large Tight, ZRLE and Zlib updates compress on several threads. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
 
+To test encryption, run `build/test/slate_fixture 15999 view-only tls`. The second line of output is the `pin-sha256` value that a viewer should show. TigerVNC 1.7.0 and 1.16.2 on Linux connected to this fixture, and 1.16.2 displayed the same value. Version 1.16.2 asked twice on the first connection and not at all on the second. Version 1.7.0 asks about the host name every time.
+
 For a scrolling test, type `page` before connecting. Then use `down`, `up` and `edit` to scroll the content inside fixed margins. The last command also edits one pixel inside the moved area. Use `panels` to change the two sides while leaving the center of the desktop still, or `detail` for a high-detail image.
 
 ## Measuring a running server
 
-Install Python 3 and PyCryptodome on the measuring computer. Run the following in a terminal, replacing the loopback address and port with those of a Slate VNC server you have permission to test. Enter the password at the hidden prompt. Use a trusted network or tunnel.
+Install Python 3 and PyCryptodome on the measuring computer. Run the following in a terminal, replacing the loopback address and port with those of a Slate VNC server you have permission to test. Enter the password at the hidden prompt. Use a trusted network or tunnel. If the server requires encryption, the probe uses it and prints the key's `pin-sha256` for you to compare. It does not check the key itself.
 
 ```sh
 python -m pip install pycryptodome
@@ -105,6 +109,23 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Encrypted connections in 1.0.30
+
+The Windows test server ran under Wine 5.0.2 with a Python client on the same busy shared host. Four alternating runs per mode requested full refreshes of a mixed 3840 × 1200 desktop. The table shows median times, including decryption by the client.
+
+| Measurement | Open | Encrypted |
+| --- | ---: | ---: |
+| Connect and sign in | 0.7 ms | 7.7 ms |
+| Fence round trip | 0.04 ms | 0.08 ms |
+| 64 × 64 refresh, Tight | 0.05 ms | 0.10 ms |
+| Full refresh, Tight, 3.9 MB | 22.4 ms | 21.8 ms |
+| Full refresh, ZRLE, 3.7 MB | 28.2 ms | 29.1 ms |
+| Full refresh, Raw, 18.4 MB | 13.8 ms | 24.7 ms |
+
+A 3840 × 2160 Raw refresh arrived at about 1,000 MB/s with AES-GCM from Windows, which Wine supplies through GnuTLS. The Linux test server uses the version in Mbed TLS and reached about 260 MB/s. These figures say nothing about native Windows speed.
+
+The live app kept the setting and the key when it was ended from outside and started again, with the server stopped or running. A damaged key was replaced and logged. An unreadable setting left encryption on.
 
 ## Window painting in 1.0.29
 
@@ -329,3 +350,4 @@ The compatibility runs do not establish native driver behavior, end-to-end laten
 8. Connect a viewer that can stop requesting updates, such as a browser client in a hidden tab, and leave it for a minute with **GPU capture** on. CPU use should drop within a few seconds. Change the desktop and show the viewer again. Its first image must be current. Lock the session during another break and check that the viewer is disconnected.
 9. With a viewer connected and the desktop still, the activity header should fall to **≤1 update/s** while the tray icon flashes, both on the taskbar and in the tray overflow. Open the clock or a menu over the icon and check that it reaches the viewer in full.
 10. Open the window from the tray, by running the executable again and after a restart, in both themes. It should appear complete, with no blank or white frame. Repeat with **App updates** and **Identify**. Drag a window edge quickly and check that the text fields stay inside their borders and the caret leaves no trace.
+11. Turn on **Encryption**, restart Windows and check that the setting and the `pin-sha256` value in **Activity** are unchanged. Connect with TigerVNC Viewer, compare the key and accept it. A second connection should not ask again. Confirm that a viewer without VeNCrypt is refused, then turn encryption off and connect with it. Compare CPU use and Raw refresh times in both states with the latency probe.

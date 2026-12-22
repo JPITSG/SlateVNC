@@ -1,5 +1,6 @@
 #include "server.hpp"
 #include "encoding.hpp"
+#include "tls.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -58,6 +59,8 @@ void option(Socket s, int level, int key, int value) {
     setsockopt(s, level, key, reinterpret_cast<const char*>(&value), sizeof(value));
 }
 constexpr int sendBuffer = 256 * 1024;
+// Encrypt four TLS records per send, so the network stays busy meanwhile.
+constexpr size_t sealBatch = 4 * 16384;
 struct Closed {};
 struct Wire {
     Socket socket;
@@ -66,6 +69,11 @@ struct Wire {
     std::atomic<std::uint64_t>& sent;
     char input[4096]{};
     size_t pos = 0, end = 0;
+    // One session serves the reading and the writing thread. Hold the lock only
+    // while encrypting or decrypting, never while waiting for the network.
+    std::optional<TlsSession> tls{};
+    std::mutex tlsLock{};
+    Bytes sealed{};
     // Share one writer wakeup across SetPixelFormat, SetEncodings and
     // FramebufferUpdateRequest. Never wait for another byte to complete a batch.
     bool setupFollows(int type) const {
@@ -92,11 +100,34 @@ struct Wire {
                 return;
         }
     }
-    size_t receive(char* p, size_t n) const {
+    // Returns -1 when nothing has arrived and 0 when nothing more will.
+    int fetch(void* p, size_t n) const {
+        if (cancel) return 0;
+        int got = recv(socket, static_cast<char*>(p), int(n), 0);
+        return got < 0 && !wouldBlock() ? 0 : got;
+    }
+    size_t receive(char* p, size_t n) {
         for (;;) {
-            int got = recv(socket, p, int(n), 0);
+            int got;
+            if (tls) {
+                std::lock_guard guard(tlsLock);
+                got = tls->read(p, n);
+            } else
+                got = fetch(p, n);
             if (got > 0) return size_t(got);
-            if (!got || !wouldBlock()) throw Closed{};
+            if (!got) throw Closed{};
+            wait(false, deadline);
+        }
+    }
+    // Everything after this call is encrypted.
+    void encrypt(const TlsServer& server) {
+        tls.emplace(server, [this](void* p, size_t n) { return fetch(p, n); });
+        for (;;) {
+            int done = tls->handshake(sealed);
+            transmit(sealed); // Includes the alert that explains a failure.
+            sealed.clear();
+            if (done > 0) return;
+            if (!done) throw Closed{};
             wait(false, deadline);
         }
     }
@@ -148,6 +179,19 @@ struct Wire {
     }
     Rect area() { return {int(u16()), int(u16()), int(u16()), int(u16())}; }
     void write(View v) {
+        if (!tls) return transmit(v);
+        while (!v.empty()) {
+            auto part = v.first(std::min(v.size(), sealBatch));
+            {
+                std::lock_guard guard(tlsLock);
+                if (!tls->write(part, sealed)) throw Closed{};
+            }
+            transmit(sealed);
+            sealed.clear();
+            v = v.subspan(part.size());
+        }
+    }
+    void transmit(View v) {
         while (!v.empty()) {
 #ifdef _WIN32
             int flags = 0;
@@ -224,6 +268,7 @@ constexpr unsigned maxClipboard = 1024 * 1024;
 struct Server::Impl {
     Events& events;
     Settings config;
+    std::unique_ptr<TlsServer> secure; // Every connection must use it when present.
     Socket listener = invalid;
     std::thread acceptor;
     std::atomic<bool> closing{true};
@@ -293,6 +338,7 @@ struct Server::Impl {
             if (slot.reader.joinable()) slot.reader.join();
         }
         config = Settings{};
+        secure.reset();
         std::lock_guard lock(state);
         frame.reset();
         clip.clear();
@@ -313,9 +359,13 @@ struct Server::Impl {
         if (inet_pton(family, s.address.c_str(),
                       family == AF_INET ? (void*)&v4.sin_addr : (void*)&v6.sin6_addr) != 1)
             throw std::runtime_error("Enter an IPv4 or IPv6 address");
+        if (s.encrypted) secure = std::make_unique<TlsServer>(s.identity);
         config = s;
         listener = socket(family, SOCK_STREAM, IPPROTO_TCP);
-        if (listener == invalid) throw std::runtime_error("Cannot create TCP listener");
+        if (listener == invalid) {
+            stop();
+            throw std::runtime_error("Cannot create TCP listener");
+        }
 #ifdef _WIN32
         option(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
 #else
@@ -407,6 +457,48 @@ struct Server::Impl {
             }
         }
     }
+    // VeNCrypt 0.2 with its X509Vnc type: TLS first, then the password as usual.
+    // It is the only offer, so a viewer cannot fall back to an open connection.
+    void encrypt(Peer& peer, Wire& wire, int minor) {
+        constexpr Byte vencrypt = 19;
+        constexpr std::uint32_t x509Vnc = 261;
+        try {
+            Packet p;
+            if (minor < 7) {
+                p.u32(0);
+                p.text("This server requires encryption");
+                wire.write(p);
+                throw Closed{};
+            }
+            p.u8(1);
+            p.u8(vencrypt);
+            wire.write(p);
+            if (wire.u8() != vencrypt) throw Closed{};
+            p.clear();
+            p.u16(2); // Version 0.2
+            wire.write(p);
+            bool known = wire.u16() == 2;
+            p.clear();
+            p.u8(known ? 0 : 255);
+            if (known) {
+                p.u8(1);
+                p.u32(x509Vnc);
+            }
+            wire.write(p);
+            if (!known) throw Closed{};
+            known = wire.u32() == x509Vnc;
+            wire.write(Bytes{Byte(known)});
+            if (!known) throw Closed{};
+            wire.encrypt(*secure);
+        } catch (const Closed&) {
+            if (!peer.cancel)
+                events.log("No encrypted session with " + peer.name +
+                           ". Its viewer may not support VeNCrypt X509Vnc.");
+            throw;
+        }
+        // Leave time to check an unknown certificate and enter the password.
+        wire.deadline = Clock::now() + 60s;
+    }
     void authenticate(Peer& peer, Wire& wire) {
         constexpr char version[] = "RFB 003.008\n";
         wire.write({reinterpret_cast<const Byte*>(version), 12});
@@ -422,7 +514,10 @@ struct Server::Impl {
         if (minor < 3) throw Closed{};
         Packet p;
         p.reserve(32);
-        if (minor >= 7) {
+        if (secure) {
+            encrypt(peer, wire, minor);
+            wire.write(nonce);
+        } else if (minor >= 7) {
             p.u8(1);
             p.u8(2);
             wire.write(p);
@@ -496,7 +591,8 @@ struct Server::Impl {
             }
             ++viewers;
             events.connected();
-            events.log("Connected from " + peer.name + (config.viewOnly ? " (view only)" : " (interactive)"));
+            events.log("Connected from " + peer.name + (config.viewOnly ? " (view only" : " (interactive") +
+                       (secure ? ", encrypted)" : ")"));
             Rect screen = initialize(peer, wire);
             writer = std::thread([&, screen] {
                 try {

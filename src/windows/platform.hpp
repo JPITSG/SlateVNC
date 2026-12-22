@@ -15,6 +15,12 @@ inline Text widen(const std::string& s) {
 }
 bool load(Preferences&);
 bool save(const Preferences&);
+// The key that viewers recognize this PC by. Loading fails if none is usable.
+bool load(Identity&);
+bool save(const Identity&);
+// The encryption choice, saved as soon as it changes.
+bool encryption();
+bool encryption(bool);
 bool autoStart();
 bool autoStart(bool);
 bool darkTheme();

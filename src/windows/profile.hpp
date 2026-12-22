@@ -1,5 +1,6 @@
 #pragma once
 #include "server.hpp"
+#include <stdexcept>
 #include <string_view>
 
 namespace slate {
@@ -12,6 +13,7 @@ struct Preferences {
 };
 
 // The caller protects the complete profile with DPAPI and wipes this buffer.
+// The encryption choice and key are separate values, saved without a profile.
 inline std::wstring profileText(const Preferences& p) {
     std::wstring plain = L"2\n" + std::wstring(p.settings.address.begin(), p.settings.address.end()) + L"\n" +
                          std::to_wstring(p.settings.port) + L"\n" + std::to_wstring(p.fps) + L"\n" +
@@ -63,6 +65,32 @@ inline bool parseProfile(std::wstring_view rest, Preferences& target) {
         target = p;
         return true;
     } catch (...) {
+        return false;
+    }
+}
+
+// The length of the private key in two bytes, the key, then the certificate.
+inline Bytes identityBytes(const Identity& identity) {
+    const auto &key = identity.key, &certificate = identity.certificate;
+    Bytes out{Byte(key.size() >> 8), Byte(key.size())};
+    out.reserve(2 + key.size() + certificate.size());
+    out.insert(out.end(), key.begin(), key.end());
+    out.insert(out.end(), certificate.begin(), certificate.end());
+    return out;
+}
+inline bool parseIdentity(View data, Identity& target) {
+    if (data.size() < 2) return false;
+    size_t size = data[0] << 8 | data[1];
+    data = data.subspan(2);
+    if (size > data.size()) return false;
+    try {
+        Identity result;
+        result.key.assign(data.begin(), data.begin() + size);
+        result.certificate.assign(data.begin() + size, data.end());
+        TlsServer test(result);
+        target = result;
+        return true;
+    } catch (const std::exception&) {
         return false;
     }
 }

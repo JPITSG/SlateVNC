@@ -17,8 +17,7 @@ Password::~Password() {
 bool Password::valid() const {
     return std::all_of(value.begin(), value.end(), [](Byte c) { return c >= 32 && c < 127; });
 }
-Block challenge() {
-    Block out;
+void randomize(std::span<Byte> out) {
 #ifdef _WIN32
     if (BCryptGenRandom(nullptr, out.data(), ULONG(out.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
 #else
@@ -26,6 +25,10 @@ Block challenge() {
              .read(reinterpret_cast<char*>(out.data()), out.size()))
 #endif
         throw std::runtime_error("Random number generator unavailable");
+}
+Block challenge() {
+    Block out;
+    randomize(out);
     return out;
 }
 

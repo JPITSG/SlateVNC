@@ -14,7 +14,7 @@
 ## Quick start
 
 > [!WARNING]
-> Use a VPN or SSH tunnel for remote access. Slate VNC requires a password, but [classic VNC authentication](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.2.2) leaves screen, input, and clipboard traffic unencrypted. Never expose the listening port directly to the internet.
+> Use a VPN or SSH tunnel for remote access. Slate VNC always requires a password, but [classic VNC authentication](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.2.2) leaves screen, input, and clipboard traffic unencrypted unless you turn on [Encryption](#encrypted-connections). Never expose the listening port directly to the internet, even with encryption.
 
 1. Run `SlateVNC.exe`, then click its icon in the Windows system tray. Check the hidden icons if needed. On first launch, only the primary display is selected and sharing is off.
 2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one. The **Shared view** diagram uses the same numbers, with green monitors for included displays and gray monitors for private ones.
@@ -39,13 +39,23 @@ Click the eye in **Password · saved** to check your password. Click it again to
 | Adjust performance | Stop the server to change **GPU capture** or the frame rate limit. Start with the default 60 fps and use Tight encoding with full color in the viewer. |
 
 <details>
-<summary>See an active view-only session</summary>
+<summary>See an active encrypted, view-only session</summary>
 
-![Slate VNC reporting one local viewer, GDI capture, and the Disconnect all and Stop server controls](docs/connected.png)
+![Slate VNC reporting one encrypted local viewer, the encryption key, GDI capture, and the Disconnect all and Stop server controls](docs/connected.png)
 
-This screenshot shows a loopback connection to the release executable. The screenshots above use sample displays. All three were captured under Wine.
+This screenshot shows an encrypted loopback connection to the release executable. The screenshots above use sample displays. All three were captured under Wine.
 
 </details>
+
+## Encrypted connections
+
+Tick **Encryption** in the **Connection** panel to protect the screen, input, clipboard, and sign-in with TLS. Stop the server first if it is running. Slate VNC saves the choice as soon as you make it and keeps it across restarts. It is off by default.
+
+While encryption is on, every viewer must use it. The viewer needs to support VeNCrypt with X.509 certificates and VNC passwords (**X509Vnc**) and let you accept a self-signed certificate. [TigerVNC Viewer](https://tigervnc.org/) works. Viewers without this support cannot connect until you turn encryption off, and **Activity** shows when one tries.
+
+The first time you connect, TigerVNC warns that the certificate comes from an unknown authority and does not match the host name. Both are expected. Compare the `pin-sha256` value in the warning with **Encryption key pin-sha256** in **Activity** on the sharing PC. If they match, choose **Yes**. Current versions remember the key and warn you if it ever changes.
+
+## Privacy
 
 An unfamiliar monitor stays private. If the last selected monitor disappears or Windows locks the session, Slate VNC disconnects viewers. Monitor selection limits capture and pointer targets. Keyboard focus and the clipboard still belong to the whole Windows session. **Text clipboard** is off by default.
 
@@ -65,7 +75,7 @@ Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under
 - **Lossless updates.** Full-color mode preserves captured RGB values. Slate VNC can send a change as small as one pixel and compresses large Tight, ZRLE and Zlib updates on up to four threads.
 - **Fast scrolling.** Viewers that support CopyRect can reuse pixels they already have. Slate VNC verifies the moved area before copying it and sends new rows separately.
 - **GPU capture.** Slate VNC can keep sending desktop changes with GDI while GPU capture starts. Each compatible display switches to DXGI Desktop Duplication when its first full image is ready. Rotated or unsupported displays stay on GDI. Frame rate limits range from 30 to 144 fps.
-- **Standard VNC.** The server supports RFB 3.3, 3.7, and 3.8 over TCP with Raw, Hextile, Zlib, ZRLE, lossless Tight, CopyRect and solid RRE fills.
+- **Standard VNC.** The server supports RFB 3.3, 3.7, and 3.8 over TCP, optional VeNCrypt TLS encryption, and Raw, Hextile, Zlib, ZRLE, lossless Tight, CopyRect and solid RRE fills.
 
 See the [reference](docs/reference.md) for monitor behavior, settings storage, and protocol extensions. The [testing guide](docs/testing.md) includes compatibility results, benchmarks, and a latency probe.
 

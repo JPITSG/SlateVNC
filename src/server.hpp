@@ -1,5 +1,6 @@
 #pragma once
 #include "auth.hpp"
+#include "tls.hpp"
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -15,6 +16,8 @@ struct Settings {
     int port = 5900;
     Password password;
     bool viewOnly = true, clipboard = false;
+    bool encrypted = false; // Refuse viewers that cannot use TLS.
+    Identity identity;      // Needed for encryption only.
 };
 
 using ClientId = std::uint64_t;

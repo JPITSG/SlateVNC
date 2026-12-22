@@ -31,6 +31,7 @@ enum Action {
     Pass,
     RevealPassword,
     Addresses,
+    Encryption,
     ViewOnly,
     Clipboard,
     GPU,
@@ -250,7 +251,8 @@ struct App final : Events {
         n.uCallbackMessage = trayEvent;
         n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         n.hIcon = blink && stats.viewers ? live : normal;
-        auto tip = L"Slate VNC · " + status() + (running() ? L" · " + endpoint() : L"");
+        auto tip = L"Slate VNC · " + status() + (running() ? L" · " + endpoint() : L"") +
+                   (running() && prefs.settings.encrypted ? L" · Encrypted" : L"");
         lstrcpynW(n.szTip, tip.c_str(), 128);
         if (remove) {
             Shell_NotifyIconW(NIM_DELETE, &n);
@@ -465,6 +467,7 @@ struct App final : Events {
         night = darkTheme();
         startup = autoStart();
         bool loaded = load(prefs);
+        prefs.settings.encrypted = encryption();
         active = displays();
 #endif
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
@@ -552,17 +555,28 @@ struct App final : Events {
         }
         bool local = s.address == "::1" || s.address.rfind("127.", 0) == 0;
         if (!local && !resume && (changes || !prefs.settings.password.valid())) {
-            if (MessageBoxW(
-                    hwnd,
-                    L"Classic VNC does not encrypt screen, keyboard or clipboard data.\n\n"
-                    L"Use a trusted private network or VPN. Never forward this port to the internet.\n\n"
-                    L"Start listening on the selected address?",
-                    L"Network access", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+            const Text warning =
+                s.encrypted ? L"Encryption protects the connection, but anyone who can reach this port can "
+                              L"still try to guess the eight-character VNC password."
+                            : L"Encryption is off. Others on the network could read screen, keyboard and "
+                              L"clipboard data.";
+            if (MessageBoxW(hwnd,
+                            (warning +
+                             L"\n\nUse a trusted private network or VPN. Never forward this port to the "
+                             L"internet.\n\nStart listening on the selected address?")
+                                .c_str(),
+                            L"Network access", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
                 return;
         }
         try {
             // Check authentication before opening the listener.
             response(challenge(), s.password);
+            if (s.encrypted && s.identity.key.empty() && !load(s.identity)) {
+                s.identity = createIdentity();
+                if (!save(s.identity))
+                    throw std::runtime_error("Windows could not protect and save the encryption key");
+                record(L"Created an encryption key for this PC");
+            }
             try {
                 server.start(s);
             } catch (const BindError&) {
@@ -595,7 +609,9 @@ struct App final : Events {
             activateLayout();
             previous = {};
             record(L"Listening on " + endpoint() +
-                   (s.viewOnly ? L"  ·  View only" : L"  ·  Remote control enabled"));
+                   (s.viewOnly ? L"  ·  View only" : L"  ·  Remote control enabled") +
+                   (s.encrypted ? L"  ·  Encrypted" : L""));
+            if (s.encrypted) record(L"Encryption key pin-sha256  ·  " + widen(keyPin(s.identity)));
         } catch (const std::exception& e) {
             cancelRetry();
             server.stop();
@@ -710,7 +726,10 @@ struct App final : Events {
                 L"Settings are saved when you start. Display changes apply immediately while running.\n\n"
                 L"Connect your viewer to the bind address and port. For all interfaces, use this PC’s "
                 L"network address. "
-                L"Use a VPN or SSH tunnel on untrusted networks. Classic VNC is unencrypted.\n\n"
+                L"Use a VPN or SSH tunnel on untrusted networks.\n\n"
+                L"Encryption protects the connection with TLS and admits only viewers that support it, such "
+                L"as TigerVNC. The first time, compare the key your viewer shows with the one in "
+                L"Activity.\n\n"
                 L"Click X to hide Slate VNC in the system tray. Click the icon to reopen it. A flashing red "
                 L"icon means a viewer is connected. Right-click to stop sharing or exit. "
                 L"Start server and Stop server also set the state for the next launch.\n\n"
@@ -743,6 +762,21 @@ struct App final : Events {
         case Addresses:
         case Fps:
             if (!serverEnabled()) popup(id);
+            break;
+        case Encryption:
+            if (!serverEnabled()) {
+                bool& on = prefs.settings.encrypted;
+#ifndef SLATE_UI_TEST
+                if (!encryption(!on)) {
+                    message(L"Windows could not save the encryption setting. It has not changed.", true);
+                    break;
+                }
+#endif
+                on = !on;
+                if (!on) changed(); // Ask again before an open connection reaches the network.
+                message(on ? L"Encryption is on. Only viewers that support TLS can connect."
+                           : L"Encryption is off. Viewers connect without protection.");
+            }
             break;
         case ViewOnly:
             if (!serverEnabled()) {
@@ -1049,8 +1083,13 @@ struct App final : Events {
         edit(2, !prefs.settings.password.valid() ? L"Password  ·  8 characters"
                 : GetWindowTextLengthW(edits[2]) ? L"Password  ·  new"
                                                  : L"Password  ·  saved");
-        g.icon(Lock, 37, y + 124, 15, t.muted);
-        g.label({59, y + 116, mid - 87, 31}, L"Unencrypted session. Use a private network or secure tunnel.",
+        const bool encrypted = prefs.settings.encrypted;
+        int lock = 37 + 24 + g.width(L"Encryption", Small) + 20;
+        check(Encryption, 37, y + 120, lock - 37 - 10, L"Encryption", encrypted, !serverEnabled());
+        g.icon(Lock, lock, y + 124, 15, encrypted ? t.green : t.muted);
+        g.label({lock + 21, y + 116, mid - 28 - lock - 21, 31},
+                encrypted ? L"Viewers need TLS support, as in TigerVNC."
+                          : L"Off. Use a private network or secure tunnel.",
                 Small, t.subtle);
         int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
         g.label({rx, y + 9, 166, 28}, L"Session", Strong, t.text);
@@ -1104,10 +1143,12 @@ struct App final : Events {
             if (retries)
                 note = L"Waiting for the saved address and port.";
             else if (running())
-                note = locked              ? L"Session locked"
-                       : !selected.valid() ? L"Waiting for a selected display"
-                                           : endpoint() + (prefs.settings.viewOnly ? L"  ·  View only"
-                                                                                   : L"  ·  Remote control");
+                note = locked ? L"Session locked"
+                       : !selected.valid()
+                           ? L"Waiting for a selected display"
+                           : endpoint() +
+                                 (prefs.settings.viewOnly ? L"  ·  View only" : L"  ·  Remote control") +
+                                 (prefs.settings.encrypted ? L"  ·  Encrypted" : L"");
             else if (!prefs.settings.password.valid() && !GetWindowTextLengthW(edits[2]))
                 note = L"Set a VNC password to start sharing.";
             else

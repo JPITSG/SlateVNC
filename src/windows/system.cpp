@@ -29,6 +29,29 @@ struct Secret {
         }
     }
 };
+// Keep each value in one DPAPI blob for this Windows account, so a failure
+// cannot leave it partially updated. Wipes the data it was given.
+bool protect(const wchar_t* name, void* data, size_t size) {
+    Registry r(keyPath);
+    DATA_BLOB plain{DWORD(size), static_cast<BYTE*>(data)};
+    Secret secret;
+    bool encrypted = CryptProtectData(&plain, L"Slate VNC", nullptr, nullptr, nullptr,
+                                      CRYPTPROTECT_UI_FORBIDDEN, &secret.blob);
+    SecureZeroMemory(data, size);
+    return r.key && encrypted &&
+           RegSetValueExW(r.key, name, 0, REG_BINARY, secret.blob.pbData, secret.blob.cbData) ==
+               ERROR_SUCCESS;
+}
+bool unprotect(const wchar_t* name, Secret& secret) {
+    Bytes raw(65536);
+    DWORD size = DWORD(raw.size());
+    if (RegGetValueW(HKEY_CURRENT_USER, keyPath, name, RRF_RT_REG_BINARY, nullptr, raw.data(), &size) !=
+        ERROR_SUCCESS)
+        return false;
+    DATA_BLOB data{size, raw.data()};
+    return CryptUnprotectData(&data, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                              &secret.blob);
+}
 Text startupCommand() {
     wchar_t path[32768]{};
     DWORD n = GetModuleFileNameW(nullptr, path, 32768);
@@ -73,32 +96,38 @@ void setDark(bool dark) {
     if (r.key) RegSetValueExW(r.key, L"Dark", 0, REG_DWORD, reinterpret_cast<BYTE*>(&v), sizeof(v));
 }
 
-// Write the whole profile as one per-user DPAPI blob to avoid partially updated settings.
-bool save(const Preferences& p) {
+bool encryption() {
+    DWORD value = 0, size = sizeof(value);
+    auto rc =
+        RegGetValueW(HKEY_CURRENT_USER, keyPath, L"Encryption", RRF_RT_REG_DWORD, nullptr, &value, &size);
+    // A choice that exists but cannot be read must not expose the desktop.
+    return rc == ERROR_SUCCESS ? value != 0 : rc != ERROR_FILE_NOT_FOUND;
+}
+bool encryption(bool enabled) {
     Registry r(keyPath);
-    if (!r.key || !p.settings.password.valid()) return false;
+    DWORD v = enabled;
+    return r.key && RegSetValueExW(r.key, L"Encryption", 0, REG_DWORD, reinterpret_cast<BYTE*>(&v),
+                                   sizeof(v)) == ERROR_SUCCESS;
+}
+
+bool save(const Preferences& p) {
+    if (!p.settings.password.valid()) return false;
     Text plain = profileText(p);
-    DATA_BLOB data{DWORD(plain.size() * 2), reinterpret_cast<BYTE*>(plain.data())};
-    Secret secret;
-    bool encrypted = CryptProtectData(&data, L"Slate VNC", nullptr, nullptr, nullptr,
-                                      CRYPTPROTECT_UI_FORBIDDEN, &secret.blob);
-    SecureZeroMemory(data.pbData, data.cbData);
-    return encrypted && RegSetValueExW(r.key, L"Profile", 0, REG_BINARY, secret.blob.pbData,
-                                       secret.blob.cbData) == ERROR_SUCCESS;
+    return protect(L"Profile", plain.data(), plain.size() * sizeof(wchar_t));
 }
 bool load(Preferences& target) {
-    Bytes raw(65536);
-    DWORD size = DWORD(raw.size());
-    if (RegGetValueW(HKEY_CURRENT_USER, keyPath, L"Profile", RRF_RT_REG_BINARY, nullptr, raw.data(), &size) !=
-        ERROR_SUCCESS)
-        return false;
-    DATA_BLOB data{size, raw.data()};
     Secret s;
-    if (!CryptUnprotectData(&data, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &s.blob) ||
-        s.blob.cbData % 2)
-        return false;
-    std::wstring_view rest(reinterpret_cast<wchar_t*>(s.blob.pbData), s.blob.cbData / 2);
+    if (!unprotect(L"Profile", s) || s.blob.cbData % sizeof(wchar_t)) return false;
+    std::wstring_view rest(reinterpret_cast<wchar_t*>(s.blob.pbData), s.blob.cbData / sizeof(wchar_t));
     return parseProfile(rest, target);
+}
+bool save(const Identity& identity) {
+    Bytes plain = identityBytes(identity);
+    return protect(L"Identity", plain.data(), plain.size());
+}
+bool load(Identity& target) {
+    Secret s;
+    return unprotect(L"Identity", s) && parseIdentity({s.blob.pbData, s.blob.cbData}, target);
 }
 std::vector<std::string> addresses() {
     std::vector<std::string> ip = {"127.0.0.1", "::1", "0.0.0.0", "::"};

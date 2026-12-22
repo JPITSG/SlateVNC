@@ -1,11 +1,9 @@
 #pragma once
 #include "frame.hpp"
 #include <functional>
-#include <span>
 #include <zlib.h>
 
 namespace slate {
-using View = std::span<const Byte>;
 using Send = std::function<void(View)>;
 struct Packet : Bytes {
     void u8(unsigned v) { push_back(Byte(v)); }

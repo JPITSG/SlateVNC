@@ -32,6 +32,9 @@ struct Observer : Events {
 };
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
+    // A last argument of "tls" serves encrypted connections.
+    bool encrypted = std::string(argv[argc - 1]) == "tls";
+    argc -= encrypted;
     Observer events;
     events.trace = argc > 2 && std::string(argv[2]) == "trace";
     Server server(events);
@@ -40,6 +43,8 @@ int main(int argc, char** argv) {
     s.password.value = {'T', 'e', 's', 't', '1', '2', '3', '!'};
     s.viewOnly = argc > 2;
     s.clipboard = true;
+    s.encrypted = encrypted;
+    if (encrypted) s.identity = createIdentity();
     std::uint64_t epoch = 0;
     unsigned sequence = 0;
     int top = 0;
@@ -64,6 +69,7 @@ int main(int argc, char** argv) {
     server.start(s);
     create(131, 75);
     events.print("ready");
+    if (encrypted) events.print(keyPin(s.identity));
     for (std::string cmd; std::getline(std::cin, cmd);) {
         if (cmd == "quit") break;
         if (cmd == "resize") create(90, 65);

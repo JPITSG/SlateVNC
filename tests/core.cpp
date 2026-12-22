@@ -304,6 +304,41 @@ int main() {
         CHECK(!parseProfile(L"2\n::1\n5910\n90\n0111\na\nshort", empty));
         CHECK(!empty.serverEnabled && !empty.settings.password.valid());
     }
+    {
+        auto unusable = [](const Identity& identity) {
+            try {
+                TlsServer server(identity);
+                return false;
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        };
+        const Identity first = createIdentity(), second = createIdentity();
+        CHECK(!unusable(first) && keyPin(first).size() == 44 && keyPin(first) != keyPin(second));
+        Identity loaded;
+        Bytes saved = identityBytes(first);
+        CHECK(parseIdentity(saved, loaded) && loaded.key == first.key);
+        CHECK(loaded.certificate == first.certificate && keyPin(loaded) == keyPin(first));
+        // Neither damage nor a certificate for another key may replace a usable identity.
+        CHECK(unusable({}) && unusable({first.key, second.certificate}) && unusable({first.key, {}}));
+        for (size_t size : {size_t(0), size_t(1), size_t(2), size_t(60), saved.size() - 1})
+            CHECK(!parseIdentity(View(saved).first(size), loaded));
+        CHECK(!parseIdentity(identityBytes({second.key, first.certificate}), loaded));
+        CHECK(loaded.key == first.key);
+
+        // Encryption without a usable key must not fall back to an open listener.
+        Events events;
+        Server server(events);
+        Settings settings;
+        settings.password = password;
+        settings.encrypted = true;
+        try {
+            server.start(settings);
+            CHECK(false);
+        } catch (const std::runtime_error&) {
+        }
+        CHECK(!server.running());
+    }
     Block n{};
     for (int i = 0; i < 16; ++i)
         n[i] = Byte(i);

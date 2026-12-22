@@ -3,19 +3,25 @@
 Shared viewer only. No desktop input, clipboard writes, image decoding or files.
 """
 import argparse
+import base64
+import contextlib
 import getpass
+import hashlib
 import math
 import socket
+import ssl
 import statistics
 import time
 from struct import pack, unpack
 
 from Crypto.Cipher import DES
+from Crypto.PublicKey import ECC
 
 VERSION = b"RFB 003.008\n"
 ENCODINGS = {"tight": 7, "zrle": 16, "zlib": 6, "raw": 0}
 PIXEL_FORMAT = pack(">4B3H3Bxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 FENCE = -312
+VENCRYPT, X509_VNC = 19, 261
 REQUEST = 0x80000000
 now = time.perf_counter
 
@@ -41,6 +47,7 @@ class Probe:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = sock
         self.stream = stream
+        self.pin = None
         self.count = 0
 
     def read(self, size):
@@ -61,11 +68,38 @@ class Probe:
     def word(self):
         return unpack(">I", self.read(4))[0]
 
+    def close(self):
+        self.stream.close()
+        self.sock.close()
+
+    def encrypt(self):
+        # VeNCrypt 0.2 with X509Vnc. The server waits for every reply, so the
+        # stream cannot have buffered any part of the TLS handshake.
+        self.sock.sendall(b"\x13")
+        check(self.read(2) == b"\0\x02", "Expected VeNCrypt 0.2")
+        self.sock.sendall(b"\0\x02")
+        check(self.byte() == 0, "VeNCrypt 0.2 refused")
+        check(X509_VNC in [self.word() for _ in range(self.byte())], "X509Vnc required")
+        self.sock.sendall(pack(">I", X509_VNC))
+        check(self.byte() == 1, "X509Vnc refused")
+        # The certificate is self-signed. Show its key for the user to compare.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        self.sock = context.wrap_socket(self.sock)
+        self.stream = self.sock.makefile("rb", buffering=65536)
+        public = ECC.import_key(self.sock.getpeercert(True)).public_key().export_key(format="DER")
+        self.pin = base64.b64encode(hashlib.sha256(public).digest()).decode()
+
     def login(self, key):
         check(self.read(12) == VERSION, "Expected RFB 3.8")
         self.sock.sendall(VERSION)
-        check(2 in self.read(self.byte()), "VNC authentication required")
-        self.sock.sendall(b"\x02")
+        offered = self.read(self.byte())
+        check(2 in offered or VENCRYPT in offered, "VNC authentication required")
+        if VENCRYPT in offered:
+            self.encrypt()
+        else:
+            self.sock.sendall(b"\x02")
         self.sock.sendall(DES.new(key, DES.MODE_ECB).encrypt(self.read(16)))
         check(self.word() == 0, "Authentication failed")
         self.authenticated = now()
@@ -174,26 +208,29 @@ def first_frame(probe, key, encoding, started):
     return auth, requested, first, end, size
 
 
+def connect(args):
+    sock = socket.create_connection((args.host, args.port), timeout=10)
+    return contextlib.closing(Probe(sock, sock.makefile("rb", buffering=65536)))
+
+
 def startup(args, key):
     auth, first, complete, changes = [], [], [], []
     for i in range(args.samples):
         if i:
             time.sleep(0.5)
         started = now()
-        with socket.create_connection((args.host, args.port), timeout=10) as sock:
-            with sock.makefile("rb", buffering=65536) as stream:
-                probe = Probe(sock, stream)
-                login, request, begin, end, _ = first_frame(probe, key, args.encoding, started)
-                auth.append(login)
-                first.append(request + begin)
-                complete.append(request + end)
-                # Ask immediately, before any fence probes or forced refreshes.
-                if args.observe:
-                    sock.settimeout(args.observe)
-                    try:
-                        changes.append(probe.update(probe.width, probe.height, True)[0])
-                    except socket.timeout:
-                        pass  # A static desktop may never send another update.
+        with connect(args) as probe:
+            login, request, begin, end, _ = first_frame(probe, key, args.encoding, started)
+            auth.append(login)
+            first.append(request + begin)
+            complete.append(request + end)
+            # Ask immediately, before any fence probes or forced refreshes.
+            if args.observe:
+                probe.sock.settimeout(args.observe)
+                try:
+                    changes.append(probe.update(probe.width, probe.height, True)[0])
+                except socket.timeout:
+                    pass  # A static desktop may never send another update.
     print("From connection start to authentication:", stats(auth))
     print("From connection start to first update byte:", stats(first))
     print("From connection start to complete first frame:", stats(complete))
@@ -203,10 +240,11 @@ def startup(args, key):
             print("  Request to first byte including wait for change:", stats(changes))
 
 
-def measure(sock, infile, key, args, started):
-    probe = Probe(sock, infile)
+def measure(probe, key, args, started):
     auth, requested, first, end, size = first_frame(probe, key, args.encoding, started)
     w, h = probe.width, probe.height
+    if probe.pin:
+        print(f"{probe.sock.version()} {probe.sock.cipher()[0]}  key pin-sha256 {probe.pin}")
     print(f"Shared view {w} x {h}")
     print(f"From connection start   authenticated={auth:.2f} ms  first byte={requested+first:.2f} ms  "
           f"complete={requested+end:.2f} ms")
@@ -247,9 +285,8 @@ def main():
     if args.startup:
         return startup(args, key)
     started = now()
-    with socket.create_connection((args.host, args.port), timeout=10) as sock:
-        with sock.makefile("rb", buffering=65536) as stream:
-            measure(sock, stream, key, args, started)
+    with connect(args) as probe:
+        measure(probe, key, args, started)
 
 
 if __name__ == "__main__":
