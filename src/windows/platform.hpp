@@ -23,6 +23,8 @@ std::vector<std::string> addresses();
 enum class DisplayQuery { Details, Capture };
 std::vector<Display> displays(DisplayQuery query = DisplayQuery::Details);
 bool setText(HWND, const Text&);
+// Where a notification icon is visible on the taskbar, or empty.
+Rect trayIconArea(HWND owner, UINT id);
 std::optional<std::string> clipboardText(HWND);
 class Input {
     std::mutex guard;
@@ -44,6 +46,7 @@ class Capture {
     std::uint64_t epoch{};
     std::mutex idle;
     std::condition_variable_any arrival;
+    Rect quiet; // Desktop coordinates, guarded by "idle".
     std::jthread worker;
     void loop(std::stop_token, Layout, std::uint64_t, bool, int);
 
@@ -53,6 +56,9 @@ class Capture {
     ~Capture();
     void wake();
     void pause();
+    // Slate VNC flashes its tray icon while viewers are connected. Leave that
+    // out of their updates, where it would look like activity on the desktop.
+    void ignore(Rect desktop);
     void configure(const Layout&, bool hardware, int fps, bool hold = false);
 };
 } // namespace slate

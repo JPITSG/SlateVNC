@@ -512,7 +512,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
 void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int encoding, const Format& fmt,
                      bool localCursor, bool shape, bool position, const Send& send,
                      const UpdateExtras& extras) {
-    bool adaptive = encoding == Zrle && extras.zlib && fmt.rgbx();
+    bool adaptive = extras.canvas(encoding, fmt);
     Mode mode = !adaptive ? Mode::Default : extras.rre ? Mode::RGBXWithFill : Mode::RGBX;
     // Limit time to the first write, scratch memory and Tight's 22-bit lengths.
     std::vector<Rect> chunks;

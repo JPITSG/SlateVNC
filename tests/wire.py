@@ -505,9 +505,13 @@ def test_rgbx_viewer():
         # A burst of disjoint Zlib blocks must be readable by the same
         # decompressor before and after serial, mixed-encoding frames.
         for _ in range(3):
-            signal("patches")
-            assert check().count(6) == 128
+            signal("spots")
+            assert check().count(6) == 35
             assert 6 in check(False)
+            # Neighboring changes arrive together, whatever tiles they cross.
+            signal("patches")
+            kinds = check()
+            assert 6 in kinds and len(kinds) <= 8
         signal("change")
         assert check() == [0]
 
@@ -566,6 +570,91 @@ def test_initial_strips():
                             assert 0 < w*h <= 16384
                         result.extend(decode(s, kind, stream, w, h))
                     assert result == expected
+
+
+def test_paused_capture():
+    # A viewer that stops asking lets capture pause. Its next request must
+    # wait for a new look at the desktop, never receive the old image.
+    def pause(expected):
+        signal("pause", wait=False)
+        assert events.readline().strip() == expected
+        assert events.readline().strip() == "ok"
+
+    def silent(sock):
+        # The server replies to the Fence but sends no update before it.
+        sock.sendall(fence(0x80000000, b"held"))
+        assert read(sock, 13) == fence(0, b"held")
+
+    with fixture() as (port, signal, events), connect(port) as sock:
+        sock.sendall(enc(0, -223, -312))
+        assert read(sock, 9) == fence(0x80000001)
+        sock.sendall(request())
+        assert header(sock) == (0, 0, 131, 75, 0)
+        read(sock, 131*75*4)
+        silent(sock)
+        pause("paused")
+        silent(sock)
+        sock.sendall(request(1))
+        assert events.readline().strip() == "wanted"
+        pause("busy")
+        signal("change")
+        silent_until = time.monotonic() + 0.2
+        sock.settimeout(0.2)
+        try:
+            assert not sock.recv(1), "sent an image before capture resumed"
+        except socket.timeout:
+            assert time.monotonic() >= silent_until - 0.05
+        sock.settimeout(4)
+        signal("resume")
+        assert header(sock) == (70, 1, 1, 1, 0)
+        assert read(sock, 4) == b"\xff\xff\xff\0"
+        # Nothing changed this time. A full request still gets its answer and
+        # an incremental one stays open for the next change.
+        for full in (True, False):
+            silent(sock)
+            pause("paused")
+            sock.sendall(request(not full))
+            assert events.readline().strip() == "wanted"
+            signal("resume")
+            if full:
+                assert header(sock) == (0, 0, 131, 75, 0)
+                read(sock, 131*75*4)
+        silent(sock)
+        pause("busy")
+        signal("cursor")
+        assert header(sock) == (32, 55, 2, 1, 0)
+        read(sock, 8)
+        silent(sock)
+        pause("paused")
+        # Another viewer connecting wakes capture for its first image.
+        with connect(port) as other:
+            other.sendall(enc(0, -312))
+            assert read(other, 9) == fence(0x80000001)
+            other.sendall(request())
+            assert events.readline().strip() == "wanted"
+            signal("resume")
+            assert header(other) == (0, 0, 131, 75, 0)
+            read(other, 131*75*4)
+            other.sendall(request(1))
+            for _ in range(2):  # The second reply follows the request itself.
+                silent(other)
+            pause("busy")
+        # A disconnected viewer no longer counts as waiting.
+        end = time.monotonic() + 2
+        while True:
+            signal("pause", wait=False)
+            state = events.readline().strip()
+            assert events.readline().strip() == "ok"
+            if state == "paused":
+                break
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        # A new layout discards the old image and the pause with it.
+        signal("resize")
+        sock.sendall(request())
+        assert header(sock) == (0, 0, 90, 65, -223)
+        assert header(sock) == (0, 0, 90, 65, 0)
+        read(sock, 90*65*4)
 
 
 def test_held_connections():
@@ -762,5 +851,6 @@ if __name__ == "__main__":
     test_tight_batches()
     test_rgbx_viewer()
     test_initial_refresh()
+    test_paused_capture()
     test_held_connections()
     test_protocol()

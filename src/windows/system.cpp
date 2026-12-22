@@ -1,5 +1,6 @@
 #include "platform.hpp"
 #include <iphlpapi.h>
+#include <shellapi.h>
 #include <wincrypt.h>
 #include <cstring>
 #include <array>
@@ -193,6 +194,24 @@ std::vector<Display> displays(DisplayQuery query) {
             }
     }
     return list;
+}
+Rect trayIconArea(HWND owner, UINT id) {
+    NOTIFYICONIDENTIFIER icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = owner;
+    icon.uID = id;
+    RECT r{};
+    if (Shell_NotifyIconGetRect(&icon, &r) != S_OK || r.right - r.left > 128 || r.bottom - r.top > 128)
+        return {};
+    // Never hold back changes in a window that covers the taskbar.
+    HWND top = GetAncestor(WindowFromPoint({r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2}),
+                           GA_ROOT);
+    wchar_t name[64]{};
+    if (!top || !GetClassNameW(top, name, 64)) return {};
+    for (auto* taskbar : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
+                          L"TopLevelWindowForOverflowXamlIsland"})
+        if (!lstrcmpW(name, taskbar)) return {r.left, r.top, r.right - r.left, r.bottom - r.top};
+    return {};
 }
 bool setText(HWND owner, const Text& value) {
     if (!OpenClipboard(owner)) return false;

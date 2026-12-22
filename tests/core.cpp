@@ -187,8 +187,88 @@ void testStreams() {
     }
 }
 
+void testCoalesce() {
+    using Areas = std::vector<Rect>;
+    auto join = [](Areas areas, Rect from = {}, Rect to = {}) {
+        coalesce(areas, from, to);
+        return areas;
+    };
+    // One line of text spans several tiles, each with its own bounds.
+    CHECK((join({{10, 70, 54, 11}, {64, 68, 64, 14}, {128, 70, 64, 9}, {192, 71, 30, 8}}) ==
+           Areas{{10, 68, 212, 14}}));
+    // A clock and a window at opposite ends of the screen stay apart.
+    Areas apart{{40, 40, 300, 200}, {1800, 1050, 60, 14}};
+    CHECK(join(apart) == apart);
+    // Both ends of a pointer move stay apart, each in one piece.
+    Rect from{100, 100, 32, 32}, to{160, 110, 32, 32};
+    Areas moved{{100, 100, 28, 28}, {128, 100, 4, 28},  {100, 128, 28, 4},
+                {128, 128, 4, 4},   {160, 110, 32, 18}, {160, 128, 32, 14}};
+    CHECK((join(moved, from, to) == Areas{from, to}));
+    CHECK(join(moved).size() == 1);
+    // A button lighting up below the pointer already covers it.
+    moved.push_back({150, 90, 90, 70});
+    CHECK((join(moved, from, to) == Areas{{150, 90, 90, 70}, from}));
+
+    // A flashing icon sends nothing by itself, wherever the tiles split it.
+    Layout l = selectDisplays({{L"d", L"", L"", {0, 0, 256, 128}}}, {L"d"});
+    Composer canvas(l, 1);
+    std::vector<Pixel> image(256 * 128, 0x202020), icon(16 * 16, 0xff0000);
+    canvas.blit(l.screen(), image.data(), 1024);
+    auto shown = canvas.publish();
+    Damage damage;
+    damage.take(*shown, l.screen(), true, true);
+    const Rect tray{120, 100, 16, 16};
+    Pixel text = 0xffffff, p;
+    auto blink = [&](Pixel color) {
+        std::fill(icon.begin(), icon.end(), color);
+        canvas.blit(tray, icon.data(), 64);
+    };
+    canvas.ignore({116, 96, 24, 24});
+    for (Pixel color : {0xff0000, 0x808080, 0xff0000}) {
+        blink(color);
+        CHECK(!canvas.publish());
+    }
+    // A change beside it goes out, along with the icon in that tile only.
+    canvas.blit({70, 70, 1, 1}, &text, 4);
+    shown = canvas.publish();
+    CHECK((shown && damage.take(*shown, l.screen(), false, true) == Areas{{70, 70, 58, 46}}));
+    shown->read({130, 105, 1, 1}, &p, false);
+    CHECK(p == 0x202020);
+    CHECK(!canvas.publish());
+    // Something else at that spot is shown again, including what was held back.
+    canvas.ignore({});
+    shown = canvas.publish();
+    CHECK((shown && damage.take(*shown, l.screen(), false, true) == Areas{{128, 100, 8, 16}}));
+    shown->read({130, 105, 1, 1}, &p, false);
+    CHECK(p == 0xff0000 && !canvas.publish());
+
+    std::mt19937 rng(5);
+    for (int step = 0; step < 200; ++step) {
+        Areas areas;
+        std::vector<bool> changed(320 * 200), sent(changed.size());
+        auto fill = [&](std::vector<bool>& map, Rect r) {
+            for (int y = r.y; y < r.bottom(); ++y)
+                std::fill_n(map.begin() + y * 320 + r.x, r.w, true);
+        };
+        for (int n = 1 + int(rng() % 40); n--;)
+            areas.push_back(intersect({0, 0, 320, 200}, {int(rng() % 319), int(rng() % 199),
+                                                         1 + int(rng() % 60), 1 + int(rng() % 30)}));
+        for (Rect r : areas)
+            fill(changed, r);
+        auto result = join(areas, areas[0], areas.back());
+        CHECK(!result.empty() && result.size() <= areas.size());
+        for (Rect r : result) {
+            CHECK(!r.empty() && intersect({0, 0, 320, 200}, r) == r);
+            fill(sent, r);
+        }
+        for (size_t i = 0; i < sent.size(); ++i)
+            CHECK(sent[i] || !changed[i]);
+    }
+}
+
 int main() {
     testStreams();
+    testCoalesce();
     using namespace std::chrono_literals;
     auto start = std::chrono::steady_clock::time_point{};
     for (int fps : {30, 60, 90, 120, 144}) {
@@ -423,6 +503,31 @@ int main() {
     canvas.blit({11, 51, 1, 1}, &color, 4);
     auto fourth = canvas.publish();
     CHECK((slow.take(*fourth, l.screen(), false, false) == std::vector<Rect>{{0, 0, 64, 64}}));
+    {
+        // With the image it last received, a slow viewer gets only the changes.
+        Damage exact;
+        exact.take(*first, l.screen(), true, false);
+        CHECK((exact.take(*fourth, l.screen(), false, false, first.get()) ==
+               std::vector<Rect>{{11, 50, 20, 2}}));
+        // A caret that blinks back between two updates changes nothing, and
+        // the next change is again relative to the current image.
+        auto shown = canvas.publish({1, 1, {}});
+        exact.take(*shown, l.screen(), false, false, fourth.get());
+        Pixel caret = 0x112233;
+        canvas.blit({40, 9, 1, 1}, &caret, 4);
+        CHECK(canvas.publish());
+        canvas.blit({40, 9, 1, 1}, source.data(), 4);
+        auto back = canvas.publish();
+        CHECK(back && exact.take(*back, l.screen(), false, false, shown.get()).empty());
+        canvas.blit({41, 9, 1, 1}, &caret, 4);
+        fourth = canvas.publish();
+        CHECK((exact.take(*fourth, l.screen(), false, false) == std::vector<Rect>{{41, 9, 1, 1}}));
+        // An unrelated snapshot never stands in for the last image.
+        Damage other;
+        other.take(*first, l.screen(), true, false);
+        CHECK(
+            (other.take(*fourth, l.screen(), false, false, back.get()) == std::vector<Rect>{{0, 0, 64, 64}}));
+    }
 
     // Keep a naive viewer and compare all requested pixels, including
     // partial requests, missed frames, edge tiles and moving cursors.
@@ -436,6 +541,7 @@ int main() {
     auto frame = fourth;
     frame->read(l.screen(), reference.data(), false);
     Damage viewer;
+    std::shared_ptr<const Frame> received;
     for (int step = 0; step < 500; ++step) {
         for (int i = 0; i < 3; ++i) {
             Rect r = randomRect();
@@ -452,7 +558,10 @@ int main() {
         if (step % 5 == 0) continue;
         Rect request = step % 3 ? randomRect() : l.screen();
         bool paint = step % 7 != 0;
-        for (Rect r : viewer.take(*frame, request, step % 31 == 0, paint)) {
+        auto parts = viewer.take(*frame, request, step % 31 == 0, paint, step % 4 ? received.get() : nullptr);
+        if (step % 2) coalesce(parts, received ? received->cursor.bounds() : Rect{}, frame->cursor.bounds());
+        received = frame;
+        for (Rect r : parts) {
             CHECK(!r.empty() && intersect(r, request) == r);
             frame->read(r, buf.data(), paint);
             for (int y = 0; y < r.h; ++y)

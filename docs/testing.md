@@ -14,16 +14,18 @@ ctest --test-dir build/test -C Release --output-on-failure
 
 Check that CTest runs **unit**, **distribution**, and **wire**. A Windows build runs the native Winsock and Windows random-number paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
-- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames and partial requests.
+- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
 - The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - The held connection test fills all six slots with viewers that never close their side. Some are idle, some stop reading during a 4K update and some never finish signing in. **Disconnect all** must free every slot within two seconds, and the server must stop while a second set of six is still open. Version 1.0.26 fails this test under Wine.
+- The paused capture test lets a viewer stop requesting updates, pauses capture and checks that the next request wakes it. The viewer must receive nothing until a fresh image is confirmed, then the current pixels. The test also covers a second viewer connecting during a pause, a viewer leaving and a new layout.
+- Canvas viewer tests join neighboring changes in 200 random sets and check that no changed pixel is lost and that both ends of a pointer move stay separate. A flashing icon on the simulated desktop must send nothing by itself and appear once its area is no longer ignored.
 - Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
 - Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
 - The fragmented update test makes 128 separate changes and compares every pixel received by a Tight viewer with a second viewer using Raw. It alternates incremental updates with forced partial refreshes to check that the server remembers the unchanged parts of each tile.
-- An RGBX viewer advertises ZRLE, Hextile, Zlib, RRE, CopyRect, Raw, DesktopSize and LastRect. It checks every pixel against Raw through upward and downward scrolls, a one-pixel edit, a translucent pointer, separate panels, changes of format and compression, and bursts of 128 rectangles. The same Zlib decoder handles both serial and parallel batches.
+- An RGBX viewer advertises ZRLE, Hextile, Zlib, RRE, CopyRect, Raw, DesktopSize and LastRect. It checks every pixel against Raw through upward and downward scrolls, a one-pixel edit, a translucent pointer, separate panels, changes of format and compression, bursts of 35 separate rectangles and 128 neighboring changes that must arrive in at most eight. The same Zlib decoder handles both serial and parallel batches.
 - CopyRect tests include a skipped frame, a gap between shared displays and changes of monitor identity and layout generation. The startup test sends a second full request while the first frame is blocked on the socket, then checks with a Fence that a later refresh still receives its own response.
 - Pointer tests switch to a layout with the same outer bounds, a hidden middle screen and an offset right screen. They check stale input, negative coordinates, edges, clicks and scrolling in gaps, and a held button crossing a gap. A software cursor extending past a shared edge must leave the gap black.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
@@ -103,6 +105,39 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Idle and canvas viewers in 1.0.28
+
+The live app shared a 1600 × 1000 virtual display under Wine 5.0.2 using GDI capture. A Python canvas client that waits for a still screen before it takes a picture ran against 1.0.27 and 1.0.28 on a busy shared host. The client stayed connected in every test.
+
+| Measurement | 1.0.27 | 1.0.28 |
+| --- | ---: | ---: |
+| Server CPU with no request pending, share of one core | 26–40% | 1–2% |
+| First picture after such a break, median of eight in each run | 2–4 ms | 24–46 ms |
+| Outdated pictures after a break | 0 of 16 | 0 of 24 |
+
+The first picture takes longer because the server reads the desktop again before answering. The slowest took 77 ms.
+
+A second test repeated the client's waits while the tray icon flashed. Wine cannot report where a tray icon is, so 1.0.28 ran as a test build with that position filled in. The lookup itself still needs a check on Windows.
+
+| Measurement | 1.0.27 | 1.0.28 test build |
+| --- | ---: | ---: |
+| Median time to confirm 400 ms of stillness | 543 ms | 401 ms |
+| Median time to confirm 500 ms of stillness | 963 ms | 501 ms |
+| Clicks without effect reported as a change | 6 of 6 | 0 of 6 |
+| Changes one second after a click that were missed | 6 of 6 | 0 of 6 |
+
+The third test replayed recorded 1920 × 1080 scenes to the same client over loopback, five times per build. Every final image matched its source outside the pointer. The table shows the median client CPU time and the rectangles received.
+
+| Change | 1.0.27 | 1.0.28 | 1.0.27 rectangles | 1.0.28 rectangles | Size change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open a dialog | 3.88 ms | 3.43 ms | 18 | 10 | +0.5% |
+| Scroll a page | 4.43 ms | 4.19 ms | 23 | 7 | +7.5% |
+| Replace a screen of code | 3.73 ms | 3.53 ms | 48 | 11 | +2.5% |
+| Load another page | 6.93 ms | 5.72 ms | 47 | 15 | +2.7% |
+| Change two windows | 3.62 ms | 2.75 ms | 41 | 6 | +6.2% |
+
+Changes that already fit one rectangle and full refreshes send the same data as before. Total time per change stayed within the variation between runs.
 
 ## Parallel ZRLE and Zlib in 1.0.26
 
@@ -277,3 +312,5 @@ The compatibility runs do not establish native driver behavior, end-to-end laten
 5. For latency measurements, record a local visual response to input and its corresponding viewer frame with a high-speed camera. Report the client, encoding, resolution, refresh rates, link conditions and median and tail delay.
 6. With a test password, use the eye after saving and again after restarting. Check a pending replacement, clear it and confirm the saved value returns. Test Tab and Space, the 10-second timeout, switching windows and hiding to the tray. Connect during the preview and verify the first remote image is masked. Confirm the eye cannot reveal the password with a viewer connected.
 7. Connect a viewer, then suspend its process so it cannot close the connection. **Disconnect all** and **Stop server** should each finish at once with the window still responding. Repeat with **Exit**. Starting again on the same port may be refused until Windows releases the old connection.
+8. Connect a viewer that can stop requesting updates, such as a browser client in a hidden tab, and leave it for a minute with **GPU capture** on. CPU use should drop within a few seconds. Change the desktop and show the viewer again. Its first image must be current. Lock the session during another break and check that the viewer is disconnected.
+9. With a viewer connected and the desktop still, the activity header should fall to **≤1 update/s** while the tray icon flashes, both on the taskbar and in the tray overflow. Open the clock or a menu over the icon and check that it reaches the viewer in full.

@@ -171,6 +171,7 @@ struct App final : Events {
         }
     }
     void connected() override { capture.wake(); }
+    void wanted() override { capture.wake(); }
     void log(std::string text) override { queue(false, std::move(text)); }
     void paste(std::string text) override { queue(true, std::move(text)); }
     bool pointer(ClientId id, Byte b, int x, int y, const Display& target) override {
@@ -253,6 +254,7 @@ struct App final : Events {
             trayAdded = false;
             return;
         }
+        capture.ignore(stats.viewers ? trayIconArea(hwnd, n.uID) : Rect{});
         // Explorer can lose the icon or still have it after a taskbar reset.
         trayAdded = Shell_NotifyIconW(trayAdded ? NIM_MODIFY : NIM_ADD, &n) ||
                     Shell_NotifyIconW(trayAdded ? NIM_ADD : NIM_MODIFY, &n);
@@ -295,8 +297,10 @@ struct App final : Events {
                 wchar_t txt[100]{};
                 auto diff = stats.bytes - std::min(previous.bytes, stats.bytes);
                 auto frames = stats.updates - std::min(previous.updates, stats.updates);
-                swprintf(txt, 100, L"%llu updates/s  ·  %.2f MB/s", static_cast<unsigned long long>(frames),
-                         double(diff) / 1e6);
+                // Repainting this text can be the only update. Counting it would
+                // change the text again every second on a still desktop.
+                auto count = frames > 1 ? std::to_wstring(frames) + L" updates/s" : Text(L"≤1 update/s");
+                swprintf(txt, 100, L"%ls  ·  %.2f MB/s", count.c_str(), double(diff) / 1e6);
                 rate = txt;
                 redraw();
             } else if (!rate.empty()) {

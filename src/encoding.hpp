@@ -67,6 +67,9 @@ bool supported(int encoding);
 struct UpdateExtras {
     bool zlib = false, rre = false;
     std::vector<ScrollCopy> copies;
+    // Browser canvases usually decode on one thread in a scripting language.
+    // Choose an encoding for each rectangle that needs little work there.
+    bool canvas(int encoding, const Format& f) const { return encoding == Zrle && zlib && f.rgbx(); }
 };
 enum class Method { Match, Entropy, Store };
 struct Deflater {

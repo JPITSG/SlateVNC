@@ -333,6 +333,10 @@ void Capture::wake() {
     std::lock_guard lock(idle);
     arrival.notify_all();
 }
+void Capture::ignore(Rect desktop) {
+    std::lock_guard lock(idle);
+    quiet = desktop;
+}
 void Capture::pause() {
     worker.request_stop();
     server.layout({}, ++epoch, true);
@@ -397,11 +401,25 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         Clock::time_point gpuDeadline{};
         using Sources = std::vector<std::unique_ptr<Duplication>>;
         std::future<Sources> starting;
-        bool failed = false, first = true, validate = true, ready = true;
+        bool failed = false, first = true, validate = true, ready = true, paused = false;
         while (!stop.stop_requested() && server.stats().viewers) {
             if (!interactive()) {
                 failed = true;
                 break;
+            }
+            // A connected viewer can stop asking for updates, for instance while
+            // it is hidden. Read nothing from the desktop until one asks again,
+            // but keep watching for the lock screen. Any DXGI frame stays held,
+            // so Windows collects later changes without copying them.
+            if (paused && !server.waiting()) {
+                std::unique_lock lock(idle);
+                arrival.wait_for(lock, stop, 250ms, [&] { return server.waiting(); });
+                continue;
+            }
+            if (paused) {
+                validate = true;
+                // Give Windows time to hand over what it collected.
+                acquireWait = 20;
             }
             // Keep GDI live during device creation. Only a missing display
             // needs to wait for setup. get() transfers exclusive ownership
@@ -468,11 +486,17 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             accelerated = gpu;
             bool idleGpu = gpu == int(outputs.size());
             if (ready) {
+                {
+                    std::lock_guard lock(idle);
+                    canvas.ignore(l.local(quiet));
+                }
                 auto f = canvas.publish(pointer.get(l, outputs));
                 if (f) {
                     idleGpu = false;
                     server.publish(std::move(f));
                 }
+                if (paused) server.resume();
+                paused = false;
             }
             // The initializer owns its sources until completion. The future
             // joins before this session's layout can go out of scope.
@@ -489,6 +513,15 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 });
             }
             first = false;
+            // Let DXGI finish taking over from GDI before pausing.
+            if (ready && !starting.valid() &&
+                std::none_of(outputs.begin(), outputs.end(),
+                             [](const Output& output) { return output.gpu && !output.gpu->ready; }) &&
+                server.pause(2s)) {
+                paused = true;
+                acquireWait = 0;
+                continue;
+            }
             // After a quiet poll, one DXGI output can wake on the next
             // presentation. Never let a quiet display delay another one.
             acquireWait = idleGpu && outputs.size() == 1 ? UINT(Cadence::idleInterval.count()) : 0;

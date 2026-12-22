@@ -3,6 +3,7 @@
 #include <iostream>
 #include <mutex>
 using namespace slate;
+using namespace std::chrono_literals;
 
 struct Observer : Events {
     std::mutex guard;
@@ -15,6 +16,7 @@ struct Observer : Events {
     void connected() override {
         if (trace) print("authenticated");
     }
+    void wanted() override { print("wanted"); }
     void release(ClientId) override {
         if (trace) print("released");
     }
@@ -119,6 +121,20 @@ int main(int argc, char** argv) {
             patches(*image, ++sequence);
             server.publish(image->publish());
         }
+        if (cmd == "spots") {
+            // Squares that straddle tiles, too far apart to join.
+            std::mt19937 noise(++sequence);
+            std::vector<Pixel> spot(64 * 64);
+            for (int y = 40; y + 64 <= 768; y += 144)
+                for (int x = 40; x + 64 <= 1024; x += 144) {
+                    for (size_t i = 0; i < spot.size(); i += 4)
+                        std::fill_n(spot.data() + i, 4, noise() & 0xffffff);
+                    image->blit({x, y, 64, 64}, spot.data(), 64 * 4);
+                }
+            server.publish(image->publish());
+        }
+        if (cmd == "pause") events.print(server.pause(0ms) ? "paused" : "busy");
+        if (cmd == "resume") server.resume();
         if (cmd == "suspend") server.layout({}, ++epoch);
         if (cmd == "copy") server.copy("outbound");
         if (cmd == "disconnect") server.disconnect();

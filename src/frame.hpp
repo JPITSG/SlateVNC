@@ -90,6 +90,7 @@ class Composer {
     Frame frame;
     std::vector<Pending> staging;
     std::uint64_t serial{};
+    Rect quiet;
     bool first = true, pending = false;
 
   public:
@@ -98,6 +99,8 @@ class Composer {
     Composer& operator=(const Composer&) = delete;
     void blit(Rect target, const void* src, int pitch);
     std::shared_ptr<const Frame> publish(Cursor cursor = {});
+    // Changes confined to this area wait until something beside them changes.
+    void ignore(Rect area);
 };
 
 class Damage {
@@ -110,6 +113,13 @@ class Damage {
     std::uint64_t epoch{};
 
   public:
-    std::vector<Rect> take(const Frame&, Rect area, bool force, bool softwareCursor);
+    // The previous snapshot narrows changes in tiles that moved on more than
+    // one generation since the viewer last received them.
+    std::vector<Rect> take(const Frame&, Rect area, bool force, bool softwareCursor,
+                           const Frame* before = nullptr);
 };
+
+// Join nearby rectangles for viewers that spend more time per rectangle than
+// per pixel. Pointer footprints stay separate from other changes.
+void coalesce(std::vector<Rect>& areas, Rect oldPointer = {}, Rect newPointer = {});
 } // namespace slate

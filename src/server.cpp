@@ -235,6 +235,9 @@ struct Server::Impl {
     std::uint64_t epoch{}, clipSerial{};
     std::shared_ptr<const Frame> frame;
     std::string clip;
+    unsigned waiting = 0; // Viewers with an unanswered request or a stream.
+    Clock::time_point lastWaited{};
+    bool paused = false;
     struct Peer {
         Socket socket;
         ClientId id;
@@ -487,6 +490,10 @@ struct Server::Impl {
             // Overlap capture with ClientInit. Only a verified viewer is
             // counted, and the writer still waits for initialization.
             authenticated = true;
+            {
+                std::lock_guard guard(state);
+                lastWaited = Clock::now();
+            }
             ++viewers;
             events.connected();
             events.log("Connected from " + peer.name + (config.viewOnly ? " (view only)" : " (interactive)"));
@@ -621,6 +628,21 @@ struct Server::Impl {
         }
         if (!moreSetup) wake.notify_all();
     }
+    // Tracks whether one viewer is waiting. Change it with "state" locked.
+    struct Demand {
+        Impl& server;
+        bool active = false;
+        void set(bool on) {
+            if (on == active) return;
+            active = on;
+            server.waiting += on ? 1 : -1;
+            server.lastWaited = Clock::now();
+        }
+        ~Demand() {
+            std::lock_guard guard(server.state);
+            set(false);
+        }
+    };
     void writeLoop(Peer& peer, Wire& wire, Rect screen) {
         Options options;
         Encoder encoder;
@@ -637,21 +659,25 @@ struct Server::Impl {
             lastClip = clipSerial;
         }
         std::shared_ptr<const Frame> seen;
+        Demand demand{*this};
+        bool fresh = false; // Commands since the last look at the frame.
         while (!peer.cancel) {
             std::deque<Command> commands;
             std::shared_ptr<const Frame> f;
             std::string outgoing;
-            bool newClip = false;
+            bool newClip = false, stale;
             {
                 std::unique_lock lock(state);
+                demand.set(requested || stream);
                 wake.wait_for(lock, 1s, [&] {
                     return peer.cancel || !peer.queue.empty() ||
                            (config.clipboard && clipSerial != lastClip) ||
-                           ((requested || stream) && frame && frame != seen);
+                           ((requested || stream) && frame && !paused && (fresh || frame != seen));
                 });
                 if (peer.cancel) return;
                 commands.swap(peer.queue);
                 f = frame;
+                stale = paused;
                 if (config.clipboard && lastClip != clipSerial) {
                     outgoing = clip;
                     lastClip = clipSerial;
@@ -726,7 +752,22 @@ struct Server::Impl {
                     break;
                 }
             }
-            if (!f || (!requested && !stream) || (seen == f && commands.empty())) continue;
+            fresh = fresh || !commands.empty();
+            if (requested || stream) {
+                {
+                    std::lock_guard guard(state);
+                    demand.set(true); // Capture cannot pause from here on.
+                    stale = stale || paused;
+                }
+                // The last image may be minutes old. Wait for a new look at the
+                // desktop, even if that finds nothing to change.
+                if (stale) {
+                    events.wanted();
+                    continue;
+                }
+            }
+            if (!f || (!requested && !stream) || (seen == f && !fresh)) continue;
+            fresh = false;
             auto previous = std::move(seen);
             seen = f;
             Rect next = f->layout.screen();
@@ -744,7 +785,7 @@ struct Server::Impl {
             bool initial = !previous && !stream && !resized && !options.extended && area == screen;
             bool shape = options.cursor && (refreshCursor || full || f->cursor.shape != last.shape);
             bool position = options.position && f->cursor.shape && (shape || last != f->cursor);
-            auto parts = damage.take(*f, area, full, !options.cursor);
+            auto parts = damage.take(*f, area, full, !options.cursor, previous.get());
             // Only reuse a known, fully delivered image. Forced requests,
             // partial coverage and format changes need ordinary pixels.
             UpdateExtras extras;
@@ -753,6 +794,8 @@ struct Server::Impl {
             if (options.copy && complete && previous && !full && area == screen && !parts.empty())
                 extras.copies = findScroll(*previous, *f, !options.cursor, parts);
             previous.reset();
+            if (extras.canvas(options.encoding, format))
+                coalesce(parts, last.bounds(), options.cursor ? Rect{} : f->cursor.bounds());
             complete = area == screen;
             if (!shape && !position && parts.empty() && extras.copies.empty() && !(requested && area.empty()))
                 continue;
@@ -810,6 +853,7 @@ void Server::layout(Layout l, std::uint64_t epoch, bool transient) {
         impl->layout = std::move(l);
         impl->epoch = epoch;
         impl->frame.reset();
+        impl->paused = false;
     }
     if (unavailable && !transient) impl->drop();
     impl->wake.notify_all();
@@ -818,7 +862,24 @@ void Server::publish(std::shared_ptr<const Frame> frame) {
     {
         std::lock_guard guard(impl->state);
         if (frame && (frame->epoch != impl->epoch || frame->layout != impl->layout)) return;
+        if (!frame) impl->paused = false;
         impl->frame = std::move(frame);
+    }
+    impl->wake.notify_all();
+}
+bool Server::pause(std::chrono::milliseconds quiet) {
+    std::lock_guard guard(impl->state);
+    if (impl->waiting || Clock::now() - impl->lastWaited < quiet) return false;
+    return impl->paused = true;
+}
+bool Server::waiting() const {
+    std::lock_guard guard(impl->state);
+    return impl->waiting || !impl->viewers;
+}
+void Server::resume() {
+    {
+        std::lock_guard guard(impl->state);
+        impl->paused = false;
     }
     impl->wake.notify_all();
 }

@@ -208,6 +208,10 @@ std::shared_ptr<const Frame> Composer::publish(Cursor cursor) {
         dirty = {};
         // Unchanged tiles remain private scratch for the next capture.
         if (delta.empty()) continue;
+        if (old && intersect(delta, quiet) == delta) {
+            dirty = delta; // Keep the difference for a later update.
+            continue;
+        }
         t->stamp = ++serial;
         t->predecessor = old ? old->stamp : 0;
         t->delta = delta;
@@ -217,7 +221,14 @@ std::shared_ptr<const Frame> Composer::publish(Cursor cursor) {
     return changed ? std::make_shared<const Frame>(frame) : nullptr;
 }
 
-std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softwareCursor) {
+void Composer::ignore(Rect area) {
+    if (quiet == area) return;
+    quiet = area;
+    pending = true; // Look again at anything held back until now.
+}
+
+std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softwareCursor,
+                               const Frame* before) {
     if (epoch != f.epoch || seen.size() != f.tiles.size()) {
         seen.assign(f.tiles.size(), {});
         epoch = f.epoch;
@@ -241,6 +252,7 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
     std::vector<Rect> runs;
     area = intersect(area, f.layout.screen());
     if (area.empty()) return runs;
+    if (before && (before->epoch != f.epoch || before->tiles.size() != f.tiles.size())) before = nullptr;
     for (int ty = area.y / tileSize; ty <= (area.bottom() - 1) / tileSize; ++ty) {
         for (int tx = area.x / tileSize; tx <= (area.right() - 1) / tileSize; ++tx) {
             auto i = ty * f.columns + tx;
@@ -250,12 +262,21 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
             Rect covered = r;
             bool knownArea = intersect(cache.area, r) == r;
             if (!force && knownArea) {
-                // A skipped generation needs the entire requested part of the
-                // tile. A one-step delta is safe only with its exact base.
+                // A one-step delta is safe only with its exact base. After a
+                // skipped generation compare the pixels if that base is still
+                // available, or send the entire requested part of the tile.
                 if (cache.stamp == tile.stamp)
                     r = intersect(r, cache.repaint);
                 else if (cache.stamp == tile.predecessor)
                     r = intersect(r, unite(cache.repaint, tile.delta));
+                else if (before && before->tiles[i]->stamp == cache.stamp) {
+                    Rect whole =
+                        intersect(f.layout.screen(), {tx * tileSize, ty * tileSize, tileSize, tileSize});
+                    Rect delta = changes(whole, tile, *before->tiles[i]);
+                    // A blinking caret can return to the image already shown.
+                    if (delta.empty()) cache.stamp = tile.stamp;
+                    r = intersect(r, unite(cache.repaint, delta));
+                }
                 if (r.empty()) continue;
             }
             // A forced refresh inside an unchanged tile must not shrink
@@ -287,6 +308,49 @@ std::vector<Rect> Damage::take(const Frame& f, Rect area, bool force, bool softw
     // Bound rectangle count for fragmented updates and extreme aspect ratios.
     if (result.size() > 4096) return {area};
     return result;
+}
+
+void coalesce(std::vector<Rect>& areas, Rect oldPointer, Rect newPointer) {
+    if (areas.size() < 2) return;
+    auto size = [](Rect r) { return std::int64_t(r.w) * r.h; };
+    // Viewers may ignore a small change next to the pointer. Keep both ends of
+    // a pointer move apart, or it looks like a change to the desktop between.
+    Rect pointers[2];
+    std::vector<Rect> rest;
+    for (Rect r : areas) {
+        if (intersect(r, newPointer) == r)
+            pointers[1] = unite(pointers[1], r);
+        else if (intersect(r, oldPointer) == r)
+            pointers[0] = unite(pointers[0], r);
+        else
+            rest.push_back(r);
+    }
+    // Each rectangle has fixed costs for its header, decoder call and copy.
+    // Join two whenever that outweighs the unchanged pixels between them.
+    constexpr int overhead = 4096;
+    std::vector<Rect> merged;
+    for (Rect r : rest) {
+        for (size_t i = 0; i < merged.size();) {
+            Rect both = unite(merged[i], r);
+            if (size(both) <= size(merged[i]) + size(r) + overhead) {
+                r = both;
+                merged[i] = merged.back();
+                merged.pop_back();
+                i = 0; // The larger area may now reach an earlier one.
+            } else
+                ++i;
+        }
+        // Changes spread this widely gain little. Bound the search instead.
+        if (merged.size() == 512) return;
+        merged.push_back(r);
+    }
+    for (Rect p : pointers)
+        if (!p.empty() &&
+            std::none_of(merged.begin(), merged.end(), [&](Rect r) { return intersect(p, r) == p; }))
+            merged.push_back(p);
+    std::sort(merged.begin(), merged.end(),
+              [](Rect a, Rect b) { return a.y == b.y ? a.x < b.x : a.y < b.y; });
+    areas.swap(merged);
 }
 
 namespace {
