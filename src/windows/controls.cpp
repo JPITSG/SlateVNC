@@ -1,4 +1,5 @@
 #include "controls.hpp"
+#include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <cmath>
@@ -34,6 +35,40 @@ int dpiFor(HWND h) {
     int dpi = GetDeviceCaps(dc, LOGPIXELSX);
     ReleaseDC(h, dc);
     return dpi;
+}
+void reveal(HWND h, int command, const std::function<void()>& paint) {
+    // A new window can reach the screen before it handles its first paint
+    // request. Keep it off the screen until its contents are drawn.
+    BOOL cloaked = !IsWindowVisible(h);
+    if (cloaked) DwmSetWindowAttribute(h, DWMWA_CLOAK, &cloaked, sizeof(cloaked));
+    ShowWindow(h, command);
+    if (!cloaked) return;
+    paint();
+    cloaked = FALSE;
+    DwmSetWindowAttribute(h, DWMWA_CLOAK, &cloaked, sizeof(cloaked));
+}
+void compose(HWND h, int width, int height, const std::function<void(HDC)>& draw,
+             const std::function<void()>& ready) {
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP image = CreateCompatibleBitmap(screen, width, height);
+    ReleaseDC(nullptr, screen);
+    auto old = SelectObject(dc, image);
+    SetBkMode(dc, TRANSPARENT);
+    if (old) draw(dc);
+    if (ready) ready();
+    if (old) {
+        // Unlike the paint request's own context, this one covers the controls.
+        HDC front = GetDCEx(h, nullptr, DCX_CACHE);
+        BitBlt(front, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        ReleaseDC(h, front);
+        GdiFlush();
+        RedrawWindow(h, nullptr, nullptr, RDW_VALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+        SelectObject(dc, old);
+    } else // Out of memory. Let every control paint itself.
+        RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    if (image) DeleteObject(image);
+    DeleteDC(dc);
 }
 Fonts::Fonts() {
     HMODULE mod = GetModuleHandleW(nullptr);

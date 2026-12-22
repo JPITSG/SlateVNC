@@ -96,13 +96,15 @@ LRESULT CALLBACK badge(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(h, &ps);
+        BeginPaint(h, &ps);
+        EndPaint(h, &ps);
         RECT r{};
         GetClientRect(h, &r);
-        SetDCBrushColor(dc, light.button);
-        FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
-        drawNumber(dc, r, field(h));
-        EndPaint(h, &ps);
+        compose(h, r.right, r.bottom, [&](HDC dc) {
+            SetDCBrushColor(dc, light.button);
+            FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+            drawNumber(dc, r, field(h));
+        });
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -122,7 +124,7 @@ void identify(const std::vector<Display>& monitors, int size) {
                             r.y + (r.h - n) / 2, n, n, nullptr, nullptr, cls.hInstance, nullptr);
         if (h) {
             SetWindowRgn(h, CreateRoundRectRgn(0, 0, n + 1, n + 1, n / 4, n / 4), FALSE);
-            ShowWindow(h, SW_SHOWNOACTIVATE);
+            reveal(h, SW_SHOWNOACTIVATE, [h] { UpdateWindow(h); });
             SetTimer(h, 1, 2200, nullptr);
         }
     }
@@ -182,8 +184,9 @@ struct App final : Events {
     void record(const Text& message) {
         SYSTEMTIME t;
         GetLocalTime(&t);
-        wchar_t time[16]{};
-        swprintf(time, 16, L"%02d:%02d:%02d", t.wHour, t.wMinute, t.wSecond);
+        wchar_t time[32]{};
+        swprintf(time, 32, L"%04d-%02d-%02d %02d:%02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+                 t.wSecond);
         history.emplace_back(time, message);
         if (history.size() > 256) history.pop_front();
         logOffset = 0;
@@ -301,8 +304,10 @@ struct App final : Events {
                 // change the text again every second on a still desktop.
                 auto count = frames > 1 ? std::to_wstring(frames) + L" updates/s" : Text(L"≤1 update/s");
                 swprintf(txt, 100, L"%ls  ·  %.2f MB/s", count.c_str(), double(diff) / 1e6);
-                rate = txt;
-                redraw();
+                if (rate != txt) {
+                    rate = txt;
+                    redraw();
+                }
             } else if (!rate.empty()) {
                 rate.clear();
                 redraw();
@@ -312,7 +317,7 @@ struct App final : Events {
         if (!(ticks % 6)) scan(false);
     }
     void show() {
-        ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+        reveal(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW, [&] { present(); });
         SetForegroundWindow(hwnd);
     }
     void trayMenu() {
@@ -348,14 +353,13 @@ struct App final : Events {
         DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
         if (fieldBrush) DeleteObject(fieldBrush);
         fieldBrush = CreateSolidBrush(palette().base);
-        for (auto h : edits)
-            InvalidateRect(h, nullptr, TRUE);
-        redraw();
+        present();
     }
     void scaling(int dpi) {
         fonts.reset(dpi);
         for (auto h : edits)
-            SendMessageW(h, WM_SETFONT, (WPARAM)fonts.font[Field], TRUE);
+            SendMessageW(h, WM_SETFONT, (WPARAM)fonts.font[Field], FALSE);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     void editState() {
         for (auto h : edits)
@@ -794,6 +798,30 @@ struct App final : Events {
         }
     }
 
+    int displayRows() const { return std::min(maxRows, std::max(1, int(active.size()))); }
+    Rect fieldArea(int index) const {
+        int mid = width * 54 / 100, port = mid - 275, y = 100 + 68 * displayRows() + 60 + 69;
+        return index == 0   ? Rect{37, y, port - 47, 33}
+               : index == 1 ? Rect{port, y, 80, 33}
+                            : Rect{mid - 185, y, 161, 33};
+    }
+    // Follow the window size and the number of displays. The caller repaints.
+    bool placeFields() {
+        bool moved = false;
+        for (int i = 0; i < 3; ++i) {
+            Rect r = fieldArea(i);
+            int x = px(r.x + 10), y = px(r.y + 8), w = px(r.w - (i == 1 ? 19 : 45)), h = px(19);
+            RECT now{};
+            GetWindowRect(edits[i], &now);
+            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&now), 2);
+            if (now.left == x && now.top == y && now.right == x + w && now.bottom == y + h) continue;
+            SetWindowPos(edits[i], nullptr, x, y, w, h,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS);
+            moved = true;
+        }
+        return moved;
+    }
+
     void displayMap(Draw& g, int top, int left, int right) const {
         Rect desktop{};
         for (const auto& d : active)
@@ -849,6 +877,8 @@ struct App final : Events {
         auto num = [](int n) { return std::to_wstring(n); };
         hits.clear();
         auto hit = [&](Rect r, int id) { hits.push_back({r, id}); };
+        // Reserve room for the longest percentage, so nothing shifts as it counts up.
+        int updateText = g.width(updates.checking() ? L"Checking (100%)…" : updates.label(), Medium);
         auto button = [&](int id, Rect r, Icon ico, const Text& text = L"", bool border = false,
                           bool primary = false, bool enabled = true) {
             bool over = enabled && (hot == id || pressed == id),
@@ -869,7 +899,7 @@ struct App final : Events {
                       : border && !primary ? t.edge
                                            : CLR_INVALID);
             int size = primary ? 17 : 16, gap = text.empty() ? 0 : 7;
-            int left = r.x + (r.w - size - gap - g.width(text, Medium)) / 2;
+            int left = r.x + (r.w - size - gap - (id == AppUpdates ? updateText : g.width(text, Medium))) / 2;
             g.icon(ico, left, r.y + (r.h - size) / 2, size, ink);
             if (!text.empty())
                 g.label({left + size + gap, r.y, r.right() - left - size - gap, r.h}, text, Medium, ink);
@@ -887,7 +917,7 @@ struct App final : Events {
         auto s = status();
         DrawIconEx(g.dc, px(14), px(13), fonts.icon, px(18), px(18), 0, nullptr, DI_NORMAL);
         g.label({42, 0, 85, 44}, L"Slate VNC", Strong, t.text);
-        int updateWidth = std::max(120, g.width(updates.label(), Medium) + 40);
+        int updateWidth = std::max(120, updateText + 40);
         int rhs = w - 389 - updateWidth;
         bool compact = rhs - g.width(s, Small) < 345;
         if (!compact) {
@@ -914,8 +944,7 @@ struct App final : Events {
         button(CloseButton, {w - 46, 0, 46, 43}, Close);
         g.line(0, 43, w, t.line);
 
-        maxRows = std::max(1, (h - 508) / 68);
-        int count = int(active.size()), rows = std::min(maxRows, std::max(1, count));
+        int count = int(active.size()), rows = displayRows();
         firstRow = std::clamp(firstRow, 0, std::max(0, count - rows));
         int bottom = 100 + 68 * rows;
         int col2 = w * 31 / 100, col3 = w * 51 / 100, col4 = w * 68 / 100;
@@ -1000,24 +1029,14 @@ struct App final : Events {
                 : serverEnabled()        ? L"Stop the server to edit"
                                          : L"VNC authentication",
                 Small, t.muted, DT_RIGHT);
-        int portX = mid - 275, passX = mid - 185;
-        auto edit = [&](int index, int x, int width, const Text& title) {
+        auto edit = [&](int index, const Text& title) {
             HWND e = edits[index];
-            bool focused = GetFocus() == e;
-            g.label({x, y + 44, width, 20}, title, Small, t.subtle);
-            Rect r{x, y + 69, width, 33};
-            g.box(r, 7, t.base, focused ? t.focus : t.edge);
-            int textWidth = width - (index == 1 ? 19 : 45);
-            int top = px(r.y + 8), left = px(x + 10), eh = px(19);
-            RECT current{};
-            GetWindowRect(e, &current);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&current), 2);
-            if (left != current.left || top != current.top || current.right - left != px(textWidth) ||
-                current.bottom - top != eh)
-                SetWindowPos(e, nullptr, left, top, px(textWidth), eh, SWP_NOZORDER | SWP_NOACTIVATE);
+            Rect r = fieldArea(index);
+            g.label({r.x, y + 44, r.w, 20}, title, Small, t.subtle);
+            g.box(r, 7, t.base, GetFocus() == e ? t.focus : t.edge);
             if (!serverEnabled()) hit(r, Address + index);
             if (index == 0)
-                button(Addresses, {x + width - 32, r.y + 2, 29, 29}, Chevron, L"", false, false,
+                button(Addresses, {r.right() - 32, r.y + 2, 29, 29}, Chevron, L"", false, false,
                        !serverEnabled());
             if (index == 2) {
                 if (passwordVisible) drawPassword(g, r);
@@ -1025,31 +1044,30 @@ struct App final : Events {
                        false, false, !locked && (prefs.settings.password.valid() || GetWindowTextLengthW(e)));
             }
         };
-        edit(0, 37, portX - 47, L"Bind address");
-        edit(1, portX, 80, L"Port");
-        edit(2, passX, 161,
-             !prefs.settings.password.valid() ? L"Password  ·  8 characters"
-             : GetWindowTextLengthW(edits[2]) ? L"Password  ·  new"
-                                              : L"Password  ·  saved");
-        g.icon(Lock, 37, y + 119, 15, t.muted);
-        g.label({59, y + 111, mid - 87, 31}, L"Unencrypted session. Use a private network or secure tunnel.",
+        edit(0, L"Bind address");
+        edit(1, L"Port");
+        edit(2, !prefs.settings.password.valid() ? L"Password  ·  8 characters"
+                : GetWindowTextLengthW(edits[2]) ? L"Password  ·  new"
+                                                 : L"Password  ·  saved");
+        g.icon(Lock, 37, y + 124, 15, t.muted);
+        g.label({59, y + 116, mid - 87, 31}, L"Unencrypted session. Use a private network or secure tunnel.",
                 Small, t.subtle);
         int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
         g.label({rx, y + 9, 166, 28}, L"Session", Strong, t.text);
-        button(Fps, {w - 149, y + 10, 112, 29}, Speed, num(prefs.fps) + L" fps", true, false,
+        button(Fps, {w - 149, y + 9, 112, 28}, Speed, num(prefs.fps) + L" fps", true, false,
                !serverEnabled());
         check(ViewOnly, rx, y + 53, dx - rx - 4, L"View only", prefs.settings.viewOnly, !serverEnabled());
         check(Clipboard, dx, y + 53, w - dx - 29, L"Text clipboard", prefs.settings.clipboard,
               !serverEnabled());
         check(GPU, rx, y + 88, dx - rx - 4, L"GPU capture", prefs.acceleration, !serverEnabled());
         check(Startup, dx, y + 88, w - dx - 29, L"Start at sign-in", startup, true);
-        g.label({rx, y + 117, w - rx - 37, 25},
+        g.label({rx, y + 116, w - rx - 37, 31},
                 prefs.settings.viewOnly ? L"Viewers can’t send keyboard or mouse input."
                                         : L"Viewers can control the Windows desktop.",
                 Small, prefs.settings.viewOnly ? t.muted : t.amber);
 
         y += 168;
-        int logHeight = h - 78 - y;
+        int logHeight = h - 80 - y;
         g.box({20, y, w - 40, logHeight}, 10, t.panel, t.line);
         g.box({21, y + 1, w - 42, 40}, 9, t.base);
         g.box({21, y + 22, w - 42, 19}, 0, t.base);
@@ -1067,13 +1085,18 @@ struct App final : Events {
         g.label({300, y, w - 337, 41}, (rate.empty() ? L"" : rate + L"  ·  ") + backend + L"  ·  Lossless",
                 Mono, t.muted, DT_RIGHT);
         g.line(21, y + 41, w - 42, t.line);
-        logRows = std::max(1, (logHeight - 55) / 19);
+        // Split the space left over by whole rows evenly above and below them.
+        const int rowHeight = 19, logSpace = logHeight - 43;
+        logRows = std::max(1, (logSpace - 12) / rowHeight);
+        int logTop = y + 42 + (logSpace - rowHeight * logRows) / 2;
+        int logText = 37 + g.width(L"0000-00-00 00:00:00", Mono) + 18;
         logOffset = std::clamp(logOffset, 0, std::max(0, int(history.size()) - logRows));
         int start = std::max(0, int(history.size()) - logOffset - logRows);
         for (int i = 0; i < logRows && start + i < int(history.size()); ++i) {
             auto& row = history[start + i];
-            g.label({37, y + 49 + 19 * i, 73, 19}, row.first, Mono, t.muted);
-            g.label({114, y + 49 + 19 * i, w - 146, 19}, row.second, Mono, t.subtle);
+            Rect line{37, logTop + rowHeight * i, logText - 37, rowHeight};
+            g.label(line, row.first, Mono, t.muted);
+            g.label({logText, line.y, w - 37 - logText, rowHeight}, row.second, Mono, t.subtle);
         }
         g.line(0, h - 62, w, t.line);
         Text note = hint;
@@ -1099,14 +1122,47 @@ struct App final : Events {
         button(Toggle, {w - 158, h - 48, 138, 34}, serverEnabled() ? Stop : Start,
                serverEnabled() ? L"Stop server" : L"Start server", true, true);
     }
+    // Reads the window size and returns whether anything can be drawn.
+    bool measure(RECT& client) {
+        GetClientRect(hwnd, &client);
+        if (!initialized || !client.right || !client.bottom) return false;
+        width = dip(client.right);
+        height = dip(client.bottom);
+        maxRows = std::max(1, (height - 508) / 68);
+        return true;
+    }
+    // Repaints everything at once after a change that affects the text fields.
+    void present() {
+        RECT client{};
+        if (!IsWindowVisible(hwnd) || !measure(client)) return;
+        placeFields();
+        HWND field = GetFocus();
+        HideCaret(field);
+        compose(hwnd, client.right, client.bottom, [&](HDC dc) {
+            FillRect(dc, &client, fieldBrush);
+            Draw draw{dc, fonts, palette()};
+            paint(draw);
+            for (auto h : edits) {
+                if (!IsWindowVisible(h)) continue;
+                POINT origin{};
+                MapWindowPoints(h, hwnd, &origin, 1);
+                int saved = SaveDC(dc);
+                SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
+                SendMessageW(h, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+                RestoreDC(dc, saved);
+            }
+        });
+        // The fields also track what they painted themselves.
+        for (auto h : edits)
+            RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+        ShowCaret(field);
+    }
     void render() {
+        RECT client{};
+        const bool visible = measure(client), moved = visible && placeFields();
         PAINTSTRUCT ps{};
         HDC front = BeginPaint(hwnd, &ps);
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        if (client.right && client.bottom && initialized) {
-            width = dip(client.right);
-            height = dip(client.bottom);
+        if (visible && !moved) {
             HDC dc = CreateCompatibleDC(front);
             HBITMAP buf = CreateCompatibleBitmap(front, client.right, client.bottom);
             auto old = SelectObject(dc, buf);
@@ -1120,6 +1176,7 @@ struct App final : Events {
             DeleteDC(dc);
         }
         EndPaint(hwnd, &ps);
+        if (moved) present();
     }
     int at(int x, int y) const {
         for (auto it = hits.rbegin(); it != hits.rend(); ++it)
@@ -1192,7 +1249,8 @@ struct App final : Events {
         case WM_SIZE:
             if (wp == SIZE_MINIMIZED) maskPassword();
             if (wp != SIZE_MINIMIZED) hideWhenTrayReady = false;
-            if (initialized) redraw();
+            // Paint now, before Windows shows the new size with the old contents.
+            if (wp != SIZE_MINIMIZED) present();
             return 0;
         case WM_PAINT:
             render();
@@ -1399,8 +1457,14 @@ int WINAPI wWinMain(HINSTANCE mod, HINSTANCE, LPWSTR cmd, int) {
     HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\SlateVNC.UI");
     if (instance && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND h = FindWindowW(windowClass, nullptr)) {
-            ShowWindow(h, SW_RESTORE);
-            SetForegroundWindow(h);
+            // Open it like a click on its tray icon.
+            DWORD process = 0;
+            GetWindowThreadProcessId(h, &process);
+            AllowSetForegroundWindow(process);
+            if (!PostMessageW(h, trayEvent, 0, WM_LBUTTONUP)) {
+                ShowWindow(h, SW_RESTORE);
+                SetForegroundWindow(h);
+            }
         }
         CloseHandle(instance);
         return 0;

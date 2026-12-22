@@ -1,5 +1,6 @@
 #pragma once
 #include "platform.hpp"
+#include <functional>
 
 namespace slate {
 using Color = COLORREF;
@@ -48,6 +49,13 @@ enum Icon {
 };
 enum Font { Body, Small, Medium, Strong, Heading, Mono, Tag, Field, FontCount };
 int dpiFor(HWND window);
+// Shows a hidden window with its first image already painted by "paint".
+void reveal(HWND window, int command, const std::function<void()>& paint);
+// Draws a window together with its controls and copies the result to the
+// screen in one step, so none of them is ever seen blank or out of place.
+// "ready" runs just before the copy and can resize the window to match.
+void compose(HWND window, int width, int height, const std::function<void(HDC)>& draw,
+             const std::function<void()>& ready = {});
 struct Fonts {
     HFONT font[FontCount]{};
     HANDLE files[4]{};

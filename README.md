@@ -53,7 +53,7 @@ An unfamiliar monitor stays private. If the last selected monitor disappears or 
 
 Choose **App updates** in the title bar to compare your version with the latest signed build on GitHub. By default, Slate VNC checks at startup and every hour. It downloads an update in the background and waits until the desktop is unlocked and viewers have disconnected before offering it. Installation always requires your approval.
 
-- **Install and restart** replaces the executable and restarts Slate VNC in the tray with your saved settings and server state. Select **Reopen App updates after restart** to see the result.
+- **Install and restart** replaces the executable and restarts Slate VNC in the tray with your saved settings and server state. Select **Reopen App updates after restart** to see the result. Slate VNC remembers this choice.
 - **Ignore this version** skips automatic offers for that version. A manual check still offers it and can **Reinstall and restart** the current version. Slate VNC refuses downgrades.
 - **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
 - **Check installation** checks the running copy without installing anything. If a check fails, the dialog explains why and shows **What to do**. Use **Copy details** to share the versions and the explanation. If an automatic download fails, click **Check failed** in the title bar to see the reason.

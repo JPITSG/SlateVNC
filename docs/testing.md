@@ -63,7 +63,7 @@ On a Windows test machine with UAC enabled, start 1.0.12 or later normally from 
 
 On a slow connection, open **App updates** and watch the percentage change in both themes. Once the download starts, only the progress heading should change inside the dialog. Check that the buttons stay still, keyboard focus stays visible and the text never flashes or leaves old digits behind. Try **Stop check**, then **Check now** and let the download finish.
 
-With an update ready, toggle both checkboxes by mouse and with Tab and Space. Focus should highlight the checkbox border. The labels should stay unchanged with no underline. Click **Check installation** twice and confirm that the buttons stay in place. If an error appears, click **Copy details** and toggle automatic checks. The copy confirmation should stay visible. Repeat at 125% display scaling and restore your original settings.
+With an update ready, toggle both checkboxes by mouse and with Tab and Space. Close and reopen the dialog, click **Check now** and restart the app. Both checkboxes should keep their state each time. Focus should highlight the checkbox border. The labels should stay unchanged with no underline. Click **Check installation** twice and confirm that the buttons stay in place. If an error appears, click **Copy details** and toggle automatic checks. The copy confirmation should stay visible. Repeat at 125% display scaling and restore your original settings.
 
 ## Independent clients
 
@@ -105,6 +105,20 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Window painting in 1.0.29
+
+A recorder captured every distinct image of a 1280 × 800 virtual display under Wine 5.0.2, polling several hundred times per second, while a script operated the live app. The script opened and hid the window, changed the theme, typed, moved through the controls with Tab, resized, maximized, started and stopped the server, revealed the password, identified the display and went through a simulated update check that succeeded, failed and repeated.
+
+| Check | 1.0.28 | 1.0.29 |
+| --- | --- | --- |
+| Text fields while resizing or maximizing | Repainted after the window, up to 14 ms apart | Same image as the window |
+| Update dialog changing height | Moved up or down, with old buttons visible for up to 7 ms | Top stays in place, all controls change together |
+| Header text during a download | Shifted by up to 34 pixels | Stays in place |
+| Repaints in 6 seconds with a viewer and a still desktop | 6 | 0 |
+| Space above and below the activity rows at 96 DPI, 11 window heights | 13 pixels above, 10–27 below | Equal within 1 pixel |
+
+The space around the activity rows differed by at most 3 pixels at 200% scaling. New windows stay hidden from the desktop until they are painted. This uses a Windows compositor feature that Wine lacks, where a new dialog still appeared unpainted for about 5 ms.
 
 ## Idle and canvas viewers in 1.0.28
 
@@ -314,3 +328,4 @@ The compatibility runs do not establish native driver behavior, end-to-end laten
 7. Connect a viewer, then suspend its process so it cannot close the connection. **Disconnect all** and **Stop server** should each finish at once with the window still responding. Repeat with **Exit**. Starting again on the same port may be refused until Windows releases the old connection.
 8. Connect a viewer that can stop requesting updates, such as a browser client in a hidden tab, and leave it for a minute with **GPU capture** on. CPU use should drop within a few seconds. Change the desktop and show the viewer again. Its first image must be current. Lock the session during another break and check that the viewer is disconnected.
 9. With a viewer connected and the desktop still, the activity header should fall to **≤1 update/s** while the tray icon flashes, both on the taskbar and in the tray overflow. Open the clock or a menu over the icon and check that it reaches the viewer in full.
+10. Open the window from the tray, by running the executable again and after a restart, in both themes. It should appear complete, with no blank or white frame. Repeat with **App updates** and **Identify**. Drag a window edge quickly and check that the text fields stay inside their borders and the caret leaves no trace.

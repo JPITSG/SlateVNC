@@ -5,6 +5,7 @@
 namespace slate::update {
 namespace {
 constexpr wchar_t key[] = L"Software\\SlateVNC";
+constexpr wchar_t automaticValue[] = L"AutoCheckForUpdates", reopenValue[] = L"ReopenAfterUpdate";
 enum { CheckNow = 500, Automatic, Reopen, Ignore, Apply, Exit, Inspect, CopyDetails };
 constexpr int width = 584, normalFooter = 268, maxHeight = 440, footerHeight = 60;
 constexpr Rect statusHeading{24, 122, 536, 21};
@@ -38,6 +39,20 @@ void buttonText(HWND button, const wchar_t* text) {
     GetWindowTextW(button, currentText, 100);
     if (wcscmp(currentText, text)) SetWindowTextW(button, text);
 }
+
+#ifndef SLATE_UI_TEST
+bool option(const wchar_t* name, bool fallback) {
+    DWORD value = 0, size = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, nullptr, &value, &size) ==
+                   ERROR_SUCCESS
+               ? value != 0
+               : fallback;
+}
+bool saveOption(const wchar_t* name, bool on) {
+    DWORD value = on;
+    return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+}
+#endif
 } // namespace
 
 void Dialog::init(HWND parent, bool restored) {
@@ -45,12 +60,10 @@ void Dialog::init(HWND parent, bool restored) {
 #ifdef SLATE_UI_TEST
     (void)restored;
 #else
-    DWORD value = 1, size = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, key, L"AutoCheckForUpdates", RRF_RT_REG_DWORD, nullptr, &value,
-                     &size) == ERROR_SUCCESS)
-        automatic = value != 0;
+    automatic = option(automaticValue, true);
+    reopen = option(reopenValue, false);
     wchar_t buffer[32]{};
-    size = sizeof(buffer);
+    DWORD size = sizeof(buffer);
     if (RegGetValueW(HKEY_CURRENT_USER, key, L"IgnoredUpdateVersion", RRF_RT_REG_SZ, nullptr, buffer,
                      &size) == ERROR_SUCCESS)
         ignored = buffer;
@@ -130,7 +143,7 @@ void Dialog::hourly() {
 
 void Dialog::start(bool automaticCheck) {
     if (checking() || applying) return;
-    ready = newer = reopen = blocked = unreadFailure = false;
+    ready = newer = blocked = unreadFailure = false;
     available.clear();
 #ifdef SLATE_UI_TEST
     status(L"Preview mode", L"App updates are disabled in this preview.");
@@ -229,7 +242,6 @@ void Dialog::click() {
 
 void Dialog::show() {
     pending = false;
-    reopen = false;
     struct alignas(DWORD) {
         DLGTEMPLATE header;
         WORD menu, cls, title;
@@ -271,17 +283,21 @@ void Dialog::action(int id) {
         details += L"\r\n" + heading + L"\r\n" + message + L"\r\n" + advice;
         buttonText(GetDlgItem(window, CopyDetails), setText(owner, details) ? L"Copied" : L"Retry copy");
     } else if (id == Automatic) {
-        DWORD value = !automatic;
 #ifndef SLATE_UI_TEST
-        if (RegSetKeyValueW(HKEY_CURRENT_USER, key, L"AutoCheckForUpdates", REG_DWORD, &value,
-                            sizeof(value)) != ERROR_SUCCESS)
+        if (!saveOption(automaticValue, !automatic))
             return fail({L"Could not save automatic update settings",
                          L"Windows could not save the setting for this account.",
                          L"Check your account permissions. You can still check for updates manually."});
 #endif
-        automatic = value != 0;
+        automatic = !automatic;
         InvalidateRect(GetDlgItem(window, id), nullptr, FALSE);
     } else if (id == Reopen && ready && !blocked) {
+#ifndef SLATE_UI_TEST
+        if (!saveOption(reopenValue, !reopen))
+            return fail({L"Could not save the reopen setting",
+                         L"Windows could not save the setting for this account.",
+                         L"Check your account permissions. You can still install the update."});
+#endif
         reopen = !reopen;
         InvalidateRect(GetDlgItem(window, id), nullptr, FALSE);
     } else if (id == Ignore && ready && newer) {
@@ -320,7 +336,8 @@ void Dialog::action(int id) {
     }
 }
 
-bool Dialog::layout() {
+// Places the controls and returns the bounds the window needs for them.
+RECT Dialog::layout() {
     const int optionsHeight = ready && !blocked ? 77 : 55;
     int nextFooter = normalFooter;
     if (!advice.empty()) {
@@ -337,8 +354,9 @@ bool Dialog::layout() {
         SelectObject(dc, old);
         ReleaseDC(window, dc);
     }
-    bool changed = footer != nextFooter;
-    if (changed) {
+    RECT bounds{};
+    GetWindowRect(window, &bounds);
+    if (footer != nextFooter) {
         HWND anchorWindow = footer ? window : owner;
         RECT anchor{};
         GetWindowRect(anchorWindow, &anchor);
@@ -350,13 +368,13 @@ bool Dialog::layout() {
         int w = fonts->px(width), h = fonts->px(nextFooter + footerHeight);
         auto x =
             std::clamp((anchor.left + anchor.right - w) / 2, area.left, std::max(area.left, area.right - w));
-        auto y =
-            std::clamp((anchor.top + anchor.bottom - h) / 2, area.top, std::max(area.top, area.bottom - h));
+        // Center it once, then keep the top in place when the height changes.
+        auto y = std::clamp(footer ? anchor.top : (anchor.top + anchor.bottom - h) / 2, area.top,
+                            std::max(area.top, area.bottom - h));
         footer = nextFooter;
-        SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        bounds = {x, y, x + w, y + h};
     }
     // Move or show controls only when their bounds or visibility change.
-    // Repaint once after the new layout is complete.
     auto place = [&](int id, Rect r, bool visible = true) {
         HWND child = GetDlgItem(window, id);
         bool shown = (GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -371,7 +389,6 @@ bool Dialog::layout() {
         SetWindowPos(child, nullptr, x, y, w, h,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
                          (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-        changed = true;
     };
     const bool canInstall = ready && !blocked;
     const int optionsTop = advice.empty() ? 191 : footer - optionsHeight;
@@ -384,11 +401,43 @@ bool Dialog::layout() {
     place(Ignore, {147, footer + 14, 124, 32}, canInstall && newer);
     place(IDCANCEL, {canInstall ? 276 : 464, footer + 14, 100, 32});
     place(Apply, {384, footer + 14, 180, 32}, canInstall);
-    return changed;
+    return bounds;
+}
+
+void Dialog::present(const RECT& bounds) {
+    compose(
+        window, bounds.right - bounds.left, bounds.bottom - bounds.top,
+        [&](HDC dc) {
+            paint(dc);
+            for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+                if (!(GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE)) continue;
+                DRAWITEMSTRUCT item{};
+                item.CtlID = UINT(GetDlgCtrlID(child));
+                item.hwndItem = child;
+                if (!IsWindowEnabled(child)) item.itemState |= ODS_DISABLED;
+                if (GetFocus() == child) item.itemState |= ODS_FOCUS;
+                if (SendMessageW(child, BM_GETSTATE, 0, 0) & BST_PUSHED) item.itemState |= ODS_SELECTED;
+                GetClientRect(child, &item.rcItem);
+                POINT origin{};
+                MapWindowPoints(child, window, &origin, 1);
+                SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
+                drawButton(dc, item);
+                SetViewportOrgEx(dc, 0, 0, nullptr);
+            }
+        },
+        [&] {
+            RECT now{};
+            GetWindowRect(window, &now);
+            if (!EqualRect(&now, &bounds))
+                SetWindowPos(window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                             bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        });
 }
 
 void Dialog::refresh() {
     if (!window) return;
+    // Buttons repaint themselves for each change. Show the finished result instead.
+    composing = true;
     auto button = [&](int id) { return GetDlgItem(window, id); };
     auto enable = [&](int id, bool enabled) {
         HWND child = button(id);
@@ -403,13 +452,9 @@ void Dialog::refresh() {
     enable(IDCANCEL, !applying);
     enable(CheckNow, !applying && !(checking() && request->cancel));
     enable(Inspect, !applying && !checking());
-    if (layout()) {
-        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
-    } else {
-        RECT dirty{fonts->px(24), fonts->px(83), fonts->px(560),
-                   fonts->px(advice.empty() ? messageBottom : footer - 54)};
-        InvalidateRect(window, &dirty, FALSE);
-    }
+    const RECT bounds = layout();
+    composing = false;
+    present(bounds);
 }
 
 void Dialog::paint(HDC dc) {
@@ -512,6 +557,7 @@ INT_PTR CALLBACK Dialog::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         self->refresh();
         SendMessageW(hwnd, DM_SETDEFID, IDCANCEL, 0);
         SetFocus(GetDlgItem(hwnd, IDCANCEL));
+        reveal(hwnd, SW_SHOWNORMAL, [&] { self->refresh(); });
         return FALSE;
     }
     if (!self) return FALSE;
@@ -548,6 +594,7 @@ INT_PTR CALLBACK Dialog::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_DRAWITEM: {
+        if (self->composing) return TRUE;
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         buffered(item.hDC, item.rcItem, [&](HDC dc) { self->drawButton(dc, item); });
         return TRUE;

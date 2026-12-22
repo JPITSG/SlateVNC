@@ -13,7 +13,7 @@ class Dialog {
     std::unique_ptr<Request> request;
     std::future<void> worker;
     bool automatic = true, pending = false, ready = false, newer = false, reopen = false, applying = false;
-    bool blocked = false, unreadFailure = false;
+    bool blocked = false, unreadFailure = false, composing = false;
     int footer{}, actionTop{};
     Text ignored, available, heading, message, advice, caption = L"App updates";
     enum class Tone { Normal, Error, Success } tone{};
@@ -28,7 +28,8 @@ class Dialog {
     void progress(int percent);
     void show();
     void action(int id);
-    bool layout();
+    RECT layout();
+    void present(const RECT& bounds);
     void paint(HDC dc);
     void drawButton(HDC dc, const DRAWITEMSTRUCT& item);
     static INT_PTR CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
