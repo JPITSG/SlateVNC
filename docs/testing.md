@@ -14,6 +14,8 @@ ctest --test-dir build/test -C Release --output-on-failure
 
 Check that CTest runs **unit**, **distribution**, **wire**, **wire_encrypted** and **wire_split**. A Windows build also runs **updates** and uses the native Winsock, random-number and AES-GCM paths. The [service test](#service-test) is separate because it changes the PC. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
+GitHub runs all of them on Windows and Linux for every push. The page of each run lists the results and the last output of every failed test.
+
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
 - The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.

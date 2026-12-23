@@ -5,11 +5,13 @@ Pass "split" to put the link between processes between the desktop and the serve
 """
 import contextlib
 import io
+import queue
 import select
 import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -944,8 +946,11 @@ def test_encrypted_duplex():
     width, height, frames = 3840, 2160, 3
     rows = [b"".join(bytes([(x+y) & 255, y, x, 0]) for x in range(256)) * (width//256) for y in range(256)]
     corner = pixel(0, 0) + b"\0"
+    arrived = queue.Queue()
     with fixture() as (port, signal, events):
         signal("large")
+        # Windows pipes hold 4 KB. A full one would block the fixture and with it the input.
+        threading.Thread(target=lambda: [arrived.put(line) for line in events], daemon=True).start()
         with dial(port) as s:
             authenticate(s)
             s.sendall(b"\x01" + enc(0))
@@ -972,7 +977,7 @@ def test_encrypted_duplex():
                             s.sendall(pack(">BBxxI", 4, 1, sent))
                 assert area == width * height
             for i in range(sent):
-                assert events.readline().strip() == f"key 1 {i+1}"
+                assert arrived.get(timeout=4).strip() == f"key 1 {i+1}"
 
 
 def test_protocol():

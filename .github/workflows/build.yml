@@ -17,7 +17,9 @@ jobs:
       - run: python tools/release.py
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSLATE_STAGE_RELEASE=OFF
       - run: cmake --build build --config Release --parallel
-      - run: ctest --test-dir build -C Release --output-on-failure
+      - run: ctest --test-dir build -C Release --output-on-failure --output-junit tests.xml --test-output-truncation head
+      - if: always() && hashFiles('build/tests.xml') != ''
+        run: python tests/report.py build/tests.xml
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:

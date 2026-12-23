@@ -5,7 +5,6 @@ screen, so it needs an administrator and a PC that nobody else relies on. Pass
 SlateVNC.exe and slate_service_client.exe, then optionally the ticket of a
 signed release and its program. Add "emulated" to leave out what Wine cannot show.
 """
-import collections
 import contextlib
 import os
 import queue
@@ -27,11 +26,10 @@ from wire import authenticate, dial, enc, number, read
 
 SYSTEM, NETWORK = "S-1-5-18", "S-1-5-19"
 STOPPED, STARTING, LISTENING = 0, 1, 3
-recent = collections.deque(maxlen=25)
+finished = []
 
 
 def tell(line):
-    recent.append(line)
     print(line, flush=True)
 
 
@@ -190,13 +188,9 @@ def settle(check, timeout=15):
 def step(title):
     tell(f"-- {title}")
     started = time.monotonic()
-    try:
-        yield
-    except Exception as error:
-        if "GITHUB_ACTIONS" in os.environ:
-            print(f"::error title=Service test::{title}: {error!r}%0A" + "%0A".join(recent), flush=True)
-        raise
-    tell(f"-- {title}: {time.monotonic() - started:.1f} s")
+    yield
+    finished.append(f"{title} {time.monotonic() - started:.1f} s")
+    tell("-- " + finished[-1])
 
 
 def main():
@@ -369,6 +363,7 @@ def main():
         assert setup("--service-remove") == 0, "there is nothing left to remove"
     client.process.stdin.close()
     assert client.process.wait(timeout=10) == 0
+    tell("Service checks passed: " + ", ".join(finished))
 
 
 if __name__ == "__main__":
