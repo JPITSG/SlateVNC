@@ -23,7 +23,8 @@ bool allow(const std::wstring& program) {
         return false;
     // The network in use counts as public unless someone has said otherwise.
     const long profiles = now | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN;
-    const Name name(L"Slate VNC"), path(program), description(L"Lets viewers connect to Slate VNC.");
+    // A rule for another copy of the app may already have the plain name.
+    const Name name(L"Slate VNC service"), path(program), description(L"Lets viewers connect to Slate VNC.");
     if (SUCCEEDED(rules->Item(name.value, rule.GetAddressOf()))) {
         // A rule that someone has switched off stays off.
         long already = 0;

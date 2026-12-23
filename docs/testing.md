@@ -50,11 +50,13 @@ cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release -R service --verbose
 ```
 
-- It checks the account, session and integrity level of each process and that the one viewers reach runs with the fewest rights.
-- A viewer moves the pointer and exchanges clipboard text. Then the test ends the process that captures the desktop, which must come back while the viewer stays connected, and the one that serves viewers.
+- It checks the account, session and integrity level of each process and that the one viewers reach runs with the fewest rights. The test's own connection to the service has no administrator rights, like the app on a normal PC.
+- A viewer moves the pointer and exchanges clipboard text. Then the test ends the process that captures the desktop, which must come back while the viewer stays connected, the one that serves viewers, and the service itself, which Windows must start again.
+- Listening on the PC's network address must create one firewall rule for the installed program, and no second one the next time.
 - **View only**, **Stop server**, **Start server** and **Exit** must each take effect at once.
 - Without a selected display, a viewer must receive nothing and be disconnected after 15 seconds. One that is still waiting when a display is selected must get its picture.
-- On the lock screen, the same viewer must see a new picture and reach the password with Ctrl+Alt+Del or a key.
+- The service must open the app for whoever is signed in, with its icon next to the clock. When the service is removed, the app must serve viewers on the same port with the same settings. When it is installed again, it must continue with them.
+- On the lock screen, a connected viewer must see a new picture, reach the password with Ctrl+Alt+Del and leave it with Esc. The Windows policy that allows Ctrl+Alt+Del must return to what it was.
 
 To check most of this under Wine, run `tests/service.py` with `emulated` as the last argument. Wine has no separate sign-in desktop, integrity levels or protected folders.
 

@@ -48,8 +48,8 @@ def wine_kill(option):
 class Client:
     """Stands in for the app. Takes one command and prints one report per line."""
 
-    def __init__(self, path):
-        self.process = subprocess.Popen([path], stdin=-1, stdout=-1, text=True, errors="replace")
+    def __init__(self, *command):
+        self.process = subprocess.Popen(command, stdin=-1, stdout=-1, text=True, errors="replace")
         self.lines = queue.Queue()
         threading.Thread(target=self.listen, daemon=True).start()
 
@@ -99,8 +99,8 @@ class Client:
 
 
 class Viewer:
-    def __init__(self, port, start=True):
-        self.sock = dial(port, timeout=20)
+    def __init__(self, port, start=True, host="127.0.0.1"):
+        self.sock = dial(port, 20, host)
         self.text = []
         try:
             authenticate(self.sock)
@@ -170,6 +170,25 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def firewall_rules():
+    """How many rules let viewers connect to the installed program."""
+    rules = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", "name=Slate VNC service",
+                            "verbose"], capture_output=True, text=True, errors="replace").stdout
+    tell(rules)
+    return rules.count(os.path.expandvars(r"%ProgramFiles%\SlateVNC\SlateVNC.exe"))
+
+
+def attention_policy():
+    """Whether services may send Ctrl+Alt+Del, if someone has decided that."""
+    import winreg
+    path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+        try:
+            return winreg.QueryValueEx(key, "SoftwareSASGeneration")[0]
+        except FileNotFoundError:
+            return None
+
+
 def difference(before, after):
     """The share of the screen that changed."""
     return sum(after[spot] != color for spot, color in before.items()) / len(before)
@@ -195,34 +214,37 @@ def step(title):
 
 def main():
     app, helper, *release = sys.argv[1:]
-    client = Client(helper)
-    account = client.expect(r"account (\S+)")[1]
-    here = client.expect(r"session (\d+) of (\d+)")
+    admin = Client(helper)
+    account = admin.expect(r"account (\S+)")[1]
+    here = admin.expect(r"session (\d+) of (\d+)")
     seated = here[1] == here[2]  # Whether this test runs where the service looks.
+    # Windows starts apps without administrator rights, so test the service like that.
+    client = Client(helper) if EMULATED else Client(helper, "without-rights")
+    assert client.expect(r"account (\S+)")[1] == account
     port = free_port()
 
-    def configure(options, restart=True):
+    def configure(options, restart=True, host="127.0.0.1"):
         nonlocal port
         if EMULATED and restart:  # Linux does not free a port as soon as its viewers are gone.
             port = free_port()
-        client.ask(f"configure 127.0.0.1 {port} Test123! {options}", "configured")
+        client.ask(f"configure {host} {port} Test123! {options}", "configured")
 
-    def attempt():
+    def attempt(host="127.0.0.1"):
         try:
-            return Viewer(port)
+            return Viewer(port, host=host)
         except (AssertionError, OSError):
             return None
 
-    def view():
+    def view(host="127.0.0.1"):
         # The report that a picture is available can be faster than the picture.
-        return settle(attempt)
+        return settle(lambda: attempt(host))
 
     def setup(*args):
         return subprocess.run([app, *args], timeout=150).returncode
 
     def roles():
         """The service, the process that viewers reach and the one that captures."""
-        all = client.processes()
+        all = admin.processes()
         if EMULATED:  # Every process has the same account there.
             return all[:3]
         return [next((p for p in all if p[2] == who and (p[1] != 0) == remote), None)
@@ -232,7 +254,15 @@ def main():
         if EMULATED:  # Wine has no privilege that overrides access rules.
             wine_kill(option)
         else:
-            client.ask(f"kill {process[0]}", "killed")
+            admin.ask(f"kill {process[0]}", "killed")
+
+    def person():
+        """The app that the service opened for whoever is at the PC."""
+        return next((p for p in admin.processes() if p[1:3] == (int(here[2]), account)), None)
+
+    def app_state():
+        """Whether there is a taskbar, the app and its icon."""
+        return admin.ask("tray", r"tray taskbar=(\d) app=(\d) icon=(\d)").groups()
 
     def reaches(viewer, x, y):
         viewer.move(x, y)
@@ -285,6 +315,24 @@ def main():
         client.phase(LISTENING, ".* available=1")
         viewer = view()
         viewer.update()
+
+    if not EMULATED:
+        with step("Lose the service"):
+            kill(service, "--service")
+            client.expect("lost")
+            client.connect()  # Windows starts it again.
+            client.phase(LISTENING, ".* available=1")
+            view().update()
+
+        with step("Firewall"):
+            host = socket.gethostbyname(socket.gethostname())
+            for _ in range(2):  # The rule is there the second time.
+                configure("c", host=host)
+                client.phase(STOPPED)
+                configure("sc", host=host)
+                client.phase(LISTENING, ".* available=1")
+            view(host).update()
+            assert firewall_rules() == 1
 
     with step("View only"):
         configure("sv")
@@ -341,28 +389,66 @@ def main():
             client.phase(LISTENING, ".* available=1")
             view().update()
 
+    def remove():
+        client.tell("remove")
+        client.expect("removed", timeout=30)
+        settle(lambda: client.ask("connect", "(connected|refused .*)$")[1] == "refused 0")
+
+    if seated:
+        with step("Tray icon"):
+            client.tell("close")
+            if EMULATED:  # Wine cannot tell the service who has signed in.
+                subprocess.Popen([app])
+                settle(lambda: app_state()[1] == "1")
+            else:
+                settle(person, 30)
+                settle(lambda: app_state()[2] == "1")
+            client.connect()
+            client.phase(LISTENING, ".* available=1")
+
+        with step("Switch to the account"):
+            # The app continues with the same settings, and so can the viewers.
+            view().close()
+            remove()
+            viewer = view()
+            viewer.update()
+            viewer.close()
+
+        with step("Switch to the service"):
+            assert setup("--service-install", account) == 0
+            client.connect()
+            client.phase(LISTENING, ".* available=1")
+            view().update()
+
     if seated and not EMULATED:
         with step("Lock screen"):
             viewer = view()
             before = viewer.picture()
-            client.ask("lock", "locked")
+            admin.ask("lock", "locked")
             settle(lambda: difference(before, viewer.picture()) > 0.5)
             time.sleep(2)  # Windows fades it in.
             locked = viewer.picture()
             assert len(set(locked.values())) > 1, "the picture is empty"
-            # Ctrl+Alt+Del and a key both lead to the password.
+
+        with step("Ctrl+Alt+Del and Esc"):
+            # They lead to the password and back.
+            policy = attention_policy()
             viewer.press(0xFFE3, 0xFFE9, 0xFFFF)
-            time.sleep(2)
-            viewer.press(0xFF0D)
             settle(lambda: difference(locked, viewer.picture()) > 0.01)
+            time.sleep(2)
+            password = viewer.picture()
+            viewer.press(0xFF1B)
+            settle(lambda: difference(password, viewer.picture()) > 0.01)
+            settle(lambda: attention_policy() == policy)
 
     with step("Remove"):
-        client.tell("remove")
-        client.expect("removed", timeout=30)
-        settle(lambda: client.ask("connect", "(connected|refused .*)$")[1] == "refused 0")
+        remove()
         assert setup("--service-remove") == 0, "there is nothing left to remove"
-    client.process.stdin.close()
-    assert client.process.wait(timeout=10) == 0
+        for process in admin.processes():  # Only the app is left.
+            admin.ask(f"kill {process[0]}", "killed")
+    for helper in (client, admin):
+        helper.process.stdin.close()
+        assert helper.process.wait(timeout=10) == 0
     tell("Service checks passed: " + ", ".join(finished))
 
 

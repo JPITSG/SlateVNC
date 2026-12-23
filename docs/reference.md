@@ -46,7 +46,7 @@ Right-click the icon to start or stop the server, disconnect viewers or exit. A 
 
 - A copy of the program in `Program Files\SlateVNC`, which only administrators can change. The setup stops if that folder contains anything else.
 - The service `SlateVNC`, which Windows starts automatically and restarts if it fails.
-- The firewall rule **Slate VNC** the first time the server listens on an address other than loopback. It lets this program accept connections on private and domain networks, and on the type of network that is connected at that time. If you turn the rule off, it stays off.
+- The firewall rule **Slate VNC service** the first time the server listens on an address other than loopback. It lets this program accept connections on private and domain networks, and on the type of network that is connected at that time. If you turn the rule off, it stays off.
 
 The service itself never exchanges data with viewers. A separate process does, under the Windows account LocalService without privileges and at low integrity, so it can change next to nothing on the PC. Another one captures the screen and passes on input. The app you see runs with your own rights and only talks to the service.
 
@@ -77,7 +77,7 @@ If the service does not run, the title bar shows **Service stopped**. Click **St
 
 The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The encryption key and certificate are protected the same way in `Identity`. The encryption choice and the theme are separate values, `Encryption` and `Dark`. To replace the key, exit from the tray and delete `Identity`. Versions before 1.0.30 ignore the encryption setting and listen without it. Activity retains up to 256 entries in memory, including viewer addresses. Each entry starts with the local date and time as `YYYY-MM-DD HH:MM:SS`. **Copy log** copies them to the clipboard. Review the text before sharing. The service keeps its own copy of the profile, the key and the encryption choice, protected for the system account under `HKEY_USERS\.DEFAULT\Software\SlateVNC`. The account that manages it is recorded with the service in `HKLM\SYSTEM\CurrentControlSet\Services\SlateVNC\Parameters`. Turning off access at the sign-in screen deletes both.
 
-To uninstall, turn off access at the sign-in screen and sign-in startup, exit from the tray, remove the executable and optionally delete the registry key in your account. If you have used the service, also remove `Program Files\SlateVNC` and the firewall rule **Slate VNC**.
+To uninstall, turn off access at the sign-in screen and sign-in startup, exit from the tray, remove the executable and optionally delete the registry key in your account. If you have used the service, also remove `Program Files\SlateVNC` and the firewall rule **Slate VNC service**.
 
 ## Update verification and recovery
 

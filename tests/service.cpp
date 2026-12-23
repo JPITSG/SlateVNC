@@ -1,8 +1,11 @@
 // Talks to the Slate VNC service like the app does. Reads one command per line
 // and prints what the service reports.
 #include "windows/client.hpp"
+#include "windows/install.hpp"
 #include "windows/setup.hpp"
+#include <shellapi.h>
 #include <tlhelp32.h>
+#include <winsafer.h>
 #include <iostream>
 #include <sstream>
 
@@ -95,6 +98,47 @@ void processes() {
     CloseHandle(list);
     print("processes done");
 }
+// Runs this program again the way Windows starts apps, without administrator rights.
+int withoutRights() {
+    SAFER_LEVEL_HANDLE normal{};
+    Handle token;
+    TOKEN_MANDATORY_LABEL medium{};
+    medium.Label.Attributes = SE_GROUP_INTEGRITY;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    auto line = L"\"" + update::module() + L"\"";
+    DWORD code{};
+    if (!SaferCreateLevel(SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &normal, nullptr) ||
+        !SaferComputeTokenFromLevel(normal, nullptr, &token.value, 0, nullptr) ||
+        !ConvertStringSidToSidW(L"S-1-16-8192", &medium.Label.Sid) ||
+        !SetTokenInformation(token.value, TokenIntegrityLevel, &medium,
+                             sizeof(medium) + GetLengthSid(medium.Label.Sid)) ||
+        !CreateProcessAsUserW(token.value, nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr,
+                              &si, &pi)) {
+        code = GetLastError();
+        print("no process without rights " + std::to_string(code));
+        return int(code);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    return int(code);
+}
+// Whether Windows shows the icon of the app next to the clock.
+void tray() {
+    NOTIFYICONIDENTIFIER icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = FindWindowW(L"SlateVNC.Main", nullptr);
+    icon.uID = 1;
+    RECT area{};
+    const bool shown = Shell_NotifyIconGetRect(&icon, &area) == S_OK;
+    print(std::string("tray taskbar=") + (FindWindowW(L"Shell_TrayWnd", nullptr) ? "1" : "0") +
+          " app=" + (icon.hWnd ? "1" : "0") + " icon=" + (shown ? "1" : "0"));
+}
 // Stops a process whose own rules forbid it, as debuggers can.
 bool kill(DWORD id) {
     Handle token;
@@ -107,7 +151,8 @@ bool kill(DWORD id) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char**) {
+    if (argc > 1) return withoutRights();
     HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     print("account " + plain(setup::account()));
     DWORD session{};
@@ -174,7 +219,9 @@ int main() {
             POINT p{};
             GetCursorPos(&p);
             print("cursor " + std::to_string(p.x) + " " + std::to_string(p.y));
-        } else if (word == "displays") {
+        } else if (word == "tray")
+            tray();
+        else if (word == "displays") {
             for (auto& d : displays())
                 print("display " + plain(d.device) + " id=" + plain(d.id));
         } else if (word == "lock")

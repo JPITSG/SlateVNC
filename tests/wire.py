@@ -45,8 +45,8 @@ class Channel:
         self.sock.close()
 
 
-def dial(port, timeout=4):
-    return Channel(socket.create_connection(("127.0.0.1", port), timeout=timeout))
+def dial(port, timeout=4, host="127.0.0.1"):
+    return Channel(socket.create_connection((host, port), timeout=timeout))
 
 
 def trusting():
