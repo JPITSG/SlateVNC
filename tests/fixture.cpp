@@ -147,6 +147,21 @@ int main(int argc, char** argv) {
                 CursorShape{17, 21, 3, 5, std::vector<Pixel>(17 * 21, 0x80e05212)});
             server().publish(image->publish({517, 285, shape}));
         }
+        if (split && cmd == "interrupt") {
+            // Stop a repaint of the page after the server has staged its first
+            // rows. A new layout invalidates the rest while it is in flight.
+            desktop->ends.first->afterNextSend([&] {
+                desktop->ends.first->settle();
+                events.print("rows");
+                std::string next;
+                std::getline(std::cin, next);
+                server().layout({}, ++epoch, true);
+            });
+            std::vector<Pixel> repaint(1024 * 768, 0xabcdef);
+            image->blit({0, 0, 1024, 768}, repaint.data(), 1024 * 4);
+            server().publish(image->publish());
+            create(90, 65);
+        }
         if (cmd == "panels") {
             std::vector<Pixel> panel(160 * 640, ++sequence * 0x13245);
             for (int x : {64, 800})

@@ -4,10 +4,20 @@
 
 namespace slate {
 namespace {
-enum class ToServer : Byte { Layout, Image, Blank, Pause, Resume, Disconnect };
+enum class ToServer : Byte { Layout, Image, Blank, Pause, Resume, Disconnect, Rows };
 enum class ToDesktop : Byte { Drawn, Viewers, Wanted, Paused, Key, Pointer, Release };
 enum class Shape : Byte { None, Same, New };
 constexpr size_t spareTiles = 32 * 1024 * 1024;
+
+// Store successive tile columns contiguously in the shared memory. Most
+// tiles then take one copy at each end, even on a very wide display.
+void columns(Rect r, const auto& copy) {
+    for (int x = r.x; x < r.right();) {
+        const int width = std::min(tileSize - x % tileSize, r.right() - x);
+        copy(Rect{x, r.y, width, r.h});
+        x += width;
+    }
+}
 } // namespace
 
 bool ServerLink::running() const {
@@ -57,40 +67,63 @@ void ServerLink::layout(Layout next, std::uint64_t id, bool transient) {
 }
 void ServerLink::publish(std::shared_ptr<const Frame> frame) {
     Message m(frame ? ToServer::Image : ToServer::Blank);
-    {
-        std::unique_lock lock(state);
-        // The server reads one image at a time from the shared pixels.
-        if (frame) {
-            reply.wait(lock, [&] { return !open || !drawing || frame->epoch != epoch; });
-            if (!open || frame->epoch != epoch || frame->layout != current) return;
-        }
+    std::unique_lock lock(state);
+    if (!frame) {
+        damage = {};
         m.u64(epoch);
-        if (!frame)
-            damage = {};
-        else {
-            drawing = true;
-            const auto& [x, y, shape] = frame->cursor;
-            m.u32(std::uint32_t(x));
-            m.u32(std::uint32_t(y));
-            m.u8(unsigned(!shape ? Shape::None : shape == cursor ? Shape::Same : Shape::New));
-            if (shape && shape != cursor) {
-                for (int v : {shape->w, shape->h, shape->hotX, shape->hotY})
-                    m.u16(unsigned(v));
-                for (Pixel p : shape->pixels)
-                    m.u32(p);
-                cursor = shape;
-            }
-            auto parts = damage.take(*frame, frame->layout.screen(), false, false);
-            m.u16(unsigned(parts.size()));
-            size_t used = 0;
-            for (Rect r : parts) {
-                for (int v : {r.x, r.y, r.w, r.h})
-                    m.u16(unsigned(v));
-                frame->read(r, pixels->data + used, false);
-                used += size_t(r.w) * r.h;
-            }
+        lock.unlock();
+        channel.send(m);
+        return;
+    }
+    // Only one image can occupy the shared memory. Keep the mapping alive
+    // through layout changes and leave the input thread free during copies.
+    reply.wait(lock, [&] { return !open || !drawing || frame->epoch != epoch; });
+    if (!open || frame->epoch != epoch || frame->layout != current) return;
+    drawing = true;
+    auto destination = pixels;
+    m.u64(epoch);
+    const auto& [x, y, shape] = frame->cursor;
+    m.u32(std::uint32_t(x));
+    m.u32(std::uint32_t(y));
+    m.u8(unsigned(!shape ? Shape::None : shape == cursor ? Shape::Same : Shape::New));
+    if (shape && shape != cursor) {
+        for (int v : {shape->w, shape->h, shape->hotX, shape->hotY})
+            m.u16(unsigned(v));
+        for (Pixel p : shape->pixels)
+            m.u32(p);
+        cursor = shape;
+    }
+    auto parts = damage.take(*frame, frame->layout.screen(), false, false);
+    lock.unlock();
+
+    size_t used = 0;
+    auto copy = [&](Message& out, Rect r) {
+        for (int v : {r.x, r.y, r.w, r.h})
+            out.u16(unsigned(v));
+        columns(r, [&](Rect part) {
+            frame->read(part, destination->data + used, false);
+            used += size_t(part.w) * part.h;
+        });
+    };
+    // Hand off large changes a few tile rows at a time. The server can
+    // start composing them while we copy the rest into disjoint memory.
+    for (auto& r : parts) {
+        constexpr int budget = 512 * 1024;
+        const int rows = std::max(1, budget / (r.w * tileSize)) * tileSize;
+        while (r.h > rows) {
+            Message band(ToServer::Rows);
+            band.u64(frame->epoch);
+            const int height = rows - r.y % tileSize;
+            copy(band, {r.x, r.y, r.w, height});
+            if (!channel.send(band)) return;
+            r.y += height;
+            r.h -= height;
         }
     }
+    m.u32(unsigned(used));
+    m.u16(unsigned(parts.size()));
+    for (Rect r : parts)
+        copy(m, r);
     channel.send(m);
 }
 bool ServerLink::pause(std::chrono::milliseconds idle) {
@@ -265,8 +298,20 @@ void DesktopLink::show(Layout next, bool transient) {
     layout = std::move(next);
     available = layout.valid();
     canvas.reset();
+    staged = 0;
     server.layout(layout, ++epoch, transient);
     if (layout.valid()) canvas = std::make_unique<Composer>(layout, epoch, server.viewers() ? 0 : spareTiles);
+}
+void DesktopLink::readPixels(Reader& m) {
+    Rect r;
+    for (int* v : {&r.x, &r.y, &r.w, &r.h})
+        *v = int(m.u16());
+    if (r.empty() || size_t(r.w) * r.h > pixels->size - staged)
+        throw std::runtime_error("Invalid image size");
+    columns(r, [&](Rect part) {
+        canvas->blit(part, pixels->data + staged, part.w * int(sizeof(Pixel)));
+        staged += size_t(part.w) * part.h;
+    });
 }
 void DesktopLink::handle(Channel& desktop, Reader& m) {
     switch (ToServer(m.u8())) {
@@ -283,6 +328,11 @@ void DesktopLink::handle(Channel& desktop, Reader& m) {
         shown = id; // No viewer can act on the new layout before its first image.
         break;
     }
+    case ToServer::Rows:
+        // Never publish or acknowledge a partial image. A layout change or
+        // broken link discards the whole canvas, including any staged rows.
+        if (m.u64() == shown && canvas && pixels) readPixels(m);
+        break;
     case ToServer::Image: {
         const bool current = m.u64() == shown && canvas && pixels;
         const int x = int(m.u32()), y = int(m.u32());
@@ -297,16 +347,11 @@ void DesktopLink::handle(Channel& desktop, Reader& m) {
                 p = m.u32();
             cursor = std::move(next);
         }
-        size_t used = 0;
-        for (unsigned n = m.u16(); n--;) {
-            Rect r;
-            for (int* v : {&r.x, &r.y, &r.w, &r.h})
-                *v = int(m.u16());
-            const auto count = size_t(r.w) * r.h;
-            if (!current) continue;
-            if (count > pixels->size - used) throw std::runtime_error("Image too large");
-            canvas->blit(r, pixels->data + used, r.w * int(sizeof(Pixel)));
-            used += count;
+        if (current) {
+            if (m.u32() != staged) throw std::runtime_error("Incomplete image");
+            for (unsigned n = m.u16(); n--;)
+                readPixels(m);
+            staged = 0;
         }
         send(Message(ToDesktop::Drawn));
         if (!current) break;

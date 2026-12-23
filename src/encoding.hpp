@@ -1,5 +1,6 @@
 #pragma once
 #include "frame.hpp"
+#include <atomic>
 #include <functional>
 #include <zlib.h>
 
@@ -89,6 +90,7 @@ class Encoder {
     Bytes packed;
     std::vector<Pixel> pixels;
     struct Worker;
+    std::atomic<unsigned> ready{};
     std::vector<std::unique_ptr<Worker>> workers;
     void rectangle(const Frame&, Rect, int encoding, const Format&, bool software, Mode mode = Mode::Default,
                    int stream = -1);

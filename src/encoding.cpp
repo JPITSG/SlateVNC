@@ -404,7 +404,7 @@ void Encoder::cursor(const Cursor& c, const Format& format) {
 struct Encoder::Worker {
     std::unique_ptr<Encoder> local;
     Encoder& codec;
-    std::binary_semaphore start{0}, done{0};
+    std::binary_semaphore start{0};
     const Frame* frame{};
     std::span<const Rect> areas;
     Format format;
@@ -415,7 +415,7 @@ struct Encoder::Worker {
     std::thread thread;
     Worker(int stream, Encoder& parent)
         : local(stream ? std::make_unique<Encoder>() : nullptr), codec(local ? *local : parent),
-          thread([this, stream] {
+          thread([this, stream, &parent] {
               for (;;) {
                   start.acquire();
                   if (!frame) return;
@@ -427,7 +427,8 @@ struct Encoder::Worker {
                   } catch (...) {
                       error = std::current_exception();
                   }
-                  done.release();
+                  parent.ready.fetch_or(1u << stream);
+                  parent.ready.notify_one();
               }
           }) {}
     ~Worker() {
@@ -447,7 +448,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
                        bool software, Mode mode, const Send& send) {
     if (workers.empty()) workers.resize(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
     // A moving window can leave hundreds of small, disjoint rectangles.
-    // Batch them in wire order without including the pixels between them.
+    // Group them without including the pixels between them.
     // Each batch needs only one worker wakeup and one socket write.
     std::span<const Rect> remaining = chunks;
     auto take = [&](int budget) {
@@ -464,11 +465,9 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
     // offset the history lost where another worker takes over the stream.
     const int batchPixels = encoding == Tight ? 24576 : 65536;
     auto first = take(4096);
-    size_t submitted = 1, finished = 1;
-    auto submit = [&] {
-        // Start each stream's first job immediately, overlapping it with
-        // thread creation for the remaining streams.
-        auto index = submitted % workers.size();
+    const auto count = unsigned(workers.size());
+    unsigned pending = 0;
+    auto submit = [&](unsigned index) {
         if (!workers[index]) workers[index] = std::make_unique<Worker>(int(index), *this);
         Worker& w = *workers[index];
         w.codec.packet.clear();
@@ -478,33 +477,48 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
         w.software = software;
         w.mode = mode;
         w.areas = take(batchPixels);
-        ++submitted;
+        ++pending;
         w.start.release();
     };
+    // Send ready batches while other streams are busy. Tight histories are
+    // independent and each Zlib or ZRLE batch starts without a dictionary.
+    // The sender supplies the stream header before any worker data.
+    unsigned last = 0;
+    auto finish = [&] {
+        // Only this thread clears bits. If several streams are ready, rotate
+        // through them so a fast one cannot keep the others waiting.
+        ready.wait(0);
+        const auto done = ready.load();
+        do {
+            last = (last + 1) % count;
+        } while (!(done & (1u << last)));
+        ready.fetch_and(~(1u << last));
+        --pending;
+        return last;
+    };
     try {
-        while (submitted < workers.size() && !remaining.empty())
-            submit();
-        // Start sending promptly while the other streams start up.
+        for (unsigned i = 1; i < count && !remaining.empty(); ++i)
+            submit(i);
         for (Rect r : first)
             rectangle(f, r, encoding, fmt, software, mode, 0);
         sending.swap(packet);
-        if (!remaining.empty()) submit();
+        if (!remaining.empty()) submit(0);
         send(sending);
-        while (finished < submitted) {
-            Worker& w = *workers[finished++ % workers.size()];
-            w.done.acquire();
+        while (pending) {
+            auto index = finish();
+            Worker& w = *workers[index];
             if (w.error) std::rethrow_exception(w.error);
-            // Start the next job in this stream before the socket can block.
-            // At most one job per stream, all reading the same snapshot.
+            // Refill this worker before a socket write can block. Only one
+            // outstanding job per stream, all reading the same snapshot.
             sending.swap(w.codec.packet);
-            if (!remaining.empty()) submit();
+            if (!remaining.empty()) submit(index);
             send(sending);
         }
         forget();
     } catch (...) {
         // Finish outstanding reads before releasing the caller's frame.
-        while (finished < submitted)
-            workers[finished++ % workers.size()]->done.acquire();
+        while (pending)
+            finish();
         throw;
     }
 }

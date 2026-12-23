@@ -218,7 +218,7 @@ void testDamagedMessages() {
         Recorder events;
         DesktopLink desktop(events);
         for (int i = 0; i < 8; ++i)
-            ours->send(noise(6));
+            ours->send(noise(7));
         std::thread closing([ours = ours] {
             Bytes unread;
             while (ours->receive(unread)) {

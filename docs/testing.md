@@ -24,11 +24,11 @@ GitHub runs all of them on Windows and Linux for every push. The page of each ru
 - Encryption key tests save and reload a key, reject damaged and mismatched ones and confirm that the server refuses to start encrypted without one.
 - The held connection test fills all six slots with viewers that never close their side. Some are idle, some stop reading during a 4K update and some never finish signing in. **Disconnect all** must free every slot within two seconds, and the server must stop while a second set of six is still open. Version 1.0.26 fails this test under Wine.
 - The restart test stops the server while three viewers keep their side open. The port must be free for the next server right away. Without this, switching between the account and the service could leave it occupied.
-- **wire_split** runs the wire tests again with the desktop and the server connected only by the link that the Windows service uses between its processes. It also replaces the desktop while viewers are connected. They must stay, receive nothing until the new desktop has delivered a complete image, and then match every pixel. Viewers that connect in the meantime must wait for the same image, and those that give up must make room for others.
+- **wire_split** runs the wire tests again with the desktop and the server connected only by the link that the Windows service uses between its processes. It also replaces the desktop while viewers are connected. They must stay, receive nothing until the new desktop has delivered a complete image, and then match every pixel. Viewers that connect in the meantime must wait for the same image, and those that give up must make room for others. A separate check stops a repaint after the first rows have arrived, sends input and replaces the layout. No viewer may see the incomplete repaint.
 - Link tests check the messages between those processes. Input for an earlier layout or outside the shared displays must have no effect, an answer to an old question must not count, and nothing may wait for a process that has gone. Each end must survive 1,500 rounds of damaged messages.
 - The paused capture test lets a viewer stop requesting updates, pauses capture and checks that the next request wakes it. The viewer must receive nothing until a fresh image is confirmed, then the current pixels. The test also covers a second viewer connecting during a pause, a viewer leaving and a new layout.
 - Canvas viewer tests join neighboring changes in 200 random sets and check that no changed pixel is lost and that both ends of a pointer move stay separate. A flashing icon on the simulated desktop must send nothing by itself and appear once its area is no longer ignored.
-- Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
+- Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They decode strips in arrival order, check each row arrives exactly once and compare every pixel of the initial and second refresh for all five encodings.
 - Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
 - The fragmented update test makes 128 separate changes and compares every pixel received by a Tight viewer with a second viewer using Raw. It alternates incremental updates with forced partial refreshes to check that the server remembers the unchanged parts of each tile.
@@ -61,7 +61,7 @@ ctest --test-dir build/test -C Release -R service --verbose
 
 If a step fails, the log ends with small pictures of what the viewer saw, as text. Open one like an address in a browser.
 
-To check most of this under Wine, run `tests/service.py` with `emulated` as the last argument. Wine has no separate sign-in desktop, integrity levels or protected folders.
+The `emulated` argument to `tests/service.py` skips native Windows checks. Wine lacks a separate sign-in desktop, integrity levels and protected folders. On Wine 5.0.2 both 1.0.37 and 1.0.38 stop at the installation folder permission check. Use a disposable Windows machine to test the release as shipped.
 
 These checks need a real PC. Use a loopback or VPN address.
 
@@ -147,6 +147,36 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Service and viewer latency in 1.0.38
+
+The Windows x64 builds ran under Wine 5.0.2 on the same shared host. Four runs per build alternated order between pairs. All times are in milliseconds. These tests exclude the graphics driver, physical network, viewer decode and display.
+
+The Linux tests also passed with AddressSanitizer and UndefinedBehaviorSanitizer. The Windows unit, update and loopback tests ran under Wine, including the service link together with TLS. A separate test build simulated folder permissions, account tokens and desktop attachment on one virtual display. It passed the emulated service checks, including pointer input, switching modes and recovering after a process ended. Native Windows installation and sign-in still need separate testing.
+
+### Service handoff
+
+The `slate_bench --link` benchmark measured the time from handing a finished snapshot to the service link through publication by the receiving thread. It used the same paired channel as the loopback tests, with shared pixels in memory. It excludes Windows pipe calls and viewer encoding. Each cell gives the median of four run medians, with two warmups and 30 measured transfers per run. Both builds used the 1.0.38 benchmark source.
+
+| Shared image | 1.0.37 | 1.0.38 |
+| --- | ---: | ---: |
+| 1920 × 1080 first image | 2.39 | 1.21 |
+| 1920 × 1080 full repaint | 2.59 | 1.28 |
+| 3840 × 2160 first image | 9.70 | 4.25 |
+| 3840 × 2160 full repaint | 10.70 | 5.35 |
+
+### Viewer delivery
+
+The `wide` fixture had a mixed 3840 × 1200 desktop ready before the viewer connected. The Python latency probe used TCP loopback without TLS. The first column pair measures from connection start through receipt of the complete first frame, including authentication. The second measures a full refresh on an established connection. Each value is the median of 48 connections or 64 refreshes after warmups.
+
+| Encoding | First frame 1.0.37 | First frame 1.0.38 | Refresh 1.0.37 | Refresh 1.0.38 |
+| --- | ---: | ---: | ---: | ---: |
+| Tight | 6.74 | 6.14 | 4.08 | 4.02 |
+| ZRLE | 8.66 | 6.62 | 7.03 | 4.67 |
+| Zlib | 15.59 | 12.57 | 13.47 | 9.95 |
+| Raw | 6.39 | 6.40 | 5.02 | 4.80 |
+
+Authentication stayed around 0.5 ms and 64 × 64 refreshes around 0.03 ms. Tight and Raw results varied between runs. For example, the 95th percentile for the first Tight frame rose from 11.67 to 14.43 ms. The median full refresh size changed by less than 0.1% for each encoding. The two tables measure separate parts of delivery. Use the [startup probe](#measuring-a-running-server) to measure a particular PC and connection.
 
 ## Encrypted connections in 1.0.30
 
@@ -360,9 +390,10 @@ build/test/slate_bench
 build/test/slate_bench --wide
 build/test/slate_bench --photo
 build/test/slate_bench --patches
+build/test/slate_bench --link
 ```
 
-With a multi-configuration generator, run the executable from the Release subdirectory. This measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. It generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
+With a multi-configuration generator, run the executable from the Release subdirectory. The `--link` option measures the [service handoff](#service-handoff). The default run measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. It generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
 
 One run of the original 1.0.0 Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
 

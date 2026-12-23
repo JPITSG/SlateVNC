@@ -1,6 +1,7 @@
 #pragma once
 #include "link.hpp"
 #include <deque>
+#include <functional>
 #include <utility>
 
 // Both ends of a channel in one process. Like a pipe, it holds a limited amount.
@@ -10,6 +11,7 @@ class PairedChannel final : public slate::Channel {
         std::condition_variable change;
         std::deque<slate::Bytes> messages;
         size_t held = 0;
+        std::function<void()> afterSend;
         bool closed = false, idle = false; // Idle when the receiver has handled everything.
     };
     struct Shared {
@@ -36,6 +38,10 @@ class PairedChannel final : public slate::Channel {
         return {std::shared_ptr<PairedChannel>(new PairedChannel(a, b, s)),
                 std::shared_ptr<PairedChannel>(new PairedChannel(b, a, s))};
     }
+    void afterNextSend(std::function<void()> action) {
+        std::lock_guard lock(out->guard);
+        out->afterSend = std::move(action);
+    }
     bool send(slate::View message) override {
         std::unique_lock lock(out->guard);
         out->change.wait(lock, [&] { return out->closed || out->held < 65536; });
@@ -43,6 +49,11 @@ class PairedChannel final : public slate::Channel {
         out->messages.emplace_back(message.begin(), message.end());
         out->held += message.size();
         out->change.notify_all();
+        if (out->afterSend) {
+            auto action = std::exchange(out->afterSend, {});
+            lock.unlock();
+            action();
+        }
         return true;
     }
     bool receive(slate::Bytes& message) override {

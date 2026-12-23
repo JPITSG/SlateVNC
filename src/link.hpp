@@ -38,7 +38,7 @@ class ServerLink final : public Screen {
     std::condition_variable reply;
     Layout current;
     std::uint64_t epoch{};
-    std::unique_ptr<Memory> pixels;
+    std::shared_ptr<Memory> pixels;
     Damage damage;
     std::shared_ptr<const CursorShape> cursor; // The last one sent.
     std::map<ClientId, Byte> blocked;          // Buttons to ignore until they are released.
@@ -72,7 +72,9 @@ class DesktopLink final : public Events {
     Layout layout;
     std::unique_ptr<Composer> canvas;
     std::unique_ptr<Memory> pixels;
+    size_t staged = 0; // Pixels copied so far for the next image.
     std::shared_ptr<const CursorShape> cursor;
+    void readPixels(Reader&);
     void handle(Channel&, Reader&);
     void send(const Message&);
     void show(Layout, bool transient);

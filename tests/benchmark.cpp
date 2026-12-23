@@ -1,15 +1,56 @@
 #include "encoding.hpp"
 #include "pattern.hpp"
+#include "pair.hpp"
 #include <chrono>
 #include <cstdio>
 #include <string_view>
+#include <thread>
 
 using namespace slate;
 using Timer = std::chrono::steady_clock;
 double elapsed(Timer::time_point t) {
     return std::chrono::duration<double, std::milli>(Timer::now() - t).count();
 }
+// End at the receiving side of the service link, before any viewer encoding.
+// The paired channel stands in for the Windows pipe and memory mapping.
+void benchmarkLink(Rect screen) {
+    auto ends = PairedChannel::create();
+    Events events;
+    DesktopLink viewer(events);
+    ServerLink capture(*ends.first, events);
+    std::jthread reports([&] { capture.run(); }), images([&] { viewer.run(ends.second); });
+    Layout layout = selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"});
+    capture.layout(layout, 1);
+    Composer source(layout, 1);
+    auto pixels = pattern(screen, false);
+    for (bool initial : {true, false}) {
+        std::vector<double> times;
+        for (int i = 0; i < 32; ++i) {
+            // A new connection starts with blank tiles. A repaint changes
+            // every pixel compared with the image already at the receiver.
+            if (initial) capture.publish(nullptr);
+            for (auto& pixel : pixels)
+                pixel ^= 0x123456;
+            source.blit(screen, pixels.data(), screen.w * 4);
+            auto frame = source.publish();
+            ends.first->settle();
+            auto start = Timer::now();
+            capture.publish(frame);
+            ends.first->settle();
+            if (i >= 2) times.push_back(elapsed(start));
+        }
+        std::sort(times.begin(), times.end());
+        std::printf("%-7s   %4d x %4d    median ms %7.3f    p95 ms %7.3f\n", initial ? "initial" : "repaint",
+                    screen.w, screen.h, (times[14] + times[15]) / 2, times[28]);
+    }
+    ends.first->close();
+}
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--link") {
+        benchmarkLink({0, 0, 1920, 1080});
+        benchmarkLink({0, 0, 3840, 2160});
+        return 0;
+    }
     bool wide = argc == 2 && std::string_view(argv[1]) == "--wide";
     bool fragmented = argc == 2 && std::string_view(argv[1]) == "--patches";
     bool grainy = argc == 2 && std::string_view(argv[1]) == "--photo";

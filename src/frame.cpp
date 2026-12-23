@@ -60,6 +60,10 @@ void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
             const Pixel* src = tiles[(y / tileSize) * columns + x / tileSize]->data +
                                (y % tileSize) * tileSize + x % tileSize;
             Pixel* dst = out + std::size_t(y - r.y) * r.w + (x - r.x);
+            if (r.w == tileSize && w == tileSize) {
+                std::memcpy(dst, src, tileSize * h * sizeof(Pixel));
+                continue;
+            }
             for (int row = 0; row < h; ++row, src += tileSize, dst += r.w)
                 if (w == tileSize) // A constant size compiles to a few vector moves.
                     std::memcpy(dst, src, tileSize * sizeof(Pixel));
@@ -154,8 +158,15 @@ void Composer::blit(Rect r, const void* source, int pitch) {
                         std::fill_n(dest.tile->data, tileSize * tileSize, 0u);
                 }
             }
-            for (int y = 0; y < part.h; ++y)
-                std::memcpy(dest.tile->data + offset + y * tileSize, in + y * pitch, part.w * 4);
+            auto* out = dest.tile->data + offset;
+            if (part.w == tileSize && pitch == tileSize * 4)
+                std::memcpy(out, in, tileSize * 4 * part.h);
+            else
+                for (int y = 0; y < part.h; ++y)
+                    if (part.w == tileSize)
+                        std::memcpy(out + y * tileSize, in + y * pitch, tileSize * 4);
+                    else
+                        std::memcpy(out + y * tileSize, in + y * pitch, part.w * 4);
             dest.dirty = unite(dest.dirty, part);
             pending = true;
         }

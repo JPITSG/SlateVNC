@@ -620,14 +620,22 @@ def test_initial_strips():
                     s.sendall(request(0, *area))
                     assert read(s, 2) == bytes(2)
                     n = unpack(">H", read(s, 2))[0]
-                    result = bytearray()
+                    # Decode in wire order, then assemble by position. Parallel
+                    # strips after the first can finish in any order.
+                    result = bytearray(len(expected))
+                    seen = set()
                     for i in range(n):
                         x, y, w, h, kind = unpack(">HHHHi", read(s, 12))
-                        assert (x, y, w, kind) == (ax, ay + len(result)//(4*width), width, encoding)
+                        assert (x, w, kind) == (ax, width, encoding)
+                        assert ay <= y < y+h <= ay+height
                         if not iteration and not i:
-                            assert 0 < w*h <= 16384
-                        result.extend(decode(s, kind, stream, w, h))
-                    assert result == expected
+                            assert y == ay and 0 < w*h <= 16384
+                        rows = range(y, y+h)
+                        assert seen.isdisjoint(rows)
+                        seen.update(rows)
+                        start = (y-ay)*width*4
+                        result[start:start+w*h*4] = decode(s, kind, stream, w, h)
+                    assert len(seen) == height and result == expected
 
 
 def test_paused_capture():
@@ -713,6 +721,33 @@ def test_paused_capture():
         assert header(sock) == (0, 0, 90, 65, -223)
         assert header(sock) == (0, 0, 90, 65, 0)
         read(sock, 90*65*4)
+
+
+def test_interrupted_frame():
+    with fixture() as (port, signal, events):
+        signal("page")
+        with dial(port) as sock:
+            authenticate(sock)
+            sock.sendall(b"\x01")
+            server_init(sock, 1024, 768)
+            sock.sendall(enc(0, -223, -312) + request(0, 0, 0, 1, 1))
+            assert read(sock, 9) == fence(0x80000001)
+            assert header(sock) == (0, 0, 1, 1, 0)
+            assert read(sock, 4) == pixel(0, 0) + b"\0"
+            signal("interrupt", wait=False)
+            assert events.readline().strip() == "rows"
+            # The first pixel has changed but the image is incomplete. Input
+            # still works on the previous image and no update may slip out.
+            sock.sendall(request(1, 0, 0, 1, 1) + pack(">BBHH", 5, 0, 4, 5))
+            assert events.readline().strip() == "mouse 0 -46 25"
+            for _ in range(2):
+                sock.sendall(fence(0x80000001))
+                assert read(sock, 9) == fence(1)
+            signal("replace")
+            assert header(sock) == (0, 0, 90, 65, -223)
+            assert header(sock) == (0, 0, 90, 65, 0)
+            assert read(sock, 90*65*4) == b"".join(
+                pixel(x, y) + b"\0" for y in range(65) for x in range(90))
 
 
 def test_handover():
@@ -1132,6 +1167,7 @@ if __name__ == "__main__":
     test_initial_refresh()
     test_paused_capture()
     if SPLIT:
+        test_interrupted_frame()
         test_handover()
     test_held_connections()
     test_restart()

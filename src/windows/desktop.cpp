@@ -108,7 +108,10 @@ struct Desktop final : Events {
         Clock::time_point rescan{}, nextStir{};
         while (!ending && desktop.current()) {
             const bool viewers = server.viewers() != 0, guarded = desktop.secure() || locked;
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, viewers ? 50 : 200, QS_ALLINPUT);
+            // Inspect a newly attached desktop immediately. Still drain display
+            // changes below before deciding whether it is safe to configure.
+            if (rescan != Clock::time_point{})
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, viewers ? 50 : 200, QS_ALLINPUT);
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
                 DispatchMessageW(&msg);
