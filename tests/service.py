@@ -515,7 +515,10 @@ def main():
                 sign_in()
 
             with step("Sign-in screen"):
-                # Windows shows it in another session, where nobody has signed in yet.
+                # That PC signs in by itself, but only knows the password from before.
+                subprocess.run(["reg", "add", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                                "/v", "AutoAdminLogon", "/d", "0", "/f"], check=True)
+                # Windows asks for one in another session, where nobody has signed in.
                 admin.ask("switch", "switched")
                 other = settle(lambda: (at := session()[1]) not in (here[1], NOBODY) and int(at), 30)
                 settle(lambda: (shown := roles()[2]) and shown[1] == other, 30)

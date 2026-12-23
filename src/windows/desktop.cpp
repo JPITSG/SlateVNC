@@ -24,6 +24,7 @@ struct Desktop final : Events {
     Capture capture{server, *this, true};
     std::atomic<bool> ending{};
     std::atomic<unsigned> generation{}; // Counts the desktops shown so far.
+    std::atomic<bool> locked{};         // Even while the person's own desktop receives input.
     std::mutex guard;
     Choice choice;
     Rect quiet;
@@ -54,7 +55,7 @@ struct Desktop final : Events {
         if (down && input.attention(id, symbol))
             control.send(Message(FromDesktop::Attention));
         else
-            input.key(id, down, symbol, attached->secure());
+            input.key(id, down, symbol, attached->secure() || locked);
     }
     bool pointer(ClientId id, Byte buttons, int x, int y, const Display& target) override {
         return interactive() && reachable() && input.pointer(id, buttons, x, y, target);
@@ -106,14 +107,14 @@ struct Desktop final : Events {
         bool applied = false;
         Clock::time_point rescan{}, nextStir{};
         while (!ending && desktop.current()) {
-            const bool viewers = server.viewers() != 0;
+            const bool viewers = server.viewers() != 0, guarded = desktop.secure() || locked;
             MsgWaitForMultipleObjects(0, nullptr, FALSE, viewers ? 50 : 200, QS_ALLINPUT);
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
                 DispatchMessageW(&msg);
             // With nobody at the PC, Windows soon turns off its displays, and
             // some disappear until they are on again. Viewers need them.
-            if (!viewers || !(desktop.secure() || (applied && !view.available)))
+            if (!viewers || !(guarded || (applied && !view.available)))
                 nextStir = {};
             else if (Clock::now() >= nextStir) {
                 stir();
@@ -130,12 +131,13 @@ struct Desktop final : Events {
             {
                 std::lock_guard lock(guard);
                 next = choice;
-                capture.ignore(viewers && !desktop.secure() ? quiet : Rect{});
+                capture.ignore(viewers && !guarded ? quiet : Rect{});
             }
             if (Clock::now() >= rescan) {
                 auto found = displays();
                 applied = applied && view.displays == found;
                 view.displays = std::move(found);
+                locked = sessionLocked();
                 rescan = Clock::now() + 3s;
             } else if (!applied)
                 continue;

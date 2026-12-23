@@ -2,6 +2,7 @@
 #include <iphlpapi.h>
 #include <shellapi.h>
 #include <wincrypt.h>
+#include <wtsapi32.h>
 #include <cstring>
 #include <array>
 #include <stdexcept>
@@ -301,6 +302,16 @@ Text inputDesktop() {
     auto name = desktopName(desktop);
     if (desktop) CloseDesktop(desktop);
     return name;
+}
+bool sessionLocked() {
+    WTSINFOEXW* info{};
+    DWORD size{};
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx,
+                                     reinterpret_cast<LPWSTR*>(&info), &size))
+        return false;
+    const bool locked = info->Level == 1 && info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
+    WTSFreeMemory(info);
+    return locked;
 }
 InputDesktop::InputDesktop() : opened(OpenInputDesktop(0, FALSE, GENERIC_ALL)) {
     if (opened && SetThreadDesktop(opened)) name = desktopName(opened);

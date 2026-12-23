@@ -131,18 +131,10 @@ int withoutRights() {
 }
 // The session of this program, the one at the PC, and whether this one is locked.
 void sessions() {
-    DWORD own{}, size{};
-    WTSINFOEXW* info{};
-    std::string locked = "?";
+    DWORD own{};
     ProcessIdToSessionId(GetCurrentProcessId(), &own);
-    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, own, WTSSessionInfoEx,
-                                    reinterpret_cast<LPWSTR*>(&info), &size)) {
-        if (info->Level == 1)
-            locked = std::to_string(info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK);
-        WTSFreeMemory(info);
-    }
     print("session " + std::to_string(own) + " of " + std::to_string(WTSGetActiveConsoleSessionId()) +
-          " locked=" + locked);
+          " locked=" + (sessionLocked() ? "1" : "0"));
 }
 // Whether Windows shows the icon of the app next to the clock.
 void tray() {

@@ -40,6 +40,9 @@ Text inputDesktop(); // Its name, or empty if this process may not see it.
 inline bool personal(const Text& desktop) {
     return !_wcsicmp(desktop.c_str(), L"Default");
 }
+// Whether the session of this process is locked. Windows shows the first page of
+// its lock screen on the person's own desktop.
+bool sessionLocked();
 // Attaches the calling thread to it. That thread must not have any windows.
 class InputDesktop {
     HDESK previous = GetThreadDesktop(GetCurrentThreadId()), opened;
