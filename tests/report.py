@@ -6,8 +6,8 @@ import sys
 from xml.etree import ElementTree
 
 
-def note(level, title, lines):
-    text = "\n".join(lines).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+def note(level, title, text):
+    text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
     print(f"::{level} title={title}::{text}")
 
 
@@ -20,8 +20,11 @@ def main():
         if test.get("status") == "run":
             passed.append(": ".join([name, *output[-1:]]))
         else:
-            note("error", f"{name} failed", output[-40:])
-    note("notice", "Passed", passed)
+            # GitHub cuts off longer notes, so split them. It shows ten per step.
+            text = "\n".join(output)[-32000:]
+            for start in range(0, len(text) or 1, 4000):
+                note("error", f"{name} failed, part {start // 4000 + 1}", text[start:start + 4000])
+    note("notice", "Passed", "\n".join(passed))
 
 
 if __name__ == "__main__":

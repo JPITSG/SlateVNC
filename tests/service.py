@@ -5,7 +5,9 @@ screen, so it needs an administrator and a PC that nobody else relies on. Pass
 SlateVNC.exe and slate_service_client.exe, then optionally the ticket of a
 signed release and its program. Add "emulated" to leave out what Wine cannot show.
 """
+import base64
 import contextlib
+import operator
 import os
 import queue
 import re
@@ -16,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 from struct import pack, unpack
 
@@ -27,6 +30,7 @@ from wire import authenticate, dial, enc, number, read
 SYSTEM, NETWORK = "S-1-5-18", "S-1-5-19"
 STOPPED, STARTING, LISTENING = 0, 1, 3
 finished = []
+seen = {}  # Pictures to show if something fails.
 
 
 def tell(line):
@@ -98,6 +102,41 @@ class Client:
             found.append((int(line[1]), int(line[2]), line[3], int(line[4])))
 
 
+class Picture:
+    def __init__(self, width, height, parts):
+        self.width, self.height = width, height
+        self.pixels = bytearray(4 * width * height)
+        for x, y, w, h, pixels in parts:
+            for row in range(h):
+                at = 4 * ((y + row) * width + x)
+                self.pixels[at:at + 4 * w] = pixels[4 * w * row:4 * w * (row + 1)]
+
+    def colors(self):
+        return memoryview(self.pixels).cast("I")
+
+    def changes(self, other):
+        """How many pixels differ."""
+        return sum(map(operator.ne, self.colors(), other.colors()))
+
+    def address(self):
+        """A small copy in four shades as text. A browser opens it like an address."""
+        def chunk(kind, data):
+            return pack(">I", len(data)) + kind + data + pack(">I", zlib.crc32(kind + data))
+
+        for scale in (2, 3, 4, 6, 8):
+            width, height = self.width // scale // 4 * 4, self.height // scale
+            rows = b""
+            for y in range(height):
+                start = 4 * self.width * scale * y + 1
+                shades = [green >> 6 for green in self.pixels[start:start + 4 * scale * width:4 * scale]]
+                rows += b"\0" + bytes(a << 6 | b << 4 | c << 2 | d for a, b, c, d in zip(*[iter(shades)] * 4))
+            image = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", pack(">IIBBBBB", width, height, 2, 0, 0, 0, 0))
+            image += chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b"")
+            if len(image) < 6700:
+                break
+        return "data:image/png;base64," + base64.b64encode(image).decode()
+
+
 class Viewer:
     def __init__(self, port, start=True, host="127.0.0.1"):
         self.sock = dial(port, 20, host)
@@ -138,14 +177,20 @@ class Viewer:
         return parts
 
     def picture(self):
-        """A sample of the pixels on the whole screen."""
-        spots = {}
-        for x, y, w, h, pixels in self.update():
-            for row in range(-y % 7, h, 7):
-                for column in range(-x % 13, w, 13):
-                    at = 4 * (row * w + column)
-                    spots[x + column, y + row] = pixels[at:at + 3]
-        return spots
+        picture = Picture(self.width, self.height, self.update())
+        seen.pop("Last", None)
+        seen["Last"] = picture
+        return picture
+
+    def calm(self, name):
+        """The picture after Windows has finished its animations. Only a caret may still blink."""
+        def still():
+            before = self.picture()
+            time.sleep(0.7)
+            return before.changes(self.picture()) < 100
+        settle(still, 30)
+        seen[name] = seen.pop("Last")
+        return seen[name]
 
     def move(self, x, y, buttons=0):
         self.sock.sendall(pack(">BBHH", 5, buttons, x, y))
@@ -189,11 +234,6 @@ def attention_policy():
             return None
 
 
-def difference(before, after):
-    """The share of the screen that changed."""
-    return sum(after[spot] != color for spot, color in before.items()) / len(before)
-
-
 def settle(check, timeout=15):
     """Repeats a check until it returns something."""
     end = time.monotonic() + timeout
@@ -207,7 +247,12 @@ def settle(check, timeout=15):
 def step(title):
     tell(f"-- {title}")
     started = time.monotonic()
-    yield
+    try:
+        yield
+    except Exception:
+        for name, picture in list(seen.items())[-3:]:
+            tell(f"{name}: {picture.address()}")
+        raise
     finished.append(f"{title} {time.monotonic() - started:.1f} s")
     tell("-- " + finished[-1])
 
@@ -423,23 +468,30 @@ def main():
     if seated and not EMULATED:
         with step("Lock screen"):
             viewer = view()
-            before = viewer.picture()
+            desktop = viewer.picture()
+            half = viewer.width * viewer.height // 2
             admin.ask("lock", "locked")
-            settle(lambda: difference(before, viewer.picture()) > 0.5)
-            time.sleep(2)  # Windows fades it in.
-            locked = viewer.picture()
-            assert len(set(locked.values())) > 1, "the picture is empty"
+            settle(lambda: desktop.changes(viewer.picture()) > half)
+            locked = viewer.calm("Locked")
+            assert len(set(locked.colors())) > 1, "the picture is empty"
 
-        with step("Ctrl+Alt+Del and Esc"):
-            # They lead to the password and back.
+        with step("Ctrl+Alt+Del"):
             policy = attention_policy()
             viewer.press(0xFFE3, 0xFFE9, 0xFFFF)
-            settle(lambda: difference(locked, viewer.picture()) > 0.01)
-            time.sleep(2)
-            password = viewer.picture()
-            viewer.press(0xFF1B)
-            settle(lambda: difference(password, viewer.picture()) > 0.01)
+            settle(lambda: locked.changes(viewer.picture()) > 1000)
+            viewer.calm("Password")
             settle(lambda: attention_policy() == policy)
+
+        if "GITHUB_ACTIONS" in os.environ:  # Nobody needs the password of that PC afterwards.
+            with step("Unlock"):
+                password, caps_lock = "Test123!", 0xFFE5
+                subprocess.run(["net", "user", os.environ["USERNAME"], password], check=True)
+                # The characters must arrive as typed, whatever Caps Lock is.
+                for key in (caps_lock, *password.encode(), caps_lock):
+                    viewer.press(key)
+                viewer.calm("Typed")
+                viewer.press(0xFF0D)
+                settle(lambda: desktop.changes(viewer.picture()) < half, 30)
 
     with step("Remove"):
         remove()
