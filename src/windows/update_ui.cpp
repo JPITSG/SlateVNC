@@ -55,11 +55,9 @@ bool saveOption(const wchar_t* name, bool on) {
 #endif
 } // namespace
 
-void Dialog::init(HWND parent, bool restored) {
+bool Dialog::init(HWND parent, bool updated) {
     owner = parent;
-#ifdef SLATE_UI_TEST
-    (void)restored;
-#else
+#ifndef SLATE_UI_TEST
     automatic = option(automaticValue, true);
     reopen = option(reopenValue, false);
     wchar_t buffer[32]{};
@@ -67,16 +65,26 @@ void Dialog::init(HWND parent, bool restored) {
     if (RegGetValueW(HKEY_CURRENT_USER, key, L"IgnoredUpdateVersion", RRF_RT_REG_SZ, nullptr, buffer,
                      &size) == ERROR_SUCCESS)
         ignored = buffer;
-    bool open = false;
-    if (finish(open)) {
-        if (open) {
-            available = current.text();
-            status(L"Slate VNC was updated", L"The new version started successfully.", Tone::Success);
-            pending = true;
-        }
-    } else if (!restored)
-        hourly();
+    bool open = updated && reopen;
+    updated |= finish(open);
+    if (open) {
+        available = current.text();
+        status(L"Slate VNC was updated", L"The new version started successfully.", Tone::Success);
+        pending = true;
+    }
 #endif
+    return updated;
+}
+void Dialog::undone(DWORD error) {
+    if (!applying) return;
+    applying = false;
+    fail(installProblem(error));
+}
+void Dialog::leave() {
+    if (window)
+        EndDialog(window, Apply);
+    else
+        DestroyWindow(owner);
 }
 
 void Dialog::shutdown() {
@@ -113,7 +121,7 @@ void Dialog::fail(Problem problem) {
 
 // Read-only. The installer and its helpers repeat the checks.
 void Dialog::inspect(bool manual) {
-    const auto plan = checkInstallation();
+    const auto plan = host.access();
     blocked = plan.error != ERROR_SUCCESS;
     if (blocked) {
         auto problem = installProblem(plan.error);
@@ -124,6 +132,8 @@ void Dialog::inspect(bool manual) {
                             ? L"Slate VNC can update under your account without administrator approval."
                         : plan.mode == InstallMode::PersonalAdministrator
                             ? L"Approve the update in Windows with this same administrator account."
+                        : plan.mode == InstallMode::Service
+                            ? L"The Slate VNC service installs updates without asking for approval."
                             : L"Installing an update requires Windows administrator approval.";
     if (manual)
         status(L"Local installation checks passed",
@@ -220,7 +230,7 @@ void Dialog::poll() {
         }
         if (!ready) request.reset();
     }
-    if (pending && !window && !locked && IsWindowEnabled(owner) && !server.stats().viewers) show();
+    if (pending && !window && !locked && IsWindowEnabled(owner) && !host.viewers()) show();
 }
 
 void Dialog::click() {
@@ -315,14 +325,13 @@ void Dialog::action(int id) {
         if (locked)
             return fail({L"The desktop is locked", L"Slate VNC only installs updates on an unlocked desktop.",
                          L"Unlock Windows and try again."});
-        if (server.stats().viewers)
-            return fail({L"Viewers are still connected",
-                         L"Restarting Slate VNC would disconnect active viewers.",
-                         L"Wait for viewers to leave or disconnect them before installing."});
+        if (host.viewers()) return fail(installProblem(viewersConnected));
         applying = true;
         status(L"Preparing restart…", L"Checking the downloaded file before replacing Slate VNC.");
         UpdateWindow(window);
-        auto result = install(window, request->package, reopen);
+        auto result = host.install(window, request->package, reopen);
+        if (result == ERROR_IO_PENDING)
+            return status(L"Restarting Slate VNC…", L"The service is installing the update.");
         if (!result) {
             EndDialog(window, Apply);
             return;

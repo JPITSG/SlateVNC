@@ -12,7 +12,7 @@
 - Changing the display list while the server is running applies and saves it immediately. While stopped, start the server to save changes. Use F5 to rescan. The wheel scrolls long display lists and the activity log.
 - **View only** prevents remote input. When remote control is enabled, it controls the signed-in desktop. Monitor selection restricts capture and pointer targets. It cannot isolate keyboard focus, applications or the system clipboard. Only give control to a trusted person.
 - **Text clipboard** is off by default. It shares new local text with viewers, and accepts incoming text when remote control is allowed. Classic CutText uses Latin-1. Unsupported outgoing characters become question marks. Messages are limited to 1 MiB.
-- The server disconnects viewers on session lock or loss of the interactive desktop. It cannot operate at the sign-in screen or through a secure UAC prompt. Windows may block input to elevated processes under [User Interface Privilege Isolation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput).
+- In your account, the server disconnects viewers on session lock or loss of the interactive desktop. It cannot operate at the sign-in screen or through a secure UAC prompt, and Windows may block input to elevated processes under [User Interface Privilege Isolation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput). [Access at the sign-in screen](#access-at-the-sign-in-screen) lifts these limits.
 
 ## Tray and storage
 
@@ -26,7 +26,43 @@ Windows may place the icon in the tray overflow. The icon alternates between gra
 
 Right-click the icon to start or stop the server, disconnect viewers or exit. A successful **Start server** saves the profile and enables sharing on subsequent launches. **Stop server** disables it until the next successful start. **Exit**, signing out and restarting after an update preserve that choice. Without a readable profile and a saved enabled state, the server stays off. Profiles from 1.0.17 and earlier retain their settings and need one manual start to record the enabled state.
 
-**Start at sign-in** registers the current executable in the current user’s Run key. Turning it off removes the entry. Moving the executable requires updating this setting. This option controls when the app launches. The same saved server state applies at sign-in and on manual launches. When resuming, Slate VNC retries an unavailable address or port every five seconds for up to two minutes. **Stop server** cancels those retries.
+**Start at sign-in** registers the current executable in the current user’s Run key. It has no effect while [access at the sign-in screen](#access-at-the-sign-in-screen) is on, because the service then opens the app in the tray for everyone who signs in at the PC. Turning it off removes the entry. Moving the executable requires updating this setting. This option controls when the app launches. The same saved server state applies at sign-in and on manual launches. When resuming, Slate VNC retries an unavailable address or port every few seconds for up to two minutes. **Stop server** cancels those retries.
+
+## Access at the sign-in screen
+
+**Allow access at the sign-in screen** moves the server into a Windows service named **Slate VNC**. The service starts with Windows and shares the PC until you turn it off, whoever is signed in.
+
+### What viewers reach
+
+- Viewers follow the PC's own screen from the sign-in screen to the desktop, the lock screen, administrator prompts and back. They stay connected while the screen changes hands, and for up to 15 seconds when it is not available.
+- Display selection and **View only** apply everywhere. Windows usually asks for the password on the primary display, so include that one. If none of the selected displays is connected, viewers see nothing. New ones wait up to 15 seconds for a display after entering the VNC password and are then disconnected.
+- The service shares the session at the PC. While someone works through Remote Desktop, the PC itself shows its sign-in screen, and so do viewers.
+- At the sign-in and lock screens, a connecting viewer turns on a display that has gone to sleep. It stays on while viewers are there. Some monitors disappear from Windows while they sleep, so the first image can take a few seconds. A monitor that is switched off or unplugged may stay away.
+- Ctrl+Alt+Del from a viewer reaches Windows. Windows accepts it from services only if the policy **Disable or enable software Secure Attention Sequence** says so. If that policy is not set, the service sets it for three seconds and removes it again. If an administrator has turned it off, the service leaves it alone and **Activity** says why nothing happened.
+- At the sign-in screen, characters are typed with the keys of the keyboard layout chosen there, so passwords work as they do at the PC. Characters that the layout lacks may not arrive.
+- **Text clipboard** works while the app runs in the session at the PC. The sign-in screen has no clipboard.
+
+### What it installs
+
+- A copy of the program in `Program Files\SlateVNC`, which only administrators can change. The setup stops if that folder contains anything else.
+- The service `SlateVNC`, which Windows starts automatically and restarts if it fails.
+- The firewall rule **Slate VNC** the first time the server listens on an address other than loopback. It lets this program accept connections on private and domain networks, and on the type of network that is connected at that time. If you turn the rule off, it stays off.
+
+The service itself never exchanges data with viewers. A separate process does, under the Windows account LocalService without privileges and at low integrity, so it can change next to nothing on the PC. Another one captures the screen and passes on input. The app you see runs with your own rights and only talks to the service.
+
+### Who can change it
+
+The account that turned the option on and administrators can change settings. For other people who sign in at the PC, the app shows what is shared. They can disconnect viewers or choose **Exit**.
+
+**Exit** closes the app and stops sharing until someone opens Slate VNC again, that person signs out, the PC switches to someone else or it restarts. **Stop server** stays off until the next **Start server**, also after a restart. If the app closes in any other way, the service opens it again within a few seconds.
+
+### Turning it on and off
+
+Windows asks for administrator approval when you turn the option on. Do this at the PC or in a Remote Desktop session. If viewers are connected, Slate VNC tells you first, because they will lose the connection. The service takes over all settings including the encryption key, so viewers keep recognizing the PC. It can take a few seconds until they can connect again.
+
+Turning it off needs no approval from the account that turned it on. Slate VNC removes the service and its settings and continues in your account with the same settings. The copy in `Program Files\SlateVNC` stays and may be the one that is running. The firewall rule stays too.
+
+If the service does not run, the title bar shows **Service stopped**. Click **Start server** to repair it, which needs approval again. When you open another copy of `SlateVNC.exe`, it hands over to the installed one. If the other copy is newer, it offers to update the installed one first.
 
 ## Encryption
 
@@ -39,7 +75,9 @@ Right-click the icon to start or stop the server, disconnect viewers or exit. A 
 
 ## Settings storage
 
-The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The encryption key and certificate are protected the same way in `Identity`. The encryption choice and the theme are separate values, `Encryption` and `Dark`. To replace the key, exit from the tray and delete `Identity`. Versions before 1.0.30 ignore the encryption setting and listen without it. Activity retains up to 256 entries in memory, including viewer addresses. Each entry starts with the local date and time as `YYYY-MM-DD HH:MM:SS`. **Copy log** copies them to the clipboard. Review the text before sharing. To uninstall, disable sign-in startup, exit from the tray, remove the executable and optionally delete this registry key.
+The profile is protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) under `HKCU\Software\SlateVNC`. The encryption key and certificate are protected the same way in `Identity`. The encryption choice and the theme are separate values, `Encryption` and `Dark`. To replace the key, exit from the tray and delete `Identity`. Versions before 1.0.30 ignore the encryption setting and listen without it. Activity retains up to 256 entries in memory, including viewer addresses. Each entry starts with the local date and time as `YYYY-MM-DD HH:MM:SS`. **Copy log** copies them to the clipboard. Review the text before sharing. The service keeps its own copy of the profile, the key and the encryption choice, protected for the system account under `HKEY_USERS\.DEFAULT\Software\SlateVNC`. The account that manages it is recorded with the service in `HKLM\SYSTEM\CurrentControlSet\Services\SlateVNC\Parameters`. Turning off access at the sign-in screen deletes both.
+
+To uninstall, turn off access at the sign-in screen and sign-in startup, exit from the tray, remove the executable and optionally delete the registry key in your account. If you have used the service, also remove `Program Files\SlateVNC` and the firewall rule **Slate VNC**.
 
 ## Update verification and recovery
 
@@ -50,8 +88,9 @@ The app verifies the record with its embedded RSA public key, then checks the ex
 Starting with 1.0.8, Slate VNC first checks whether your normal Windows account can create temporary files beside `SlateVNC.exe` and read, write and replace it. Owning the file alone does not guarantee these permissions. Slate VNC never changes permissions to make an update possible.
 
 - **Your account** can update a writable portable copy without administrator approval. This also works in `Program Files\SlateVNC` if only your account, Administrators, SYSTEM and TrustedInstaller own or can modify the folder and executable. Write access granted to a shared group such as Users blocks this route in Program Files.
-- **Administrator approval** is available only in `Program Files\SlateVNC`. For a protected installation, both items must be owned by Administrators, SYSTEM or TrustedInstaller. Only those accounts may have write or delete access or permission to change ownership or permissions. An administrator can approve this update for a standard user. Portable copies never request elevation.
+- **Administrator approval** is available only in `Program Files\SlateVNC`. For a protected installation, both items must be owned by Administrators, SYSTEM or TrustedInstaller. Only those accounts may have write or delete access or permission to change ownership or permissions. An administrator can approve this update for a standard user. Portable copies never request elevation for an update.
 - **Personal administrator accounts** are supported starting in 1.0.10. If Windows confirms that your own account is an administrator, the folder or executable may also be owned or writable by that account. Start Slate VNC normally and use the same account to approve the update. The helper checks the account again. An unrelated owner or write access for a shared group such as Users still blocks the update.
+- **The service** installs updates while access at the sign-in screen is on, without asking for approval in Windows. The app hands it the download, and the service verifies the signature and the file again before it replaces the copy in Program Files. If the new version of the service does not start, the previous one returns and **App updates** shows why. The app must run under the account that manages the service or as administrator.
 
 The version already running decides whether it can update. If an older copy blocks an upgrade because your administrator account owns the file, exit from the tray and replace it once with a verified copy of 1.0.12 or later. Then run **App updates → Check installation**.
 

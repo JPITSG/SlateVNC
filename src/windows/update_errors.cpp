@@ -177,6 +177,36 @@ Problem installProblem(DWORD status) {
         return {L"The update helper timed out",
                 L"Slate VNC did not receive confirmation that the helper was ready.",
                 L"Wait a moment and try again. Check whether Windows blocked the update helper."};
+    case viewersConnected:
+        return {L"Viewers are still connected", L"Restarting Slate VNC would disconnect active viewers.",
+                L"Wait for viewers to leave or disconnect them before installing."};
+    case serviceUnavailable:
+        return {L"The Slate VNC service is not available",
+                L"The service installs updates while access at the sign-in screen is allowed, and it is not "
+                L"running.",
+                L"Close this window and click Start server. Then try again."};
+    case otherOwner:
+        return {L"Another account manages Slate VNC",
+                L"Only the account that allowed access at the sign-in screen can install updates.",
+                L"Install the update from that account, or run Slate VNC as administrator."};
+    case otherFiles:
+        return {L"Unknown files in the application folder",
+                L"The SlateVNC folder under Program Files contains other files. Windows could load them with "
+                L"full rights.",
+                L"Move everything except SlateVNC.exe to another folder and try again."};
+    case cannotSecureFolder:
+        return {L"Could not protect the application folder",
+                L"Windows did not limit write access to the SlateVNC folder under Program Files.",
+                L"Ask an administrator to delete that folder and try again."};
+    case cannotCreateService:
+        return {L"Could not set up the service", L"Windows did not create the Slate VNC service.",
+                L"Restart Windows and try again. A security policy can also block new services."};
+    case cannotStartService:
+        return {L"The service did not start", L"Windows could not start the Slate VNC service.",
+                L"Check Windows Security protection history and the Windows event log, then try again."};
+    case cannotStopService:
+        return {L"The service did not stop", L"The Slate VNC service was still running after 30 seconds.",
+                L"Restart Windows and try again."};
     case cannotCreateId:
         return {L"Could not start a secure update", L"Windows could not generate a unique update identifier.",
                 L"Restart Slate VNC and try again."};

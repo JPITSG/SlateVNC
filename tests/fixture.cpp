@@ -1,13 +1,14 @@
-#include "server.hpp"
+#include "pair.hpp"
 #include "pattern.hpp"
 #include <iostream>
-#include <mutex>
+#include <thread>
 using namespace slate;
 using namespace std::chrono_literals;
 
 struct Observer : Events {
     std::mutex guard;
     bool trace = false;
+    std::shared_ptr<PairedChannel> input; // Pasted text takes a shorter way than input does.
     void print(std::string s) {
         std::lock_guard lock(guard);
         std::cout << s << std::endl;
@@ -28,16 +29,42 @@ struct Observer : Events {
         print("mouse " + std::to_string(buttons) + " " + std::to_string(x) + " " + std::to_string(y));
         return true;
     }
-    void paste(std::string s) override { print("paste " + s); }
+    void paste(std::string s) override {
+        std::shared_ptr<PairedChannel> earlier;
+        {
+            std::lock_guard lock(guard);
+            earlier = input;
+        }
+        if (earlier) earlier->settle();
+        print("paste " + s);
+    }
+};
+// The desktop's end of the link, as if it had a process of its own.
+struct Desktop {
+    PairedChannel::Ends ends = PairedChannel::create();
+    ServerLink link;
+    std::jthread reports, orders;
+    Desktop(DesktopLink& server, Observer& events)
+        : link(*ends.first, events), reports([this] { link.run(); }),
+          orders([this, &server] { server.run(ends.second); }) {
+        std::lock_guard lock(events.guard);
+        events.input = ends.second;
+    }
+    ~Desktop() { ends.first->close(); }
 };
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
-    // A last argument of "tls" serves encrypted connections.
-    bool encrypted = std::string(argv[argc - 1]) == "tls";
-    argc -= encrypted;
+    // A last argument of "tls" serves encrypted connections. "split" keeps the
+    // desktop and the server apart, joined only by the link between processes.
+    auto last = [&](const char* mode) { return argc > 2 && std::string(argv[argc - 1]) == mode && argc--; };
+    const bool encrypted = last("tls"), split = last("split");
     Observer events;
     events.trace = argc > 2 && std::string(argv[2]) == "trace";
-    Server server(events);
+    Server local(events);
+    DesktopLink remote(events);
+    auto desktop = split ? std::make_unique<Desktop>(remote, events) : nullptr;
+    Server& listener = split ? remote.server : local;
+    auto server = [&]() -> Screen& { return split ? static_cast<Screen&>(desktop->link) : local; };
     Settings s;
     s.port = std::stoi(argv[1]);
     s.password.value = {'T', 'e', 's', 't', '1', '2', '3', '!'};
@@ -51,7 +78,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Composer> image;
     auto create = [&](int w, int h, bool mixed = false) {
         Layout layout = selectDisplays({{L"d", L"Monitor", L"display", {-50, 20, w, h}}}, {L"d"});
-        server.layout(layout, ++epoch);
+        server().layout(layout, ++epoch);
         image = std::make_unique<Composer>(layout, epoch);
         std::vector<Pixel> colors;
         if (mixed)
@@ -64,14 +91,16 @@ int main(int argc, char** argv) {
                         x < 64 && y < 64 ? 0x123456 : ((x & 255) << 16) | ((y & 255) << 8) | ((x + y) & 255);
         }
         image->blit({0, 0, w, h}, colors.data(), w * 4);
-        server.publish(image->publish());
+        server().publish(image->publish());
     };
-    server.start(s);
+    listener.start(s);
     create(131, 75);
+    if (split) desktop->ends.first->settle();
     events.print("ready");
     if (encrypted) events.print(keyPin(s.identity));
     for (std::string cmd; std::getline(std::cin, cmd);) {
         if (cmd == "quit") break;
+        if (split) desktop->ends.second->settle();
         if (cmd == "resize") create(90, 65);
         if (cmd == "split") {
             // Same outer bounds as the initial desktop. The middle monitor
@@ -80,9 +109,18 @@ int main(int argc, char** argv) {
                                             {L"b", L"Middle", L"2", {0, 20, 31, 75}},
                                             {L"c", L"Right", L"3", {31, 35, 50, 60}}},
                                            {L"a", L"c"});
-            server.layout(layout, ++epoch);
+            server().layout(layout, ++epoch);
             image = std::make_unique<Composer>(layout, epoch);
-            server.publish(image->publish());
+            server().publish(image->publish());
+        }
+        if (cmd == "handover") {
+            // Like signing in: a new process shows another desktop to the same viewers.
+            desktop.reset();
+            events.print("gone");
+            std::getline(std::cin, cmd);
+            desktop = std::make_unique<Desktop>(remote, events);
+            epoch = 0;
+            create(131, 75);
         }
         if (cmd == "large") create(3840, 2160);
         if (cmd == "wide") create(3840, 1200, true);
@@ -107,13 +145,13 @@ int main(int argc, char** argv) {
             image->blit(pane, pixels.data(), pane.w * 4);
             auto shape = std::make_shared<CursorShape>(
                 CursorShape{17, 21, 3, 5, std::vector<Pixel>(17 * 21, 0x80e05212)});
-            server.publish(image->publish({517, 285, shape}));
+            server().publish(image->publish({517, 285, shape}));
         }
         if (cmd == "panels") {
             std::vector<Pixel> panel(160 * 640, ++sequence * 0x13245);
             for (int x : {64, 800})
                 image->blit({x, 64, 160, 640}, panel.data(), 160 * 4);
-            server.publish(image->publish());
+            server().publish(image->publish());
         }
         if (cmd == "detail") {
             std::mt19937 noise(++sequence);
@@ -121,11 +159,11 @@ int main(int argc, char** argv) {
             for (auto& pixel : pixels)
                 pixel = noise();
             image->blit({288, 128, 512, 384}, pixels.data(), 512 * 4);
-            server.publish(image->publish());
+            server().publish(image->publish());
         }
         if (cmd == "patches") {
             patches(*image, ++sequence);
-            server.publish(image->publish());
+            server().publish(image->publish());
         }
         if (cmd == "spots") {
             // Squares that straddle tiles, too far apart to join.
@@ -137,28 +175,30 @@ int main(int argc, char** argv) {
                         std::fill_n(spot.data() + i, 4, noise() & 0xffffff);
                     image->blit({x, y, 64, 64}, spot.data(), 64 * 4);
                 }
-            server.publish(image->publish());
+            server().publish(image->publish());
         }
-        if (cmd == "pause") events.print(server.pause(0ms) ? "paused" : "busy");
-        if (cmd == "resume") server.resume();
-        if (cmd == "suspend") server.layout({}, ++epoch);
-        if (cmd == "copy") server.copy("outbound");
-        if (cmd == "disconnect") server.disconnect();
+        if (cmd == "pause") events.print(server().pause(0ms) ? "paused" : "busy");
+        if (cmd == "resume") server().resume();
+        if (cmd == "suspend") server().layout({}, ++epoch);
+        if (cmd == "copy") listener.copy("outbound");
+        if (cmd == "disconnect") server().disconnect();
         if (cmd == "padding") {
             // Repaint the top-left tile with identical RGB but a different high byte.
             std::vector<Pixel> tile(64 * 64, 0xff123456);
             image->blit({0, 0, 64, 64}, tile.data(), 64 * 4);
-            if (auto frame = image->publish()) server.publish(std::move(frame));
+            if (auto frame = image->publish()) server().publish(std::move(frame));
         }
         if (cmd == "change") {
             Pixel white = 0xffffff;
             image->blit({70, 1, 1, 1}, &white, 4);
-            server.publish(image->publish());
+            server().publish(image->publish());
         }
         if (cmd == "cursor") {
             auto shape = std::make_shared<CursorShape>(CursorShape{2, 1, 1, 0, {0xff22bb44, 0}});
-            server.publish(image->publish({33, 55, shape}));
+            server().publish(image->publish({33, 55, shape}));
         }
+        if (split) desktop->ends.first->settle();
         events.print("ok");
     }
+    listener.stop();
 }

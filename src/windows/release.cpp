@@ -79,21 +79,24 @@ bool verifyPackage(Buffer data, Release& release) {
            release.version >= current && verifyImage(release, data.subspan(ticketSize));
 }
 
-bool versionMatches(const std::wstring& path, const Release& release) {
+std::optional<Version> readVersion(const std::wstring& path) {
     DWORD dummy = 0, size = GetFileVersionInfoSizeW(path.c_str(), &dummy);
-    if (!size || size > 1024 * 1024) return false;
+    if (!size || size > 1024 * 1024) return {};
     Bytes info(size);
     VS_FIXEDFILEINFO* v = nullptr;
     UINT n = 0;
     wchar_t* original = nullptr;
-    auto ver = release.version;
-    return GetFileVersionInfoW(path.c_str(), 0, size, info.data()) &&
-           VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&v), &n) && n >= sizeof(*v) &&
-           v->dwSignature == VS_FFI_SIGNATURE && v->dwFileType == VFT_APP &&
-           v->dwFileVersionMS == DWORD(MAKELONG(ver.minor, ver.major)) &&
-           v->dwFileVersionLS == DWORD(MAKELONG(0, ver.patch)) &&
-           VerQueryValueW(info.data(), L"\\StringFileInfo\\040904b0\\OriginalFilename",
-                          reinterpret_cast<void**>(&original), &n) &&
-           n == std::size(filename) && !std::memcmp(original, filename, sizeof(filename));
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, info.data()) ||
+        !VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&v), &n) || n < sizeof(*v) ||
+        v->dwSignature != VS_FFI_SIGNATURE || v->dwFileType != VFT_APP || LOWORD(v->dwFileVersionLS) ||
+        !VerQueryValueW(info.data(), L"\\StringFileInfo\\040904b0\\OriginalFilename",
+                        reinterpret_cast<void**>(&original), &n) ||
+        n != std::size(filename) || std::memcmp(original, filename, sizeof(filename)))
+        return {};
+    return Version{HIWORD(v->dwFileVersionMS), LOWORD(v->dwFileVersionMS), HIWORD(v->dwFileVersionLS)};
+}
+
+bool versionMatches(const std::wstring& path, const Release& release) {
+    return readVersion(path) == release.version;
 }
 } // namespace slate::update

@@ -1,6 +1,6 @@
 # <img src="assets/slate.svg" width="36" alt=""> Slate VNC
 
-**Share just the monitors you choose.** Slate VNC is a portable VNC server for Windows 10 and 11 (x64). It combines selected displays into one desktop, keeps their Windows layout, and lets you change the selection while viewers are connected. It runs under your Windows account without an installer, service, or administrator privileges.
+**Share just the monitors you choose.** Slate VNC is a portable VNC server for Windows 10 and 11 (x64). It combines selected displays into one desktop, keeps their Windows layout, and lets you change the selection while viewers are connected. It runs under your Windows account without an installer or administrator privileges. An optional Windows service adds [access at the sign-in screen](#access-at-the-sign-in-screen).
 
 **[Download SlateVNC.exe](https://github.com/JPITSG/SlateVNC/raw/refs/heads/main/dist/SlateVNC.exe)** · [Current version](dist/VERSION) · [Previous builds](dist/) · [SHA-256 checksums](dist/SHA256SUMS)
 
@@ -18,7 +18,7 @@
 
 1. Run `SlateVNC.exe`, then click its icon in the Windows system tray. Check the hidden icons if needed. On first launch, only the primary display is selected and sharing is off.
 2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one. The **Shared view** diagram uses the same numbers, with green monitors for included displays and gray monitors for private ones.
-3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **Port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC leaves firewall rules unchanged.
+3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **Port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC changes no firewall rules while it runs in your account.
 4. Set a unique password of exactly eight printable ASCII characters. Leave **View only** enabled for screen sharing. Turn it off only if you trust the viewer to control the signed-in desktop.
 5. Click **Start server**. Connect with a viewer that supports VNC password authentication. For a local test with TigerVNC Viewer, enter `127.0.0.1::5900`.
 
@@ -55,9 +55,22 @@ While encryption is on, every viewer must use it. The viewer needs to support Ve
 
 The first time you connect, TigerVNC warns that the certificate comes from an unknown authority and does not match the host name. Both are expected. Compare the `pin-sha256` value in the warning with **Encryption key pin-sha256** in **Activity** on the sharing PC. If they match, choose **Yes**. Current versions remember the key and warn you if it ever changes.
 
+## Access at the sign-in screen
+
+Tick **Allow access at the sign-in screen** in the **Session** panel to reach the PC after a restart, while it is locked or when nobody is signed in. Viewers also see administrator prompts, which stay hidden from them otherwise. It is off by default and takes one administrator approval.
+
+Slate VNC then runs as a Windows service with the settings you already use. Viewers stay connected while people sign in, lock the PC and sign out. The window and the tray icon work as before, and updates still come from **App updates**. Clear the checkbox to run Slate VNC in your account again.
+
+- Turn it on at the PC or in a Remote Desktop session, because viewers cannot see the approval prompt yet.
+- To sign in remotely, turn off **View only**. Press a key or send Ctrl+Alt+Del from your viewer to get from the lock screen to the password.
+- The sign-in screen itself does not show that someone is watching. The tray icon does as soon as somebody signs in.
+- Anyone who knows the VNC password can now reach the sign-in screen at any time. Use a private network or VPN.
+
+See [how the service works](docs/reference.md#access-at-the-sign-in-screen) for what it installs, who can change it and how to remove it.
+
 ## Privacy
 
-An unfamiliar monitor stays private. If the last selected monitor disappears or Windows locks the session, Slate VNC disconnects viewers. Monitor selection limits capture and pointer targets. Keyboard focus and the clipboard still belong to the whole Windows session. **Text clipboard** is off by default.
+An unfamiliar monitor stays private. If the last selected monitor disappears or Windows locks the session, Slate VNC disconnects viewers. With access at the sign-in screen, they stay connected and see the lock screen. Monitor selection limits capture and pointer targets. Keyboard focus and the clipboard still belong to the whole Windows session. **Text clipboard** is off by default.
 
 ## App updates
 
@@ -68,7 +81,7 @@ Choose **App updates** in the title bar to compare your version with the latest 
 - **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
 - **Check installation** checks the running copy without installing anything. If a check fails, the dialog explains why and shows **What to do**. Use **Copy details** to share the versions and the explanation. If an automatic download fails, click **Check failed** in the title bar to see the reason.
 
-Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under your account when you can safely replace the file. Only `Program Files\SlateVNC` installations can request Windows administrator approval. If your own administrator account owns the folder or executable, approve the update with that same account. **Check installation** tells you which permissions are needed. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).
+Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under your account when you can safely replace the file. Only `Program Files\SlateVNC` installations can request Windows administrator approval. If your own administrator account owns the folder or executable, approve the update with that same account. With access at the sign-in screen, the service installs updates without asking for approval in Windows. **Check installation** tells you which permissions are needed. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).
 
 ## Capture and compatibility
 

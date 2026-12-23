@@ -1,3 +1,6 @@
+#include "client.hpp"
+#include "install.hpp"
+#include "setup.hpp"
 #include "update_ui.hpp"
 #include <objidl.h>
 #include <gdiplus.h>
@@ -11,7 +14,8 @@
 namespace slate {
 namespace {
 constexpr wchar_t windowClass[] = L"SlateVNC.Main";
-constexpr UINT trayEvent = WM_APP + 10, pendingEvent = WM_APP + 11;
+constexpr UINT trayEvent = WM_APP + 10, pendingEvent = WM_APP + 11, serviceEvent = WM_APP + 12,
+               approvalEvent = WM_APP + 13, leaveEvent = WM_APP + 14;
 constexpr UINT_PTR passwordTimer = 5;
 enum Action {
     Idle,
@@ -36,6 +40,7 @@ enum Action {
     Clipboard,
     GPU,
     Startup,
+    SignIn,
     Fps,
     CopyLog,
     ClearLog,
@@ -130,11 +135,32 @@ void identify(const std::vector<Display>& monitors, int size) {
         }
     }
 }
+Text timestamp(const SYSTEMTIME& t) {
+    wchar_t text[32]{};
+    swprintf(text, 32, L"%04d-%02d-%02d %02d:%02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+             t.wSecond);
+    return text;
+}
+// The service captures whatever this PC's own displays show.
+bool atConsole() {
+    DWORD session{};
+    return ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == WTSGetActiveConsoleSessionId();
+}
 struct UiEvent {
     bool paste;
     std::string text;
 };
-struct App final : Events {
+// How this copy of the app came to run.
+struct Launch {
+    bool atLogon, restored, updated;
+    // The window of the version it replaces.
+    bool visible = false, focused = false;
+    WINDOWPLACEMENT place{};
+};
+using service::Phase;
+struct App final : Events, update::Host {
+    Launch launch;
+    explicit App(Launch l) : launch(l) {}
     HWND hwnd{}, edits[3]{};
     HBRUSH fieldBrush{};
     HICON normal{}, live{};
@@ -153,15 +179,38 @@ struct App final : Events {
     int width = 1080, height = 724;
     bool night = false, startup = false, trayAdded = false, blink = false, locked = false, failed = false;
     bool changes = false, initialized = false, settingFields = false, hideWhenTrayReady = false;
-    bool passwordVisible = false;
-    update::Dialog updates{server, locked, night};
+    bool passwordVisible = false, checkForUpdates = false;
+    update::Dialog updates{*this, locked, night};
+    // With access at the sign-in screen, a Windows service serves viewers and
+    // the app only controls it.
+    bool managed = false, controller = false, keyed = false;
+    bool introduced = false, stopped = false; // The service does not run at all.
+    bool starting = false;                    // Someone here waits for the result.
+    std::optional<bool> switching;            // The same for turning access at the sign-in screen on or off.
+    bool replaced = false;
+    unsigned missed{};
+    service::Client client{serviceEvent};
+    service::State remote;
+    std::future<void> approval;
+    Rect iconArea;
     UINT taskbarCreated{};
     unsigned ticks{}, retries{};
     Stats stats{}, previous{};
+    ULONGLONG sampled{}, measured{}; // When these two were current.
     Text hint, rate;
     const Theme& palette() const { return night ? dark : light; }
-    bool running() const { return server.running(); }
-    bool serverEnabled() const { return running() || retries != 0; }
+    Phase phase() const {
+        if (managed) return client.connected() ? remote.phase : Phase::Stopped;
+        return server.running() ? Phase::Listening : retries ? Phase::Waiting : Phase::Stopped;
+    }
+    bool running() const { return phase() == Phase::Listening; }
+    bool serverEnabled() const { return phase() != Phase::Stopped; }
+    // Another account may have set up the service.
+    bool mayChange() const { return !managed || (client.connected() && controller); }
+    bool editable() const { return mayChange() && !serverEnabled(); }
+    // Whether viewers can see the desktop at the moment.
+    bool sharing() const { return managed ? remote.view.available : !locked && selected.valid(); }
+    unsigned viewers() const override { return managed ? remote.stats.viewers : server.stats().viewers; }
     void redraw() { InvalidateRect(hwnd, nullptr, FALSE); }
     int px(int v) const { return fonts.px(v); }
     int dip(int v) const { return fonts.dip(v); }
@@ -183,12 +232,12 @@ struct App final : Events {
     void key(ClientId id, bool down, std::uint32_t sym) override { input.key(id, down, sym); }
     void release(ClientId id) override { input.release(id); }
     void record(const Text& message) {
-        SYSTEMTIME t;
-        GetLocalTime(&t);
-        wchar_t time[32]{};
-        swprintf(time, 32, L"%04d-%02d-%02d %02d:%02d:%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
-                 t.wSecond);
-        history.emplace_back(time, message);
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        record(now, message);
+    }
+    void record(const SYSTEMTIME& time, const Text& message) {
+        history.emplace_back(timestamp(time), message);
         if (history.size() > 256) history.pop_front();
         logOffset = 0;
         redraw();
@@ -200,19 +249,21 @@ struct App final : Events {
             items.swap(pending);
         }
         for (auto& item : items) {
-            if (!item.paste) {
+            if (item.paste)
+                pasted(item.text);
+            else
                 record(widen(item.text));
-                continue;
-            }
-            if (!running() || locked || prefs.settings.viewOnly || !prefs.settings.clipboard) continue;
-            Text value;
-            for (unsigned char c : item.text) {
-                if (c == '\n') value += L'\r';
-                if (c) value += wchar_t(c);
-            }
-            setText(hwnd, value);
         }
         updateStats();
+    }
+    void pasted(const std::string& text) {
+        if (!running() || locked || prefs.settings.viewOnly || !prefs.settings.clipboard) return;
+        Text value;
+        for (unsigned char c : text) {
+            if (c == '\n') value += L'\r';
+            if (c) value += wchar_t(c);
+        }
+        setText(hwnd, value);
     }
     void message(const Text& text, bool error = false) {
         hint = text;
@@ -220,25 +271,34 @@ struct App final : Events {
         if (!text.empty()) record(text);
         redraw();
     }
+    // Lets the footer show the current state again.
+    void quiet() {
+        hint.clear();
+        failed = false;
+    }
     void cancelRetry() {
         KillTimer(hwnd, 3);
         retries = 0;
     }
     void changed() {
         changes = true;
-        failed = false;
-        hint.clear();
+        quiet();
         redraw();
     }
-    Text endpoint() const {
-        auto ip = widen(prefs.settings.address);
-        if (ip.find(L':') != Text::npos) ip = L"[" + ip + L"]";
-        return ip + L":" + std::to_wstring(prefs.settings.port);
-    }
+    Text endpoint() const { return slate::endpoint(prefs.settings); }
     Text status() const {
-        if (retries) return L"Waiting for network";
-        if (!running()) return L"Stopped";
-        if (locked || !selected.valid()) return L"Suspended";
+        if (managed && !client.connected()) return stopped ? L"Service stopped" : L"Connecting";
+        switch (phase()) {
+        case Phase::Stopped:
+            return L"Stopped";
+        case Phase::Starting:
+            return L"Starting";
+        case Phase::Waiting:
+            return L"Waiting for network";
+        case Phase::Listening:
+            break;
+        }
+        if (!sharing()) return L"Suspended";
         if (!stats.viewers) return L"Listening";
         return std::to_wstring(stats.viewers) + (stats.viewers == 1 ? L" viewer" : L" viewers");
     }
@@ -259,18 +319,22 @@ struct App final : Events {
             trayAdded = false;
             return;
         }
-        capture.ignore(stats.viewers ? trayIconArea(hwnd, n.uID) : Rect{});
+        const Rect area = stats.viewers ? trayIconArea(hwnd, n.uID) : Rect{};
+        capture.ignore(area);
+        if (iconArea != area) client.icon(iconArea = area);
         // Explorer can lose the icon or still have it after a taskbar reset.
         trayAdded = Shell_NotifyIconW(trayAdded ? NIM_MODIFY : NIM_ADD, &n) ||
                     Shell_NotifyIconW(trayAdded ? NIM_ADD : NIM_MODIFY, &n);
         if (trayAdded && hideWhenTrayReady) {
             hideWhenTrayReady = false;
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_HIDE);
-        } else if (!trayAdded && initialized && !IsWindowVisible(hwnd)) {
+        } else if (!trayAdded && initialized && !IsWindowVisible(hwnd) && !signingIn()) {
             ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             hideWhenTrayReady = true;
         }
     }
+    // The service starts the app before Windows shows the taskbar.
+    bool signingIn() const { return managed && launch.atLogon && ticks < 120; }
     void hideToTray() {
         maskPassword();
         // Verify the icon before taking away the taskbar button.
@@ -279,7 +343,8 @@ struct App final : Events {
         hideWhenTrayReady = !trayAdded;
     }
     void updateStats() {
-        auto now = server.stats();
+        if (!managed) sampled = GetTickCount64();
+        auto now = managed ? remote.stats : server.stats();
         if (now.viewers) maskPassword();
         if (stats.viewers != now.viewers) {
             stats = now;
@@ -300,12 +365,14 @@ struct App final : Events {
         if (!(ticks % 2)) {
             if (stats.viewers) {
                 wchar_t txt[100]{};
-                auto diff = stats.bytes - std::min(previous.bytes, stats.bytes);
-                auto frames = stats.updates - std::min(previous.updates, stats.updates);
+                const double seconds = std::max(500.0, double(sampled - measured)) / 1000;
+                auto diff = double(stats.bytes - std::min(previous.bytes, stats.bytes)) / seconds;
+                auto frames =
+                    std::lround(double(stats.updates - std::min(previous.updates, stats.updates)) / seconds);
                 // Repainting this text can be the only update. Counting it would
                 // change the text again every second on a still desktop.
                 auto count = frames > 1 ? std::to_wstring(frames) + L" updates/s" : Text(L"≤1 update/s");
-                swprintf(txt, 100, L"%ls  ·  %.2f MB/s", count.c_str(), double(diff) / 1e6);
+                swprintf(txt, 100, L"%ls  ·  %.2f MB/s", count.c_str(), diff / 1e6);
                 if (rate != txt) {
                     rate = txt;
                     redraw();
@@ -315,8 +382,12 @@ struct App final : Events {
                 redraw();
             }
             previous = stats;
+            measured = sampled;
         }
         if (!(ticks % 6)) scan(false);
+#ifndef SLATE_UI_TEST
+        if (managed ? !client.connected() : !(ticks % 6)) followService();
+#endif
     }
     void show() {
         reveal(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW, [&] { present(); });
@@ -327,7 +398,8 @@ struct App final : Events {
         AppendMenuW(m, MF_STRING, 1, L"Open Slate VNC");
         SetMenuDefaultItem(m, 1, FALSE);
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, 2, serverEnabled() ? L"Stop server" : L"Start server");
+        AppendMenuW(m, MF_STRING | (mayToggle() ? 0 : MF_GRAYED), 2,
+                    serverEnabled() ? L"Stop server" : L"Start server");
         AppendMenuW(m, MF_STRING | (stats.viewers ? 0 : MF_GRAYED), 3, L"Disconnect all viewers");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 4, L"Exit");
@@ -341,10 +413,13 @@ struct App final : Events {
         if (cmd == 2) {
             bool starting = !serverEnabled();
             action(Toggle);
-            if (starting && !running()) show();
+            if (starting && !serverEnabled()) show();
         }
         if (cmd == 3) action(Disconnect);
-        if (cmd == 4) DestroyWindow(hwnd);
+        if (cmd == 4) {
+            client.send(service::FromApp::Exit);
+            DestroyWindow(hwnd);
+        }
     }
 
     void theme() {
@@ -365,11 +440,11 @@ struct App final : Events {
     }
     void editState() {
         for (auto h : edits)
-            SendMessageW(h, EM_SETREADONLY, serverEnabled(), 0);
+            SendMessageW(h, EM_SETREADONLY, !editable(), 0);
     }
     void activateLayout() {
         selected = selectDisplays(active, prefs.selected);
-        if (running()) {
+        if (server.running()) {
             capture.configure(locked ? Layout{} : selected, prefs.acceleration, prefs.fps, passwordVisible);
             input.clear();
         }
@@ -387,15 +462,18 @@ struct App final : Events {
         if (running()) {
             GdiFlush();
             DwmFlush();
-            activateLayout();
         }
+        client.send(service::FromApp::Hold, false);
+        if (server.running()) activateLayout();
     }
     void togglePassword() {
         if (passwordVisible) return maskPassword();
-        if (locked || (!GetWindowTextLengthW(edits[2]) && !prefs.settings.password.valid())) return;
-        if (server.stats().viewers || !SetTimer(hwnd, passwordTimer, 10000, nullptr)) return;
+        if (locked || !mayChange() || (!GetWindowTextLengthW(edits[2]) && !prefs.settings.password.valid()))
+            return;
+        if (viewers() || !SetTimer(hwnd, passwordTimer, 10000, nullptr)) return;
         passwordVisible = true;
-        if (running()) activateLayout();
+        client.send(service::FromApp::Hold, true);
+        if (server.running()) activateLayout();
         ShowWindow(edits[2], SW_HIDE);
         redraw();
     }
@@ -416,7 +494,9 @@ struct App final : Events {
 #ifdef SLATE_UI_TEST
         auto fresh = active;
 #else
-        auto fresh = displays();
+        // In a remote session, choose among the displays that the service sees.
+        const bool elsewhere = managed && !remote.view.displays.empty() && !atConsole();
+        auto fresh = elsewhere ? remote.view.displays : displays();
 #endif
         bool difference = active != fresh;
         if (!force && !difference) return;
@@ -426,14 +506,14 @@ struct App final : Events {
             if (focus >= Share) focus = 0;
         }
         firstRow = 0;
-        if (difference || !running()) activateLayout();
+        if (difference || !server.running()) activateLayout();
         if (difference)
             record(selected.valid() ? L"Display layout changed. Shared view is " + dimensions(selected.bounds)
                                     : L"Waiting for a selected display");
         else if (force)
             record(L"Display list refreshed");
     }
-    void init(bool atLogon, bool restored) {
+    void init() {
         for (int i = 0; i < 3; ++i) {
             DWORD style = WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | (i == 2 ? ES_PASSWORD : 0) |
                           (i == 1 ? ES_NUMBER : 0);
@@ -487,15 +567,39 @@ struct App final : Events {
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         AddClipboardFormatListener(hwnd);
         SetTimer(hwnd, 1, 500, nullptr);
+        checkForUpdates = !updates.init(hwnd, launch.updated) && !launch.restored;
 #ifdef SLATE_UI_TEST
-        (void)atLogon;
         show();
 #else
-        if (loaded && prefs.serverEnabled && (!atLogon || startup)) start(true);
-        if (!trayAdded) show();
+        followService();
+        if (!managed) {
+            if (loaded && prefs.serverEnabled && (!launch.atLogon || startup)) start(true);
+            checkNow();
+        }
+        if (launch.visible)
+            restoreWindow();
+        else if (!trayAdded && !signingIn())
+            show();
 #endif
         SetTimer(hwnd, 4, 60 * 60 * 1000, nullptr);
-        updates.init(hwnd, restored);
+    }
+    void restoreWindow() {
+        const UINT state = launch.place.showCmd;
+        launch.place.showCmd = SW_HIDE;
+        SetWindowPlacement(hwnd, &launch.place);
+        if (state == SW_SHOWMINIMIZED) {
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            return;
+        }
+        reveal(hwnd,
+               state == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED
+               : launch.focused          ? SW_SHOW
+                                         : SW_SHOWNOACTIVATE,
+               [&] { present(); });
+        if (launch.focused) SetForegroundWindow(hwnd);
+    }
+    void checkNow() {
+        if (std::exchange(checkForUpdates, false)) updates.hourly();
     }
 
     void shutdown() {
@@ -507,6 +611,7 @@ struct App final : Events {
         WTSUnRegisterSessionNotification(hwnd);
         RemoveClipboardFormatListener(hwnd);
         // Exiting tears down the listener without changing the saved Start/Stop choice.
+        client.close();
         server.stop();
         capture.configure({}, false, 60);
         updates.shutdown();
@@ -522,7 +627,7 @@ struct App final : Events {
         (void)resume;
         return;
 #else
-        if (running()) return;
+        if (running() || !mayChange()) return;
         auto ip = field(edits[0]), port = field(edits[1]);
         Preferences next = prefs;
         auto& s = next.settings;
@@ -553,8 +658,7 @@ struct App final : Events {
             return message(L"Select at least one display and keep the shared view under 40 megapixels.",
                            true);
         }
-        bool local = s.address == "::1" || s.address.rfind("127.", 0) == 0;
-        if (!local && !resume && (changes || !prefs.settings.password.valid())) {
+        if (!loopback(s) && !resume && (changes || !prefs.settings.password.valid())) {
             const Text warning =
                 s.encrypted ? L"Encryption protects the connection, but anyone who can reach this port can "
                               L"still try to guess the eight-character VNC password."
@@ -571,21 +675,31 @@ struct App final : Events {
         try {
             // Check authentication before opening the listener.
             response(challenge(), s.password);
-            if (s.encrypted && s.identity.key.empty() && !load(s.identity)) {
+            if (s.encrypted && s.identity.key.empty() && !(managed && keyed) && !load(s.identity)) {
                 s.identity = createIdentity();
                 if (!save(s.identity))
                     throw std::runtime_error("Windows could not protect and save the encryption key");
                 record(L"Created an encryption key for this PC");
             }
+            if (managed) {
+                next.serverEnabled = true;
+                if (!store(next, true))
+                    return message(L"The Slate VNC service did not answer. Try again.", true);
+                // The service reports how it went.
+                remote.phase = Phase::Starting;
+                remote.problem.clear();
+                starting = true;
+                return applied(next);
+            }
             try {
                 server.start(s);
             } catch (const BindError&) {
-                if (!resume || retries >= 24 || !SetTimer(hwnd, 3, 5000, nullptr)) throw;
-                if (++retries == 1) {
-                    editState();
+                // Windows can need a moment to release a port that was just in use.
+                if (!resume || retries >= 26 || !SetTimer(hwnd, 3, retries < 2 ? 1000 : 5000, nullptr)) throw;
+                if (++retries == 1) editState();
+                if (retries == 3)
                     message(L"Waiting for the saved address and port. Retrying for two minutes.");
-                    notification();
-                }
+                notification();
                 return;
             }
             cancelRetry();
@@ -597,21 +711,9 @@ struct App final : Events {
                 if (resume) show();
                 return message(L"Windows could not protect and save the profile. Server stopped.", true);
             }
-            prefs = next;
-            settingFields = true;
-            SetWindowTextW(edits[2], L"");
-            SendMessageW(edits[2], EM_EMPTYUNDOBUFFER, 0, 0);
-            settingFields = false;
-            changes = false;
-            hint.clear();
-            failed = false;
-            editState();
-            activateLayout();
-            previous = {};
-            record(L"Listening on " + endpoint() +
-                   (s.viewOnly ? L"  ·  View only" : L"  ·  Remote control enabled") +
-                   (s.encrypted ? L"  ·  Encrypted" : L""));
-            if (s.encrypted) record(L"Encryption key pin-sha256  ·  " + widen(keyPin(s.identity)));
+            applied(next);
+            for (auto& line : announcement(s))
+                record(line);
         } catch (const std::exception& e) {
             cancelRetry();
             server.stop();
@@ -622,24 +724,282 @@ struct App final : Events {
         }
 #endif
     }
-    void stop() {
+    // The password field holds only one that is not in use yet.
+    void applied(const Preferences& next) {
+        prefs = next;
+        settingFields = true;
+        SetWindowTextW(edits[2], L"");
+        SendMessageW(edits[2], EM_EMPTYUNDOBUFFER, 0, 0);
+        settingFields = false;
+        changes = false;
+        quiet();
+        editState();
+        activateLayout();
+        previous = {};
+    }
+    // Keeps settings for the next time. The service has its own copy.
+    bool store(const Preferences& next, bool starting = false) {
+        const bool saved = save(next);
+        if (!managed) return saved;
+        keyed |= !next.settings.identity.key.empty();
+        return client.configure(next, starting);
+    }
+    void silence() {
         cancelRetry();
         server.stop();
         capture.configure({}, false, 60);
         stats = {};
         rate.clear();
-        hint.clear();
-        failed = false;
+        quiet();
+    }
+    void stop() {
+        silence();
+        prefs.serverEnabled = starting = false;
+        const bool stored = store(prefs);
+        if (!managed) record(L"Server stopped"); // The service says so itself.
+        remote.phase = Phase::Stopped;
+        remote.stats = {};
         editState();
         notification();
-        record(L"Server stopped");
-        prefs.serverEnabled = false;
-        if (!save(prefs)) {
+        if (!stored) {
             message(L"Stopped, but Windows could not save this change. The server may restart next time.",
                     true);
             show();
         }
     }
+
+    // The service can come and go at any time, for instance for an update.
+    void followService() {
+        if (approval.valid()) return; // Wait for the result.
+        const auto service = setup::find();
+        if (service.presence == setup::Presence::Absent) {
+            if (managed) leaveService();
+            return;
+        }
+        if (!managed) enterService();
+        // It also stops for a moment while it updates.
+        const bool gone = ++missed > 6 && service.presence == setup::Presence::Stopped;
+        if (gone != stopped) {
+            stopped = gone;
+            if (gone) quiet(); // Say how to repair it instead.
+            notification();
+            redraw();
+        }
+        if (updates.installing() && missed > 180) updates.undone(update::cannotStartService);
+        if (!client.connect(hwnd, service.process)) return;
+        introduced = stopped = false;
+        missed = 0;
+        iconArea = {};
+        notification();
+    }
+    void enterService() {
+        maskPassword();
+        silence();
+        managed = true;
+        controller = false;
+        remote = {};
+        editState();
+        notification();
+        redraw();
+    }
+    void leaveService() {
+        const bool mine = controller, wanted = switching || atConsole();
+        client.close();
+        managed = controller = stopped = starting = false;
+        switching.reset();
+        remote = {};
+        silence();
+        // The service ran a copy of its own. Keep that one from now on.
+        if (startsAtSignIn()) startup = autoStart(true);
+        if (mine) {
+            save(prefs);
+            encryption(prefs.settings.encrypted);
+            editState(); // Leave what someone has typed in the fields.
+        } else {
+            load(prefs);
+            prefs.settings.encrypted = encryption();
+            showSettings();
+        }
+        activateLayout();
+        scan(false);
+        if (mine && wanted && prefs.serverEnabled) start(true);
+        notification();
+    }
+    void showSettings() {
+        settingFields = true;
+        SetWindowTextW(edits[0], widen(prefs.settings.address).c_str());
+        SetWindowTextW(edits[1], std::to_wstring(prefs.settings.port).c_str());
+        SetWindowTextW(edits[2], L"");
+        settingFields = false;
+        changes = false;
+        editState();
+        activateLayout();
+    }
+    void readService() {
+        while (auto received = client.next()) {
+            bool open = !received->empty();
+            if (open) {
+                try {
+                    Reader m(*received);
+                    receive(service::ToApp(m.u8()), m);
+                } catch (const std::exception&) {
+                    open = false; // It does not follow the protocol.
+                }
+                service::wipe(*received);
+            }
+            if (open) continue;
+            client.close();
+            remote = {};
+            quiet();
+            updateStats();
+            editState();
+            notification();
+            redraw();
+            return;
+        }
+    }
+    void receive(service::ToApp kind, Reader& m) {
+        using service::ToApp;
+        switch (kind) {
+        case ToApp::Profile:
+            meet(m);
+            break;
+        case ToApp::State:
+            follow(service::readState(m));
+            break;
+        case ToApp::Log: {
+            const auto time = m.u64();
+            const FILETIME stamp{DWORD(time), DWORD(time >> 32)};
+            SYSTEMTIME utc{}, local{};
+            FileTimeToSystemTime(&stamp, &utc);
+            SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local);
+            record(local, m.wide());
+            break;
+        }
+        case ToApp::Paste:
+            pasted(m.text());
+            break;
+        case ToApp::Failed:
+            updates.undone(m.u32());
+            break;
+        case ToApp::Removed:
+            leaveService();
+            message(off);
+            break;
+        }
+    }
+    static constexpr wchar_t off[] = L"Access at the sign-in screen is off. Slate VNC runs in your account.";
+    void meet(Reader& m) {
+        const bool first = !std::exchange(introduced, true);
+        // An update has arrived. Leave the screen to the new version.
+        if ((m.wide() != SLATE_VERSION || updates.installing()) && replace()) return;
+        controller = m.flag();
+        keyed = m.flag();
+        if (first) history.clear(); // The service sends its own.
+        auto theirs = prefs;
+        if (service::readPreferences(m, theirs)) {
+            theirs.settings.identity = {};
+            prefs = std::move(theirs);
+            showSettings();
+        } else if (controller) {
+            // A new service continues with the settings used so far.
+            if (!prefs.settings.password.valid())
+                client.send(service::FromApp::Encrypt, prefs.settings.encrypted);
+            else {
+                if (!keyed) load(prefs.settings.identity);
+                store(prefs);
+                prefs.settings.identity = {};
+            }
+        }
+        editState();
+        if (controller) checkNow();
+        notification();
+        redraw();
+    }
+    void follow(service::State next) {
+        const bool visible = remote.phase != next.phase || remote.view != next.view,
+                   news = !next.problem.empty() && remote.problem != next.problem,
+                   counted = remote.stats != next.stats;
+        if (next.problem.empty() && !remote.problem.empty()) hint.clear();
+        remote = std::move(next);
+        if (counted) sampled = GetTickCount64();
+        if (switching == true) { // The log of the service is complete by now.
+            switching.reset();
+            message(L"Access at the sign-in screen is on. Slate VNC runs as a Windows service.");
+        }
+        if (news) {
+            hint = widen(remote.problem);
+            failed = remote.phase == Phase::Stopped;
+            if (failed && starting) show();
+        }
+        if (remote.phase == Phase::Stopped || remote.phase == Phase::Listening) starting = false;
+        updateStats();
+        if (!visible && !news) return;
+        editState();
+        scan(false);
+        notification();
+        redraw();
+    }
+    // Starts the version that the service runs. It asks this one to close.
+    bool replace() {
+        const auto program = setup::program();
+        if (replaced || (update::readVersion(program) == update::current && !updates.installing()))
+            return false;
+        HANDLE process = update::startProcess(program, L"--replace");
+        if (process) CloseHandle(process);
+        return replaced = process != nullptr;
+    }
+    update::InstallPlan access() const override {
+        if (!managed) return update::checkInstallation();
+        return {!client.connected() ? DWORD(update::serviceUnavailable)
+                : controller        ? DWORD(ERROR_SUCCESS)
+                                    : DWORD(update::otherOwner),
+                update::InstallMode::Service};
+    }
+    DWORD install(HWND dialog, const update::Bytes& package, bool reopen) override {
+        if (!managed) return update::install(dialog, package, reopen);
+        return client.update(package) ? DWORD(ERROR_IO_PENDING) : DWORD(update::serviceUnavailable);
+    }
+
+    // Turns the service on or off, which takes an administrator's approval.
+    void allowSignIn(bool on) {
+        if (approval.valid()) return;
+        if (!on && mayChange()) {
+            switching = false;
+            client.send(service::FromApp::Remove); // It may do that itself.
+            return;
+        }
+        if (on && viewers() &&
+            MessageBoxW(hwnd,
+                        L"Windows asks for administrator approval on a screen that viewers cannot see yet. "
+                        L"Someone has to approve it at this PC or in a Remote Desktop session.\n\n"
+                        L"Viewers are disconnected when the change takes effect. Continue?",
+                        L"Access at the sign-in screen", MB_ICONINFORMATION | MB_OKCANCEL) != IDOK)
+            return;
+        switching = on;
+        approval = std::async(std::launch::async, [window = hwnd, on] {
+            PostMessageW(window, approvalEvent, setup::withApproval(window, on), on);
+        });
+        message(L"Waiting for administrator approval in Windows.");
+    }
+    void approved(DWORD error, bool on) {
+        approval.get();
+        hint.clear();
+        redraw();
+        if (error == ERROR_CANCELLED)
+            message(L"Windows approval was cancelled. Nothing has changed.");
+        else if (error) {
+            const auto problem = update::installProblem(error);
+            message(problem.title + L".", true);
+            MessageBoxW(hwnd, (problem.reason + L"\n\n" + problem.action).c_str(), problem.title.c_str(),
+                        MB_ICONWARNING);
+        }
+        if (error) switching.reset();
+        missed = 0;
+        followService();
+        if (!error && !on && !managed) message(off);
+    }
+    bool mayToggle() const { return mayChange() || (stopped && !approval.valid()); }
 
     void popup(int action) {
         HMENU menu = CreatePopupMenu();
@@ -676,14 +1036,14 @@ struct App final : Events {
         if (id != RevealPassword) maskPassword();
         if (id >= Share && id < Share + int(active.size())) {
             const auto& d = active[id - Share];
-            if (d.id.empty()) return;
+            if (d.id.empty() || !mayChange()) return;
             if (!prefs.selected.erase(d.id)) prefs.selected.insert(d.id);
             changed();
             activateLayout();
             record(d.name + (prefs.selected.count(d.id) ? L" added to the shared view"
                                                         : L" removed from the shared view"));
             if (serverEnabled()) {
-                changes = !save(prefs);
+                changes = !store(prefs);
                 if (changes)
                     message(L"Selection changed for this session only. Windows could not save it.", true);
             }
@@ -735,6 +1095,9 @@ struct App final : Events {
                 L"Start server and Stop server also set the state for the next launch.\n\n"
                 L"Turn off View only to allow remote input. Text clipboard shares new text with viewers. "
                 L"Start at sign-in opens the app in the tray when you sign in to Windows.\n\n"
+                L"Allow access at the sign-in screen runs Slate VNC as a Windows service. Viewers then also "
+                L"reach the sign-in and lock screens and administrator prompts, even before anyone signs "
+                L"in.\n\n"
                 L"Tab moves between controls. Press Space to activate, F5 to rescan, and Esc to hide.",
                 L"Slate VNC  " SLATE_VERSION, MB_ICONINFORMATION);
             break;
@@ -755,16 +1118,16 @@ struct App final : Events {
             });
             changed();
             if (serverEnabled()) {
-                changes = !save(prefs);
+                changes = !store(prefs);
                 if (changes) message(L"Could not save the selection.", true);
             }
             break;
         case Addresses:
         case Fps:
-            if (!serverEnabled()) popup(id);
+            if (editable()) popup(id);
             break;
         case Encryption:
-            if (!serverEnabled()) {
+            if (editable()) {
                 bool& on = prefs.settings.encrypted;
 #ifndef SLATE_UI_TEST
                 if (!encryption(!on)) {
@@ -773,31 +1136,33 @@ struct App final : Events {
                 }
 #endif
                 on = !on;
+                client.send(service::FromApp::Encrypt, on);
                 if (!on) changed(); // Ask again before an open connection reaches the network.
                 message(on ? L"Encryption is on. Only viewers that support TLS can connect."
                            : L"Encryption is off. Viewers connect without protection.");
             }
             break;
         case ViewOnly:
-            if (!serverEnabled()) {
+            if (editable()) {
                 prefs.settings.viewOnly = !prefs.settings.viewOnly;
                 changed();
             }
             break;
         case Clipboard:
-            if (!serverEnabled()) {
+            if (editable()) {
                 prefs.settings.clipboard = !prefs.settings.clipboard;
                 changed();
             }
             break;
         case GPU:
-            if (!serverEnabled()) {
+            if (editable()) {
                 prefs.acceleration = !prefs.acceleration;
                 changed();
             }
             break;
         case Startup:
 #ifndef SLATE_UI_TEST
+            if (managed) break; // The service does it for everyone.
             if (!autoStart(!startup))
                 message(L"Could not update the Windows sign-in setting.", true);
             else {
@@ -806,6 +1171,11 @@ struct App final : Events {
                             ? L"Slate VNC will start in the tray at sign-in and remember the server state."
                             : L"Start at sign-in disabled.");
             }
+#endif
+            break;
+        case SignIn:
+#ifndef SLATE_UI_TEST
+            allowSignIn(!managed);
 #endif
             break;
         case CopyLog: {
@@ -817,17 +1187,22 @@ struct App final : Events {
         }
         case ClearLog:
             history.clear();
+            client.send(service::FromApp::ClearLog);
             logOffset = 0;
             redraw();
             break;
         case Disconnect:
             server.disconnect();
+            client.send(service::FromApp::Disconnect);
             break;
         case Toggle:
+            if (!mayToggle()) break;
             if (serverEnabled())
                 stop();
-            else
+            else if (mayChange())
                 start();
+            else
+                allowSignIn(true); // Repairs a service that does not run.
             break;
         }
     }
@@ -963,12 +1338,13 @@ struct App final : Events {
         g.label({tag, 12, 56, 20}, SLATE_VERSION, Tag, t.muted, DT_CENTER);
         button(AppUpdates, {w - 372 - updateWidth, 6, updateWidth, 32}, updates.checking() ? Stop : Download,
                updates.label());
-        button(Identify, {w - 372, 6, 104, 32}, Monitor, L"Identify", false, false, !active.empty());
+        button(Identify, {w - 372, 6, 104, 32}, Monitor, L"Identify", false, false,
+               !active.empty() && (!managed || atConsole()));
         g.dot(rhs - g.width(s, Small) - 12, 22,
-              stats.viewers                 ? t.red
-              : !running()                  ? t.muted
-              : selected.valid() && !locked ? t.green
-                                            : t.amber);
+              stats.viewers ? t.red
+              : !running()  ? t.muted
+              : sharing()   ? t.green
+                            : t.amber);
         g.label({rhs - 130, 0, 130, 44}, s, Small, t.subtle, DT_RIGHT);
         button(RefreshButton, {w - 252, 6, 32, 32}, Refresh);
         button(HelpButton, {w - 218, 6, 32, 32}, Help);
@@ -1018,7 +1394,7 @@ struct App final : Events {
                                  : L"Private",
                     Medium, t.text);
             button(Share + idx, {w - 143, y + 19, 106, 30}, shared ? Hide : Monitor,
-                   shared ? L"Hide" : L"Share", true, false, !d.id.empty());
+                   shared ? L"Hide" : L"Share", true, false, !d.id.empty() && mayChange());
         }
         g.line(21, bottom, w - 42, t.line);
         g.icon(LayoutIcon, 37, bottom + 14, 18, t.subtle);
@@ -1034,7 +1410,8 @@ struct App final : Events {
             Text offline = num(unavailable) + L" remembered offline";
             right = w - 228 - g.width(offline, Small);
             g.label({right, bottom, w - 228 - right, 46}, offline, Small, t.amber);
-            button(Forget, {w - 211, bottom + 8, 174, 30}, Trash, L"Forget unavailable", true);
+            button(Forget, {w - 211, bottom + 8, 174, 30}, Trash, L"Forget unavailable", true, false,
+                   mayChange());
         } else if (count) {
             auto legend = [&](int n, const Text& status, Color color) {
                 Text text = num(n);
@@ -1060,6 +1437,7 @@ struct App final : Events {
                 passwordVisible          ? L"Password hides after 10 seconds"
                 : onEye && stats.viewers ? L"Disconnect viewers to reveal"
                 : onEye                  ? L"Show password"
+                : !mayChange()           ? L"Read only"
                 : serverEnabled()        ? L"Stop the server to edit"
                                          : L"VNC authentication",
                 Small, t.muted, DT_RIGHT);
@@ -1068,14 +1446,15 @@ struct App final : Events {
             Rect r = fieldArea(index);
             g.label({r.x, y + 44, r.w, 20}, title, Small, t.subtle);
             g.box(r, 7, t.base, GetFocus() == e ? t.focus : t.edge);
-            if (!serverEnabled()) hit(r, Address + index);
+            if (editable()) hit(r, Address + index);
             if (index == 0)
-                button(Addresses, {r.right() - 32, r.y + 2, 29, 29}, Chevron, L"", false, false,
-                       !serverEnabled());
+                button(Addresses, {r.right() - 32, r.y + 2, 29, 29}, Chevron, L"", false, false, editable());
             if (index == 2) {
                 if (passwordVisible) drawPassword(g, r);
                 button(RevealPassword, {r.right() - 32, r.y + 2, 29, 29}, passwordVisible ? Hide : Eye, L"",
-                       false, false, !locked && (prefs.settings.password.valid() || GetWindowTextLengthW(e)));
+                       false, false,
+                       !locked && mayChange() &&
+                           (prefs.settings.password.valid() || GetWindowTextLengthW(e)));
             }
         };
         edit(0, L"Bind address");
@@ -1085,25 +1464,30 @@ struct App final : Events {
                                                  : L"Password  ·  saved");
         const bool encrypted = prefs.settings.encrypted;
         int lock = 37 + 24 + g.width(L"Encryption", Small) + 20;
-        check(Encryption, 37, y + 120, lock - 37 - 10, L"Encryption", encrypted, !serverEnabled());
+        check(Encryption, 37, y + 120, lock - 37 - 10, L"Encryption", encrypted, editable());
         g.icon(Lock, lock, y + 124, 15, encrypted ? t.green : t.muted);
         g.label({lock + 21, y + 116, mid - 28 - lock - 21, 31},
                 encrypted ? L"Viewers need TLS support, as in TigerVNC."
                           : L"Off. Use a private network or secure tunnel.",
                 Small, t.subtle);
         int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
-        g.label({rx, y + 9, 166, 28}, L"Session", Strong, t.text);
-        button(Fps, {w - 149, y + 9, 112, 28}, Speed, num(prefs.fps) + L" fps", true, false,
-               !serverEnabled());
-        check(ViewOnly, rx, y + 53, dx - rx - 4, L"View only", prefs.settings.viewOnly, !serverEnabled());
-        check(Clipboard, dx, y + 53, w - dx - 29, L"Text clipboard", prefs.settings.clipboard,
-              !serverEnabled());
-        check(GPU, rx, y + 88, dx - rx - 4, L"GPU capture", prefs.acceleration, !serverEnabled());
-        check(Startup, dx, y + 88, w - dx - 29, L"Start at sign-in", startup, true);
-        g.label({rx, y + 116, w - rx - 37, 31},
-                prefs.settings.viewOnly ? L"Viewers can’t send keyboard or mouse input."
-                                        : L"Viewers can control the Windows desktop.",
-                Small, prefs.settings.viewOnly ? t.muted : t.amber);
+        g.label({rx, y + 9, 70, 28}, L"Session", Strong, t.text);
+        g.label({rx + 70, y + 9, w - 161 - rx - 70, 28},
+                prefs.settings.viewOnly ? L"Viewers can only watch" : L"Viewers can control this PC", Small,
+                prefs.settings.viewOnly ? t.muted : t.amber, DT_RIGHT);
+        button(Fps, {w - 149, y + 9, 112, 28}, Speed, num(prefs.fps) + L" fps", true, false, editable());
+        check(ViewOnly, rx, y + 50, dx - rx - 4, L"View only", prefs.settings.viewOnly, editable());
+        check(Clipboard, dx, y + 50, w - dx - 29, L"Text clipboard", prefs.settings.clipboard, editable());
+        check(GPU, rx, y + 85, dx - rx - 4, L"GPU capture", prefs.acceleration, editable());
+        check(Startup, dx, y + 85, w - dx - 29, L"Start at sign-in", startup || managed, !managed);
+        const Text signIn = L"Allow access at the sign-in screen";
+        const int signInWidth = 24 + g.width(signIn, Small) + 8;
+        check(SignIn, rx, y + 120, signInWidth, signIn, managed, !approval.valid());
+        g.label({rx + signInWidth, y + 120, w - 37 - rx - signInWidth, 24},
+                approval.valid() ? L"Waiting for approval"
+                : managed        ? L"Windows service"
+                                 : L"",
+                Small, approval.valid() ? t.amber : t.muted, DT_RIGHT);
 
         y += 168;
         int logHeight = h - 80 - y;
@@ -1116,6 +1500,7 @@ struct App final : Events {
         Text backend = L"Idle";
         if (running()) {
             int n = capture.accelerated;
+            if (managed) n = remote.view.accelerated;
             backend = n < 0                                ? L"On demand"
                       : n == 0                             ? L"GDI"
                       : n == int(selected.displays.size()) ? L"DXGI"
@@ -1140,15 +1525,22 @@ struct App final : Events {
         g.line(0, h - 62, w, t.line);
         Text note = hint;
         if (note.empty()) {
-            if (retries)
+            if (managed && !client.connected())
+                note = stopped ? L"The Slate VNC service is not running. Click Start server to repair it."
+                               : L"Connecting to the Slate VNC service";
+            else if (phase() == Phase::Starting)
+                note = L"Starting the server";
+            else if (phase() == Phase::Waiting)
                 note = L"Waiting for the saved address and port.";
             else if (running())
-                note = locked ? L"Session locked"
-                       : !selected.valid()
+                note = locked && !managed ? L"Session locked"
+                       : !sharing()
                            ? L"Waiting for a selected display"
                            : endpoint() +
                                  (prefs.settings.viewOnly ? L"  ·  View only" : L"  ·  Remote control") +
                                  (prefs.settings.encrypted ? L"  ·  Encrypted" : L"");
+            else if (!mayChange())
+                note = L"Another account on this PC manages these settings.";
             else if (!prefs.settings.password.valid() && !GetWindowTextLengthW(edits[2]))
                 note = L"Set a VNC password to start sharing.";
             else
@@ -1161,7 +1553,7 @@ struct App final : Events {
             button(Disconnect, {w - 321, h - 48, 151, 34}, Unplug, L"Disconnect all", true, false,
                    stats.viewers > 0);
         button(Toggle, {w - 158, h - 48, 138, 34}, serverEnabled() ? Stop : Start,
-               serverEnabled() ? L"Stop server" : L"Start server", true, true);
+               serverEnabled() ? L"Stop server" : L"Start server", true, mayToggle(), mayToggle());
     }
     // Reads the window size and returns whether anything can be drawn.
     bool measure(RECT& client) {
@@ -1357,7 +1749,7 @@ struct App final : Events {
         case WM_DEVICECHANGE:
             if (initialized) {
                 maskPassword();
-                if (running()) {
+                if (server.running()) {
                     capture.pause();
                     input.clear();
                 }
@@ -1381,7 +1773,7 @@ struct App final : Events {
                 tick();
                 updates.poll();
             }
-            if (wp == 4 && initialized) updates.hourly();
+            if (wp == 4 && initialized && mayChange()) updates.hourly();
             if (wp == 3 && retries) {
                 KillTimer(hwnd, 3);
                 start(true);
@@ -1394,8 +1786,22 @@ struct App final : Events {
             }
             return 0;
         case WM_CLIPBOARDUPDATE:
-            if (running() && !locked && prefs.settings.clipboard && server.stats().viewers)
-                if (auto clip = clipboardText(hwnd)) server.copy(std::move(*clip));
+            if (running() && !locked && prefs.settings.clipboard && viewers())
+                if (auto clip = clipboardText(hwnd)) {
+                    if (managed)
+                        client.copy(*clip);
+                    else
+                        server.copy(std::move(*clip));
+                }
+            return 0;
+        case serviceEvent:
+            if (initialized) readService();
+            return 0;
+        case approvalEvent:
+            if (initialized) approved(DWORD(wp), lp != 0);
+            return 0;
+        case leaveEvent:
+            updates.leave();
             return 0;
         case pendingEvent:
             drain();
@@ -1409,7 +1815,10 @@ struct App final : Events {
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) trayMenu();
             return 0;
         case WM_ENDSESSION:
-            if (wp) DestroyWindow(hwnd);
+            if (wp) {
+                client.send(service::FromApp::Leave);
+                DestroyWindow(hwnd);
+            }
             return 0;
         case WM_CLOSE:
             hideToTray();
@@ -1430,7 +1839,7 @@ struct App final : Events {
         }
         return app ? app->handle(msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
     }
-    int run(HINSTANCE mod, bool atLogon, bool restored) {
+    int run(HINSTANCE mod) {
         WNDCLASSW cls{};
         cls.lpfnWndProc = window;
         cls.hInstance = mod;
@@ -1447,7 +1856,7 @@ struct App final : Events {
         if (!CreateWindowExW(0, windowClass, L"Slate VNC", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h,
                              nullptr, nullptr, mod, this))
             return 1;
-        init(atLogon, restored);
+        init();
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == WM_KEYDOWN) {
@@ -1471,7 +1880,7 @@ struct App final : Events {
                     if (!(msg.lParam & (1L << 30))) {
                         if (GetFocus() == hwnd && focus)
                             action(focus);
-                        else if (!serverEnabled() && msg.wParam == VK_RETURN)
+                        else if (editable() && msg.wParam == VK_RETURN)
                             start();
                     }
                     continue;
@@ -1483,21 +1892,63 @@ struct App final : Events {
         return int(msg.wParam);
     }
 };
+// The service and the app belong together. Another copy of the app leaves the
+// stage to the installed one, after updating it if that is older.
+bool deferToService(const Text& line) {
+    const auto program = setup::program();
+    if (setup::find().presence == setup::Presence::Absent || program.empty() ||
+        update::same(update::module(), program) || line.rfind(L"--update-", 0) == 0)
+        return false;
+    const auto installed = update::readVersion(program);
+    if (installed && *installed < update::current && line.empty() &&
+        MessageBoxW(nullptr,
+                    (L"Slate VNC " + installed->text() +
+                     L" is installed on this PC as a Windows service. "
+                     L"Update it to " SLATE_VERSION L"?")
+                        .c_str(),
+                    L"Slate VNC", MB_ICONQUESTION | MB_YESNO) == IDYES)
+        if (const auto error = setup::withApproval(nullptr, true); error && error != ERROR_CANCELLED) {
+            const auto problem = update::installProblem(error);
+            MessageBoxW(nullptr, (problem.reason + L"\n\n" + problem.action).c_str(), problem.title.c_str(),
+                        MB_ICONWARNING);
+        }
+    HANDLE process = update::startProcess(program, line);
+    if (!process) return false;
+    CloseHandle(process);
+    return true;
+}
+// Closes the version that this one replaces, and looks where its window is.
+bool takeOver(HWND window, Launch& launch) {
+    DWORD id{};
+    GetWindowThreadProcessId(window, &id);
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, id);
+    launch.place.length = sizeof(launch.place);
+    launch.visible = IsWindowVisible(window) && GetWindowPlacement(window, &launch.place);
+    launch.focused = GetForegroundWindow() == window || GetWindow(GetForegroundWindow(), GW_OWNER) == window;
+    PostMessageW(window, leaveEvent, 0, 0);
+    const bool closed = process && WaitForSingleObject(process, 15000) == WAIT_OBJECT_0;
+    if (process) CloseHandle(process);
+    return closed;
+}
 } // namespace
 } // namespace slate
 int WINAPI wWinMain(HINSTANCE mod, HINSTANCE, LPWSTR cmd, int) {
     using namespace slate;
+    Launch launch{!wcscmp(cmd, L"--startup"), !wcscmp(cmd, L"--update-restored"), !wcscmp(cmd, L"--replace")};
 #ifndef SLATE_UI_TEST
     DWORD code = 0;
     try {
-        if (update::command(cmd, code)) return int(code);
+        if (update::command(cmd, code) || service::command(cmd, code)) return int(code);
     } catch (const std::exception&) {
         return ERROR_INVALID_DATA;
     }
+    if (deferToService(cmd)) return 0;
 #endif
     HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\SlateVNC.UI");
-    if (instance && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND h = FindWindowW(windowClass, nullptr)) {
+    const bool another = instance && GetLastError() == ERROR_ALREADY_EXISTS;
+    HWND window = another ? FindWindowW(windowClass, nullptr) : nullptr;
+    if (another && !(launch.updated && window && takeOver(window, launch))) {
+        if (HWND h = launch.atLogon || launch.updated ? nullptr : window) {
             // Open it like a click on its tray icon.
             DWORD process = 0;
             GetWindowThreadProcessId(h, &process);
@@ -1515,8 +1966,8 @@ int WINAPI wWinMain(HINSTANCE mod, HINSTANCE, LPWSTR cmd, int) {
     if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return 1;
     int result = 1;
     try {
-        App app;
-        result = app.run(mod, !wcscmp(cmd, L"--startup"), !wcscmp(cmd, L"--update-restored"));
+        App app(launch);
+        result = app.run(mod);
     } catch (const std::exception& e) {
         MessageBoxA(nullptr, e.what(), "Slate VNC", MB_ICONERROR);
     }

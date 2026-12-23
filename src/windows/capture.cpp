@@ -242,9 +242,14 @@ struct Output {
     }
 };
 
+// Windows shows each thread only the desktop it is attached to.
+std::unique_ptr<InputDesktop> attach(bool follow) {
+    return follow ? std::make_unique<InputDesktop>() : nullptr;
+}
+
 // Read two GDI displays at a time during startup. Each has its own DC
 // and bitmap. Flush before handing them over and join before composition.
-void startupRead(std::vector<Output>& outputs) {
+void startupRead(std::vector<Output>& outputs, bool follow) {
     auto read = [&](size_t i, size_t step) {
         for (; i < outputs.size(); i += step)
             if (outputs[i].gdi) outputs[i].gdi->prepare();
@@ -252,7 +257,10 @@ void startupRead(std::vector<Output>& outputs) {
     std::jthread helper;
     if (outputs.size() > 1 && GdiFlush()) {
         try {
-            helper = std::jthread(read, 1, 2);
+            helper = std::jthread([&] {
+                const auto desktop = attach(follow);
+                read(1, 2);
+            });
         } catch (const std::system_error&) {
             // A single thread can still capture all displays.
         }
@@ -314,16 +322,6 @@ struct Pointer {
         return {};
     }
 };
-bool interactive() {
-    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (!desktop) return false;
-    wchar_t name[64]{};
-    DWORD needed = 0;
-    bool ok = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) &&
-              !_wcsicmp(name, L"Default");
-    CloseDesktop(desktop);
-    return ok;
-}
 } // namespace
 Capture::~Capture() {
     worker.request_stop();
@@ -343,7 +341,7 @@ void Capture::pause() {
 }
 void Capture::configure(const Layout& l, bool hardware, int fps, bool hold) {
     worker.request_stop();
-    server.layout(l, ++epoch);
+    server.layout(l, ++epoch, follow);
     if (worker.joinable()) worker.join();
     accelerated = -1;
     // Keep the listener and negotiated geometry available during a local
@@ -363,6 +361,9 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
     Selection ids;
     for (auto& d : l.displays)
         ids.insert(d.id);
+    const auto desktop = attach(follow);
+    // Without the service, only the desktop of an unlocked session is visible.
+    auto interactive = [&] { return desktop ? desktop->current() : personal(inputDesktop()); };
     auto current = [&] {
         return !stop.stop_requested() && interactive() &&
                l.sameSources(selectDisplays(displays(DisplayQuery::Capture), ids));
@@ -375,20 +376,20 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         for (auto& d : l.displays) {
             outputs.push_back({d, {}, {}});
             int pixels = d.bounds.w * d.bounds.h;
-            if (pixels <= budget && !stop.stop_requested() && !server.stats().viewers) {
+            if (pixels <= budget && !stop.stop_requested() && !server.viewers()) {
                 outputs.back().prime(l);
                 budget -= pixels;
             }
         }
         if (stop.stop_requested()) return;
-        Composer canvas(l, id, server.stats().viewers ? 0 : budget * sizeof(Pixel));
+        Composer canvas(l, id, server.viewers() ? 0 : budget * sizeof(Pixel));
         {
             std::unique_lock lock(idle);
-            if (!arrival.wait(lock, stop, [&] { return server.stats().viewers > 0; })) return;
+            if (!arrival.wait(lock, stop, [&] { return server.viewers() > 0; })) return;
         }
         if (!current()) {
             if (stop.stop_requested()) return;
-            server.disconnect();
+            if (!follow) server.disconnect();
             std::this_thread::sleep_for(50ms);
             continue;
         }
@@ -402,7 +403,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         using Sources = std::vector<std::unique_ptr<Duplication>>;
         std::future<Sources> starting;
         bool failed = false, first = true, validate = true, ready = true, paused = false;
-        while (!stop.stop_requested() && server.stats().viewers) {
+        while (!stop.stop_requested() && server.viewers()) {
             if (!interactive()) {
                 failed = true;
                 break;
@@ -436,7 +437,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 validate = true;
             }
             bool startup = first || starting.valid();
-            if (startup) startupRead(outputs);
+            if (startup) startupRead(outputs, follow);
             // Issue all GPU copies before the first blocking staging map.
             for (auto& output : outputs)
                 if (output.gpu) output.gpu->prepare(acquireWait);
@@ -502,10 +503,11 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             // joins before this session's layout can go out of scope.
             if (first && hardware) {
                 starting = std::async([this, &l, stop] {
+                    const auto desktop = attach(follow);
                     Sources sources(l.displays.size());
                     Adapters adapters;
                     for (size_t i = 0; i < sources.size(); ++i) {
-                        if (stop.stop_requested() || !server.stats().viewers) break;
+                        if (stop.stop_requested() || !server.viewers()) break;
                         auto src = std::make_unique<Duplication>(l.displays[i], l);
                         if (src->open(adapters)) sources[i] = std::move(src);
                     }
@@ -527,7 +529,9 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             acquireWait = idleGpu && outputs.size() == 1 ? UINT(Cadence::idleInterval.count()) : 0;
             if (!acquireWait) timer.waitUntil(cadence.next(Clock::now(), idleGpu));
         }
-        if (failed && !stop.stop_requested()) {
+        if (failed && follow)
+            std::this_thread::sleep_for(100ms); // Keep the viewers for the next desktop.
+        else if (failed && !stop.stop_requested()) {
             events.log("Desktop unavailable or locked. Viewers disconnected.");
             server.disconnect();
         }

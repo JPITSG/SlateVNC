@@ -15,6 +15,7 @@ inline Text widen(const std::string& s) {
 }
 bool load(Preferences&);
 bool save(const Preferences&);
+bool saved(); // Whether there is something to load, readable or not.
 // The key that viewers recognize this PC by. Loading fails if none is usable.
 bool load(Identity&);
 bool save(const Identity&);
@@ -23,6 +24,7 @@ bool encryption();
 bool encryption(bool);
 bool autoStart();
 bool autoStart(bool);
+bool startsAtSignIn(); // This copy or another one.
 bool darkTheme();
 void setDark(bool);
 std::vector<std::string> addresses();
@@ -32,6 +34,25 @@ bool setText(HWND, const Text&);
 // Where a notification icon is visible on the taskbar, or empty.
 Rect trayIconArea(HWND owner, UINT id);
 std::optional<std::string> clipboardText(HWND);
+// The desktop that receives keyboard and mouse input. It is a person's own, or
+// a secure one that Windows shows for signing in and administrator prompts.
+Text inputDesktop(); // Its name, or empty if this process may not see it.
+inline bool personal(const Text& desktop) {
+    return !_wcsicmp(desktop.c_str(), L"Default");
+}
+// Attaches the calling thread to it. That thread must not have any windows.
+class InputDesktop {
+    HDESK previous = GetThreadDesktop(GetCurrentThreadId()), opened;
+    Text name;
+
+  public:
+    InputDesktop();
+    ~InputDesktop();
+    InputDesktop(const InputDesktop&) = delete;
+    InputDesktop& operator=(const InputDesktop&) = delete;
+    bool current() const { return !name.empty() && name == inputDesktop(); }
+    bool secure() const { return !personal(name); }
+};
 class Input {
     std::mutex guard;
     struct State {
@@ -42,13 +63,17 @@ class Input {
 
   public:
     bool pointer(ClientId, Byte, int, int, const Display&);
-    void key(ClientId, bool, std::uint32_t);
+    // Where Windows asks for a password, characters without a key may get lost.
+    void key(ClientId, bool, std::uint32_t, bool secure = false);
+    // Whether this key completes Ctrl+Alt+Del, which only Windows can generate.
+    bool attention(ClientId, std::uint32_t);
     void release(ClientId);
     void clear();
 };
 class Capture {
-    Server& server;
+    Screen& server;
     Events& events;
+    const bool follow; // Continue on whichever desktop receives input.
     std::uint64_t epoch{};
     std::mutex idle;
     std::condition_variable_any arrival;
@@ -58,7 +83,8 @@ class Capture {
 
   public:
     std::atomic<int> accelerated{-1};
-    Capture(Server& server, Events& events) : server(server), events(events) {}
+    Capture(Screen& server, Events& events, bool follow = false)
+        : server(server), events(events), follow(follow) {}
     ~Capture();
     void wake();
     void pause();

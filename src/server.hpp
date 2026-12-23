@@ -24,6 +24,7 @@ using ClientId = std::uint64_t;
 struct Events {
     virtual ~Events() = default;
     virtual void connected() {}
+    virtual void disconnected() {}
     virtual void wanted() {} // A viewer needs a fresh image while capture is paused.
     virtual void log(std::string) {}
     virtual void key(ClientId, bool, std::uint32_t) {}
@@ -34,27 +35,44 @@ struct Events {
 struct Stats {
     unsigned viewers{};
     std::uint64_t bytes{}, updates{};
+    bool operator==(const Stats&) const = default;
 };
-class Server {
+// Where capture sends its images: a server in this process, or a link to one.
+class Screen {
+  public:
+    virtual ~Screen() = default;
+    virtual bool running() const = 0;
+    virtual unsigned viewers() const = 0;
+    virtual void disconnect() = 0;
+    // The owner assigns a new epoch on every topology/configuration change.
+    virtual void layout(Layout, std::uint64_t epoch, bool transient = false) = 0;
+    virtual void publish(std::shared_ptr<const Frame>) = 0;
+    // Capture may pause once no viewer has waited for an update for this long.
+    // Later requests are held until resume() confirms the image is current.
+    virtual bool pause(std::chrono::milliseconds quiet) = 0;
+    virtual bool waiting() const = 0; // A viewer needs an image, or none are connected.
+    virtual void resume() = 0;
+};
+class Server final : public Screen {
     struct Impl;
     std::unique_ptr<Impl> impl;
 
   public:
-    explicit Server(Events&);
-    ~Server();
+    // A patient server lets viewers wait for a desktop once they have entered
+    // the password. Its owner decides when to give up. Others refuse them.
+    explicit Server(Events&, bool patient = false);
+    ~Server() override;
     void start(const Settings&);
     void stop();
-    void disconnect();
-    bool running() const;
     Stats stats() const;
-    // The owner assigns a new epoch on every topology/configuration change.
-    void layout(Layout, std::uint64_t epoch, bool transient = false);
-    void publish(std::shared_ptr<const Frame>);
-    // Capture may pause once no viewer has waited for an update for this long.
-    // Later requests are held until resume() confirms the image is current.
-    bool pause(std::chrono::milliseconds quiet);
-    bool waiting() const; // A viewer needs an image, or none are connected.
-    void resume();
     void copy(std::string latin1);
+    bool running() const override;
+    unsigned viewers() const override;
+    void disconnect() override;
+    void layout(Layout, std::uint64_t epoch, bool transient = false) override;
+    void publish(std::shared_ptr<const Frame>) override;
+    bool pause(std::chrono::milliseconds quiet) override;
+    bool waiting() const override;
+    void resume() override;
 };
 } // namespace slate

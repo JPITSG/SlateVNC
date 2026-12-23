@@ -4,8 +4,19 @@
 #include <future>
 
 namespace slate::update {
+// The app around the dialog. It replaces its own file, or its service does that.
+class Host {
+  public:
+    virtual unsigned viewers() const = 0;
+    virtual InstallPlan access() const = 0;
+    // ERROR_IO_PENDING means that the new version will ask this one to close.
+    virtual DWORD install(HWND dialog, const Bytes& package, bool reopen) = 0;
+
+  protected:
+    ~Host() = default;
+};
 class Dialog {
-    Server& server;
+    Host& host;
     const bool& locked;
     const bool& night;
     HWND owner{}, window{};
@@ -35,12 +46,16 @@ class Dialog {
     static INT_PTR CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
 
   public:
-    Dialog(Server& s, const bool& isLocked, const bool& isDark)
-        : server(s), locked(isLocked), night(isDark) {}
-    void init(HWND parent, bool restored);
+    Dialog(Host& app, const bool& isLocked, const bool& isDark)
+        : host(app), locked(isLocked), night(isDark) {}
+    // Returns whether this version has just replaced another one.
+    bool init(HWND parent, bool updated);
     void shutdown();
     void poll();
     void hourly();
+    bool installing() const { return applying; }
+    void undone(DWORD error);
+    void leave(); // Closes the app, starting with this dialog.
     bool checking() const { return worker.valid(); }
     const Text& label() const { return caption; }
     HWND handle() const { return window; }

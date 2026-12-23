@@ -1,0 +1,375 @@
+"""Installs the Slate VNC service and uses it the way the app and viewers do.
+
+This changes Windows services, Program Files and the firewall and locks the
+screen, so it needs an administrator and a PC that nobody else relies on. Pass
+SlateVNC.exe and slate_service_client.exe, then optionally the ticket of a
+signed release and its program. Add "emulated" to leave out what Wine cannot show.
+"""
+import collections
+import contextlib
+import os
+import queue
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from struct import pack, unpack
+
+EMULATED = "emulated" in sys.argv
+if EMULATED:
+    sys.argv.remove("emulated")
+from wire import authenticate, dial, enc, number, read
+
+SYSTEM, NETWORK = "S-1-5-18", "S-1-5-19"
+STOPPED, STARTING, LISTENING = 0, 1, 3
+recent = collections.deque(maxlen=25)
+
+
+def tell(line):
+    recent.append(line)
+    print(line, flush=True)
+
+
+def wine_kill(option):
+    """Ends one process of the service in this Wine prefix. Others may run on the same PC."""
+    ours = [v for v in Path("/proc/self/environ").read_bytes().split(b"\0") if v.startswith(b"WINEPREFIX=")]
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):
+            line = (process / "cmdline").read_bytes().replace(b"\0", b" ")
+            if f"SlateVNC.exe {option} ".encode() not in line:
+                continue
+            if set(ours) <= set((process / "environ").read_bytes().split(b"\0")):
+                os.kill(int(process.name), signal.SIGKILL)
+
+
+class Client:
+    """Stands in for the app. Takes one command and prints one report per line."""
+
+    def __init__(self, path):
+        self.process = subprocess.Popen([path], stdin=-1, stdout=-1, text=True, errors="replace")
+        self.lines = queue.Queue()
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        for line in self.process.stdout:
+            tell("    " + line.rstrip())
+            self.lines.put(line.rstrip())
+
+    def tell(self, line):
+        tell("  > " + line)
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+
+    def expect(self, pattern, timeout=20):
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.01, end - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError(f"no report of {pattern!r}") from None
+            if found := re.match(pattern, line):
+                return found
+
+    def ask(self, line, pattern):
+        self.tell(line)
+        return self.expect(pattern)
+
+    def phase(self, phase, more=""):
+        return self.expect(rf"state phase={phase} {more}")
+
+    def connect(self, timeout=30):
+        end = time.monotonic() + timeout
+        while self.ask("connect", "(connected|refused .*)$")[1] != "connected":
+            assert time.monotonic() < end, "the service does not answer"
+            time.sleep(0.25)
+        profile = self.expect(r"profile (\S+) control=(\d) key=(\d) complete=(\d) enabled=(\d)")
+        self.enabled = profile[5]
+        return profile
+
+    def processes(self):
+        self.tell("processes")
+        found = []
+        while line := self.expect(r"process (\d+) session=(\d+) account=(\S*) integrity=(\d+)|processes done"):
+            if not line[1]:
+                return found
+            found.append((int(line[1]), int(line[2]), line[3], int(line[4])))
+
+
+class Viewer:
+    def __init__(self, port, start=True):
+        self.sock = dial(port, timeout=20)
+        self.text = []
+        try:
+            authenticate(self.sock)
+            self.sock.sendall(b"\1")
+            if start:
+                self.start()
+        except (AssertionError, OSError):
+            self.close()
+            raise
+
+    def start(self):
+        """Learns about the desktop, which the server describes once it can show one."""
+        self.width, self.height = unpack(">HH", read(self.sock, 4))
+        read(self.sock, 16)
+        assert read(self.sock, number(self.sock)) == b"Slate VNC"
+        self.sock.sendall(enc(0))
+
+    def waits(self, seconds):
+        """Whether the server neither sends anything nor hangs up for so long."""
+        return not select.select([self.sock], [], [], seconds)[0]
+
+    def update(self, incremental=False):
+        """The next update, as rectangles of pixels."""
+        self.sock.sendall(pack(">BBHHHH", 3, incremental, 0, 0, self.width, self.height))
+        parts = []
+        while (kind := read(self.sock, 1)[0]) != 0:
+            assert kind == 3
+            read(self.sock, 3)
+            self.text.append(read(self.sock, number(self.sock)))
+        read(self.sock, 1)
+        for _ in range(unpack(">H", read(self.sock, 2))[0]):
+            x, y, w, h, encoding = unpack(">HHHHi", read(self.sock, 12))
+            assert encoding == 0
+            parts.append((x, y, w, h, read(self.sock, w * h * 4)))
+        return parts
+
+    def picture(self):
+        """A sample of the pixels on the whole screen."""
+        spots = {}
+        for x, y, w, h, pixels in self.update():
+            for row in range(-y % 7, h, 7):
+                for column in range(-x % 13, w, 13):
+                    at = 4 * (row * w + column)
+                    spots[x + column, y + row] = pixels[at:at + 3]
+        return spots
+
+    def move(self, x, y, buttons=0):
+        self.sock.sendall(pack(">BBHH", 5, buttons, x, y))
+
+    def press(self, *keys):
+        for down in (1, 0):
+            for key in keys if down else reversed(keys):
+                self.sock.sendall(pack(">BBxxI", 4, down, key))
+
+    def paste(self, text):
+        self.sock.sendall(pack(">BxxxI", 6, len(text)) + text)
+
+    def close(self):
+        # Reset the connection, so its port is free again at once.
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, pack("@ii", 1, 0))
+        self.sock.close()
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def difference(before, after):
+    """The share of the screen that changed."""
+    return sum(after[spot] != color for spot, color in before.items()) / len(before)
+
+
+def settle(check, timeout=15):
+    """Repeats a check until it returns something."""
+    end = time.monotonic() + timeout
+    while not (result := check()):
+        assert time.monotonic() < end, "nothing happened in time"
+        time.sleep(0.1)
+    return result
+
+
+@contextlib.contextmanager
+def step(title):
+    tell(f"-- {title}")
+    started = time.monotonic()
+    try:
+        yield
+    except Exception as error:
+        if "GITHUB_ACTIONS" in os.environ:
+            print(f"::error title=Service test::{title}: {error!r}%0A" + "%0A".join(recent), flush=True)
+        raise
+    tell(f"-- {title}: {time.monotonic() - started:.1f} s")
+
+
+def main():
+    app, helper, *release = sys.argv[1:]
+    client = Client(helper)
+    account = client.expect(r"account (\S+)")[1]
+    here = client.expect(r"session (\d+) of (\d+)")
+    seated = here[1] == here[2]  # Whether this test runs where the service looks.
+    port = free_port()
+
+    def configure(options, restart=True):
+        nonlocal port
+        if EMULATED and restart:  # Linux does not free a port as soon as its viewers are gone.
+            port = free_port()
+        client.ask(f"configure 127.0.0.1 {port} Test123! {options}", "configured")
+
+    def attempt():
+        try:
+            return Viewer(port)
+        except (AssertionError, OSError):
+            return None
+
+    def view():
+        # The report that a picture is available can be faster than the picture.
+        return settle(attempt)
+
+    def setup(*args):
+        return subprocess.run([app, *args], timeout=150).returncode
+
+    def roles():
+        """The service, the process that viewers reach and the one that captures."""
+        all = client.processes()
+        if EMULATED:  # Every process has the same account there.
+            return all[:3]
+        return [next((p for p in all if p[2] == who and (p[1] != 0) == remote), None)
+                for who, remote in ((SYSTEM, False), (NETWORK, False), (SYSTEM, True))]
+
+    def kill(process, option):
+        if EMULATED:  # Wine has no privilege that overrides access rules.
+            wine_kill(option)
+        else:
+            client.ask(f"kill {process[0]}", "killed")
+
+    def reaches(viewer, x, y):
+        viewer.move(x, y)
+        return client.ask("cursor", r"cursor (-?\d+) (-?\d+)").groups() == (str(x), str(y))
+
+    with step("Install"):
+        assert setup("--service-install", account) == 0
+        profile = client.connect()
+        assert profile[2] == "1", "whoever installs the service controls it"
+        assert profile[4] == "0", "a new service has no settings"
+        client.phase(STOPPED)
+
+    with step("Start and view"):
+        configure("sc")
+        client.phase(LISTENING, ".* available=1")
+        viewer = view()
+        client.phase(LISTENING, "viewers=1")
+        assert viewer.width >= 640 and viewer.height >= 480
+        viewer.update()
+
+    with step("Accounts"):
+        service, network, desktop = settle(lambda: (r := roles()) and None not in r and r)
+        if not EMULATED:
+            assert network[3] == 4096, "the process that viewers reach may change next to nothing"
+            assert desktop[1] == int(here[2]) and desktop[3] == service[3] == 16384
+
+    if seated:
+        with step("Pointer and clipboard"):
+            for spot in ((123, 45), (67, 89)):
+                settle(lambda: reaches(viewer, *spot))
+            viewer.paste(b"from the viewer")
+            client.expect("paste from the viewer")
+            client.tell("copy here")
+            settle(lambda: viewer.update() and b"here" in viewer.text)
+
+    with step("Lose the desktop process"):
+        kill(desktop, "--desktop")
+        client.phase(LISTENING, "viewers=1 available=0")
+        client.phase(LISTENING, "viewers=1 available=1")
+        viewer.update()
+        if seated:
+            settle(lambda: reaches(viewer, 210, 98))
+
+    with step("Lose the network process"):
+        if EMULATED:
+            viewer.close()
+            client.phase(LISTENING, "viewers=0")
+        kill(network, "--server")
+        client.phase(STARTING)
+        client.phase(LISTENING, ".* available=1")
+        viewer = view()
+        viewer.update()
+
+    with step("View only"):
+        configure("sv")
+        client.phase(STARTING)
+        client.phase(LISTENING, ".* available=1")
+        viewer = view()
+        viewer.update()
+        if seated:
+            before = client.ask("cursor", r"cursor (-?\d+) (-?\d+)")[0]
+            viewer.move(31, 32)
+            time.sleep(0.5)
+            assert client.ask("cursor", r"cursor (-?\d+) (-?\d+)")[0] == before
+
+    with step("Without a selected display"):
+        # Nothing is shared unless someone selects it. Viewers wait a while,
+        # because some displays disappear from Windows while they sleep.
+        configure("svo")
+        client.phase(LISTENING, ".* available=0")
+        viewer = Viewer(port, start=False)
+        assert viewer.waits(10)
+        assert not viewer.waits(8) and viewer.sock.recv(1) == b""
+        viewer = Viewer(port, start=False)
+        assert viewer.waits(1)
+        configure("sv", restart=False)
+        client.phase(LISTENING, ".* available=1")
+        viewer.start()
+        viewer.update()
+
+    with step("Stop and start"):
+        configure("c")
+        client.phase(STOPPED)
+        assert not attempt()
+        configure("sc")
+        client.phase(LISTENING, ".* available=1")
+        viewer = view()
+        viewer.update()
+
+    with step("Exit in the app"):
+        viewer.close()
+        client.phase(LISTENING, "viewers=0")
+        client.tell("exit")
+        client.phase(STOPPED)
+        client.tell("close")
+        assert client.connect()[4] == client.enabled == "1"
+        client.phase(LISTENING, ".* available=1")
+
+    if release:
+        with step("Update"):
+            package = Path("package.bin")
+            package.write_bytes(b"".join(Path(part).read_bytes() for part in release))
+            client.ask(f"update {package}", "sent")
+            client.expect("lost", timeout=60)
+            client.connect()
+            client.phase(LISTENING, ".* available=1")
+            view().update()
+
+    if seated and not EMULATED:
+        with step("Lock screen"):
+            viewer = view()
+            before = viewer.picture()
+            client.ask("lock", "locked")
+            settle(lambda: difference(before, viewer.picture()) > 0.5)
+            time.sleep(2)  # Windows fades it in.
+            locked = viewer.picture()
+            assert len(set(locked.values())) > 1, "the picture is empty"
+            # Ctrl+Alt+Del and a key both lead to the password.
+            viewer.press(0xFFE3, 0xFFE9, 0xFFFF)
+            time.sleep(2)
+            viewer.press(0xFF0D)
+            settle(lambda: difference(locked, viewer.picture()) > 0.01)
+
+    with step("Remove"):
+        client.tell("remove")
+        client.expect("removed", timeout=30)
+        settle(lambda: client.ask("connect", "(connected|refused .*)$")[1] == "refused 0")
+        assert setup("--service-remove") == 0, "there is nothing left to remove"
+    client.process.stdin.close()
+    assert client.process.wait(timeout=10) == 0
+
+
+if __name__ == "__main__":
+    main()

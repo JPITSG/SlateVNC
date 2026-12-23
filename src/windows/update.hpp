@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,6 +30,7 @@ struct Release {
 bool readRelease(Buffer ticket, Release& release);
 bool verifyImage(const Release& release, Buffer image);
 bool verifyPackage(Buffer data, Release& release);
+std::optional<Version> readVersion(const std::wstring& path); // Empty for other programs.
 bool versionMatches(const std::wstring& path, const Release& release);
 inline bool shouldDownload(Version installed, Version available, bool automatic,
                            const std::wstring& ignored) {
@@ -77,10 +79,18 @@ enum InstallError : DWORD {
     fileNotReplaceable,
     fileReadOnly,
     accessChanged,
-    wrongAdministrator
+    wrongAdministrator,
+    otherFiles,
+    cannotSecureFolder,
+    cannotCreateService,
+    cannotStartService,
+    cannotStopService,
+    viewersConnected,
+    serviceUnavailable,
+    otherOwner
 };
 Problem installProblem(DWORD status);
-enum class InstallMode { User, Administrator, PersonalAdministrator };
+enum class InstallMode { User, Administrator, PersonalAdministrator, Service };
 struct InstallPlan {
     DWORD error{};
     InstallMode mode = InstallMode::User;

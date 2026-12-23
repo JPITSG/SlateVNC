@@ -1,9 +1,11 @@
 """RFB loopback tests. The only password in use belongs to the synthetic fixture.
 
 Pass "encrypted" after the fixture to run them over TLS, along with its own tests.
+Pass "split" to put the link between processes between the desktop and the server.
 """
 import contextlib
 import io
+import select
 import socket
 import ssl
 import subprocess
@@ -21,7 +23,7 @@ from latency import ENCODINGS, Probe, connect as probe_connection, startup
 
 VERSION = b"RFB 003.008\n"
 KEY = bytes(int(f"{c:08b}"[::-1], 2) for c in b"Test123!")
-ENCRYPTED = sys.argv[2:] == ["encrypted"]
+ENCRYPTED, SPLIT = (mode in sys.argv[2:] for mode in ("encrypted", "split"))
 SECURITY = b"\x01\x13" if ENCRYPTED else b"\x01\x02"  # The only type on offer.
 
 
@@ -70,7 +72,7 @@ def fixture(*args):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    args += ("tls",) * ENCRYPTED
+    args += ("split",) * SPLIT + ("tls",) * ENCRYPTED
     proc = subprocess.Popen([sys.argv[1], str(port), *args], stdin=-1, stdout=-1, text=True)
 
     def signal(cmd, wait=True):
@@ -711,6 +713,50 @@ def test_paused_capture():
         read(sock, 90*65*4)
 
 
+def test_handover():
+    # Viewers stay connected while one desktop process replaces another. Input
+    # counts again once they have seen the new desktop.
+    click = pack(">BBHH", 5, 1, 4, 5) + pack(">BBHH", 5, 0, 4, 5)
+    marker = pack(">BxxxI", 6, 4) + b"done"
+    clicked = ["mouse 1 -46 25", "mouse 0 -46 25", "paste done"]
+
+    def lines(count):
+        return [events.readline().strip() for _ in range(count)]
+
+    def enter():
+        viewer = dial(port)
+        authenticate(viewer)
+        viewer.sendall(b"\x01")
+        return viewer
+
+    with fixture() as (port, signal, events), connect(port) as sock:
+        for _ in range(3):
+            sock.sendall(request())
+            assert header(sock) == (0, 0, 131, 75, 0)
+            read(sock, 131*75*4)
+            sock.sendall(click + marker)
+            assert lines(3) == clicked
+            signal("handover", wait=False)
+            assert lines(1) == ["gone"]
+            # New viewers wait for something to show. Those who give up make
+            # room for others, because only six may connect.
+            for _ in range(5):
+                enter().close()
+            time.sleep(0.6)
+            with contextlib.ExitStack() as stack:
+                waiting = [stack.enter_context(enter()) for _ in range(5)]
+                sock.sendall(request(1) + click + marker)
+                assert lines(1) == ["paste done"]
+                assert not select.select([sock, *waiting], [], [], 0.3)[0], "there was nothing to show"
+                signal("continue")
+                for viewer in waiting:
+                    server_init(viewer)
+                    viewer.sendall(request())
+                for viewer in [sock, *waiting]:
+                    assert header(viewer) == (0, 0, 131, 75, 0)
+                    read(viewer, 131*75*4)
+
+
 def test_held_connections():
     # A viewer that never closes its side must not hold up Disconnect or Stop.
     with contextlib.ExitStack() as held, fixture() as (port, signal, _):
@@ -782,6 +828,18 @@ class Records:
     def seal(self, data):
         self.tls.write(data)
         return self.departing.read()
+
+
+def test_restart():
+    # A viewer that never closes its side must not keep the port busy after Stop.
+    with contextlib.ExitStack() as held:
+        with fixture() as (port, _, _):
+            for _ in range(3):
+                held.enter_context(connect(port))
+        with socket.socket() as following:
+            if exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None):
+                following.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            following.bind(("127.0.0.1", port))
 
 
 def test_encryption():
@@ -1068,5 +1126,8 @@ if __name__ == "__main__":
     test_rgbx_viewer()
     test_initial_refresh()
     test_paused_capture()
+    if SPLIT:
+        test_handover()
     test_held_connections()
+    test_restart()
     test_protocol()

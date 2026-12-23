@@ -12,7 +12,7 @@ cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release --output-on-failure
 ```
 
-Check that CTest runs **unit**, **distribution**, **wire**, and **wire_encrypted**. A Windows build runs the native Winsock, random-number and AES-GCM paths. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
+Check that CTest runs **unit**, **distribution**, **wire**, **wire_encrypted** and **wire_split**. A Windows build also runs **updates** and uses the native Winsock, random-number and AES-GCM paths. The [service test](#service-test) is separate because it changes the PC. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
 - The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
@@ -21,6 +21,9 @@ Check that CTest runs **unit**, **distribution**, **wire**, and **wire_encrypted
 - **wire_encrypted** runs the wire tests again over TLS, with OpenSSL as the viewer. It also checks that a viewer asking for an open connection, RFB 3.3, another VeNCrypt version or subtype, TLS 1.1 or a cipher without AES-GCM never reaches the password. It compares the certificate's key with the one the server reports, delivers a handshake one byte at a time and splits messages across records. A changed byte must end the session without its input taking effect. Another test sends 4,320 key events while three 4K updates arrive, then checks every pixel and the order of every event.
 - Encryption key tests save and reload a key, reject damaged and mismatched ones and confirm that the server refuses to start encrypted without one.
 - The held connection test fills all six slots with viewers that never close their side. Some are idle, some stop reading during a 4K update and some never finish signing in. **Disconnect all** must free every slot within two seconds, and the server must stop while a second set of six is still open. Version 1.0.26 fails this test under Wine.
+- The restart test stops the server while three viewers keep their side open. The port must be free for the next server right away. Without this, switching between the account and the service could leave it occupied.
+- **wire_split** runs the wire tests again with the desktop and the server connected only by the link that the Windows service uses between its processes. It also replaces the desktop while viewers are connected. They must stay, receive nothing until the new desktop has delivered a complete image, and then match every pixel. Viewers that connect in the meantime must wait for the same image, and those that give up must make room for others.
+- Link tests check the messages between those processes. Input for an earlier layout or outside the shared displays must have no effect, an answer to an old question must not count, and nothing may wait for a process that has gone. Each end must survive 1,500 rounds of damaged messages.
 - The paused capture test lets a viewer stop requesting updates, pauses capture and checks that the next request wakes it. The viewer must receive nothing until a fresh image is confirmed, then the current pixels. The test also covers a second viewer connecting during a pause, a viewer leaving and a new layout.
 - Canvas viewer tests join neighboring changes in 200 random sets and check that no changed pixel is lost and that both ends of a pointer move stay separate. A flashing icon on the simulated desktop must send nothing by itself and appear once its area is no longer ignored.
 - Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They compare every pixel of the initial and second refresh in a region spanning multiple rectangles for all five encodings.
@@ -34,6 +37,34 @@ Check that CTest runs **unit**, **distribution**, **wire**, and **wire_encrypted
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
 - The optional UI fixture is built separately with `-DSLATE_UI_TEST=ON`. It shows three invented monitors, never starts a listener and accepts `--dark`. The light and dark screenshots use that build. The connected screenshot shows the release executable with a local viewer on a virtual display. All three were taken under Wine at 200% scale.
 - In the UI fixture, check that **Windows layout** shows monitors 3, 1 and 2 from left to right. The portrait monitor on the left should be gray. Hiding display 2 should leave only display 1 green. Sharing display 2 again should restore the 4480 × 1440 summary. Check both themes and narrow the window to verify that the numbers still match **Identify** when the table scrolls.
+
+## Service test
+
+This test installs the Slate VNC service, uses it like the app and a viewer do, updates it to the signed release in `dist` and removes it again. It changes Windows services, Program Files and the firewall, and it locks the screen. Only run it as administrator on a Windows PC that you can reset, such as a virtual machine. GitHub's temporary Windows machines run it for every push.
+
+```sh
+cmake -S . -B build/test -DSLATE_STAGE_RELEASE=OFF -DSLATE_SERVICE_TEST=ON
+cmake --build build/test --config Release --parallel
+ctest --test-dir build/test -C Release -R service --verbose
+```
+
+- It checks the account, session and integrity level of each process and that the one viewers reach runs with the fewest rights.
+- A viewer moves the pointer and exchanges clipboard text. Then the test ends the process that captures the desktop, which must come back while the viewer stays connected, and the one that serves viewers.
+- **View only**, **Stop server**, **Start server** and **Exit** must each take effect at once.
+- Without a selected display, a viewer must receive nothing and be disconnected after 15 seconds. One that is still waiting when a display is selected must get its picture.
+- On the lock screen, the same viewer must see a new picture and reach the password with Ctrl+Alt+Del or a key.
+
+To check most of this under Wine, run `tests/service.py` with `emulated` as the last argument. Wine has no separate sign-in desktop, integrity levels or protected folders.
+
+These checks need a real PC. Use a loopback or VPN address.
+
+1. Start the server with a viewer connected, then tick **Allow access at the sign-in screen**. Cancel the Windows approval and check that nothing changes. Tick it again and approve. The viewer should be able to reconnect within a few seconds, and an encrypted one should still recognize the key.
+2. Lock the PC, sign out, sign in and restart it, each with a viewer connected or reconnecting. Sign in through the viewer with a password that contains capital letters and symbols. Check that the tray icon appears once someone signs in and flashes. Then leave the PC locked until its displays turn off and connect again.
+3. Open an administrator prompt and answer it from the viewer.
+4. Sign in with another account that is not an administrator. The window should show the settings without letting it change them. **Exit** should stop sharing until that account signs out.
+5. Run another copy of `SlateVNC.exe`. The window of the installed one should open.
+6. Install an update from **App updates**. It should ask for no Windows approval, keep the settings and the server state, and open the window of the new version where the old one was.
+7. Clear the checkbox. The server should continue in your account with the same settings, and the service should be gone from **Services**.
 
 ## Tray startup and window controls
 

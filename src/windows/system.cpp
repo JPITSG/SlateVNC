@@ -58,14 +58,22 @@ Text startupCommand() {
     if (!n || n >= 32768) return {};
     return L"\"" + Text(path) + L"\" --startup";
 }
-} // namespace
-
-bool autoStart() {
+Text startupEntry() {
     wchar_t cmd[32768]{};
     DWORD len = sizeof(cmd);
     return RegGetValueW(HKEY_CURRENT_USER, runKey, L"SlateVNC", RRF_RT_REG_SZ, nullptr, cmd, &len) ==
-               ERROR_SUCCESS &&
-           *cmd && startupCommand() == cmd;
+                   ERROR_SUCCESS
+               ? cmd
+               : L"";
+}
+} // namespace
+
+bool startsAtSignIn() {
+    return !startupEntry().empty();
+}
+bool autoStart() {
+    const auto entry = startupEntry();
+    return !entry.empty() && entry == startupCommand();
 }
 bool autoStart(bool enabled) {
     Registry r(runKey);
@@ -114,6 +122,10 @@ bool save(const Preferences& p) {
     if (!p.settings.password.valid()) return false;
     Text plain = profileText(p);
     return protect(L"Profile", plain.data(), plain.size() * sizeof(wchar_t));
+}
+bool saved() {
+    return RegGetValueW(HKEY_CURRENT_USER, keyPath, L"Profile", RRF_RT_REG_BINARY, nullptr, nullptr,
+                        nullptr) == ERROR_SUCCESS;
 }
 bool load(Preferences& target) {
     Secret s;
@@ -278,6 +290,28 @@ std::optional<std::string> clipboardText(HWND owner) {
 }
 
 namespace {
+Text desktopName(HDESK desktop) {
+    wchar_t name[64]{};
+    DWORD size = 0;
+    return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &size) ? name : L"";
+}
+} // namespace
+Text inputDesktop() {
+    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    auto name = desktopName(desktop);
+    if (desktop) CloseDesktop(desktop);
+    return name;
+}
+InputDesktop::InputDesktop() : opened(OpenInputDesktop(0, FALSE, GENERIC_ALL)) {
+    if (opened && SetThreadDesktop(opened)) name = desktopName(opened);
+}
+InputDesktop::~InputDesktop() {
+    // Windows refuses to close a desktop that a thread still uses.
+    SetThreadDesktop(previous);
+    if (opened) CloseDesktop(opened);
+}
+
+namespace {
 WORD virtualKey(std::uint32_t sym) {
     if (sym >= 0xffbe && sym <= 0xffd5) return WORD(VK_F1 + sym - 0xffbe);
     if (sym >= 0xffb0 && sym <= 0xffb9) return WORD(VK_NUMPAD0 + sym - 0xffb0);
@@ -399,6 +433,49 @@ void unicode(std::uint32_t ch) {
     }
     SendInput(count, input, sizeof(INPUT));
 }
+// Types a character with the keys that the keyboard layout has for it, whatever
+// Shift and Caps Lock are at the moment. Returns false if there are none.
+bool strike(wchar_t c, SHORT key, HKL layout, const std::map<std::uint32_t, WORD>& held) {
+    std::vector<WORD> shifts;
+    for (auto [unused, k] : held)
+        if (k == VK_LSHIFT || k == VK_RSHIFT) shifts.push_back(k);
+    const bool holding = !shifts.empty();
+    if (!holding) shifts = {VK_LSHIFT};
+    const WORD vk = LOBYTE(key);
+    BYTE state[256]{};
+    state[VK_CAPITAL] = BYTE(GetKeyState(VK_CAPITAL) & 1);
+    for (const int reversed : {0, 1}) { // Caps Lock can do that to Shift.
+        const int modifiers = HIBYTE(key) ^ reversed;
+        const bool shift = modifiers & 1, control = modifiers & 2, alt = modifiers & 4;
+        state[VK_SHIFT] = shift ? 0x80 : 0;
+        state[VK_CONTROL] = control ? 0x80 : 0;
+        state[VK_MENU] = alt ? 0x80 : 0;
+        wchar_t text[8]{};
+        constexpr UINT keepState = 4;
+        const int count =
+            ToUnicodeEx(vk, MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout), state, text, 8, keepState, layout);
+        if (!count || text[0] != c) continue;
+        auto changeShift = [&](bool down) {
+            if (shift != holding)
+                for (WORD k : shifts)
+                    injectKey(k, down);
+        };
+        auto tap = [](WORD k) {
+            injectKey(k, true);
+            injectKey(k, false);
+        };
+        changeShift(shift);
+        if (control) injectKey(VK_LCONTROL, true);
+        if (alt) injectKey(VK_RMENU, true);
+        tap(vk);
+        if (alt) injectKey(VK_RMENU, false);
+        if (control) injectKey(VK_LCONTROL, false);
+        changeShift(!shift);
+        if (count < 0) tap(VK_SPACE); // An accent waits for a letter. This makes it stand alone.
+        return true;
+    }
+    return false;
+}
 void buttonsChanged(Byte before, Byte after) {
     constexpr DWORD down[] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_RIGHTDOWN};
     constexpr DWORD up[] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP};
@@ -418,7 +495,7 @@ void buttonsChanged(Byte before, Byte after) {
     }
 }
 } // namespace
-void Input::key(ClientId id, bool down, std::uint32_t sym) {
+void Input::key(ClientId id, bool down, std::uint32_t sym, bool secure) {
     std::lock_guard lock(guard);
     auto& held = clients[id].down;
     if (!down) {
@@ -439,9 +516,9 @@ void Input::key(ClientId id, bool down, std::uint32_t sym) {
                         k == VK_LWIN || k == VK_RWIN;
             shift |= k == VK_LSHIFT || k == VK_RSHIFT;
         }
-        SHORT key = c < 65536 ? VkKeyScanExW(wchar_t(c), GetKeyboardLayout(GetWindowThreadProcessId(
-                                                             GetForegroundWindow(), nullptr)))
-                              : -1;
+        const HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+        const SHORT key = c < 65536 ? VkKeyScanExW(wchar_t(c), layout) : -1;
+        if (secure && !shortcut && key != -1 && strike(wchar_t(c), key, layout, held)) return;
         if (key == -1 || (!shortcut && (HIBYTE(key) != int(shift) || (GetKeyState(VK_CAPITAL) & 1)))) {
             unicode(c);
             return;
@@ -451,6 +528,16 @@ void Input::key(ClientId id, bool down, std::uint32_t sym) {
     if (held.size() >= 256 && !held.count(sym)) return;
     held[sym] = vk;
     injectKey(vk, true, sym == 0xff8d);
+}
+bool Input::attention(ClientId id, std::uint32_t sym) {
+    if (sym != 0xffff && sym != 0xff9f) return false;
+    std::lock_guard lock(guard);
+    bool control = false, alt = false;
+    for (auto [unused, key] : clients[id].down) {
+        control |= key == VK_LCONTROL || key == VK_RCONTROL;
+        alt |= key == VK_LMENU || key == VK_RMENU;
+    }
+    return control && alt;
 }
 bool Input::pointer(ClientId id, Byte buttons, int x, int y, const Display& target) {
     std::lock_guard lock(guard);

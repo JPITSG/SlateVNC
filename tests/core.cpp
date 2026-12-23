@@ -1,4 +1,5 @@
 #include "auth.hpp"
+#include "check.hpp"
 #include "encoding.hpp"
 #include "windows/cadence.hpp"
 #include "windows/duplication.hpp"
@@ -9,13 +10,9 @@
 #include <iostream>
 #include <random>
 using namespace slate;
-#define CHECK(test)                                                                                          \
-    do {                                                                                                     \
-        if (!(test)) {                                                                                       \
-            std::cerr << "Failed at " << __LINE__ << ": " #test "\n";                                        \
-            std::exit(1);                                                                                    \
-        }                                                                                                    \
-    } while (0)
+void testMessages();
+void testLink();
+void testDamagedMessages();
 // One viewer keeps its decompressors for a whole connection. Rectangles from
 // different workers, methods and encodings must all continue those streams.
 struct Viewer {
@@ -269,6 +266,9 @@ void testCoalesce() {
 int main() {
     testStreams();
     testCoalesce();
+    testMessages();
+    testLink();
+    testDamagedMessages();
     using namespace std::chrono_literals;
     auto start = std::chrono::steady_clock::time_point{};
     for (int fps : {30, 60, 90, 120, 144}) {

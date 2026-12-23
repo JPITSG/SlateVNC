@@ -178,6 +178,12 @@ struct Wire {
         }
     }
     Rect area() { return {int(u16()), int(u16()), int(u16()), int(u16())}; }
+    // Notices a viewer that leaves while nobody reads what it sends.
+    void check() {
+        char next;
+        const auto n = recv(socket, &next, 1, MSG_PEEK);
+        if (!n || (n < 0 && !wouldBlock())) throw Closed{};
+    }
     void write(View v) {
         if (!tls) return transmit(v);
         while (!v.empty()) {
@@ -267,6 +273,7 @@ constexpr unsigned maxClipboard = 1024 * 1024;
 
 struct Server::Impl {
     Events& events;
+    const bool patient;
     Settings config;
     std::unique_ptr<TlsServer> secure; // Every connection must use it when present.
     Socket listener = invalid;
@@ -307,7 +314,7 @@ struct Server::Impl {
     ClientId next = 0;
     std::array<Slot, 6> slots;
     std::map<std::string, std::deque<Clock::time_point>> attempts;
-    explicit Impl(Events& e) : events(e) {
+    Impl(Events& e, bool patient) : events(e), patient(patient) {
 #ifdef _WIN32
         WSADATA w{};
         if (WSAStartup(MAKEWORD(2, 2), &w)) throw std::runtime_error("Winsock unavailable");
@@ -399,10 +406,18 @@ struct Server::Impl {
                 }
                 lock.unlock();
                 session(*slot.peer);
+                if (closing) release(slot.peer->socket);
                 lock.lock();
                 slot.peer.reset();
             }
         });
+    }
+    // Windows keeps a port busy until every viewer has closed its side. Give
+    // them a moment to notice the end, then make way for the next start.
+    static void release(Socket s) {
+        std::this_thread::sleep_for(100ms);
+        const linger reset{1, 0};
+        setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
     }
     void acceptLoop() {
         while (!closing) {
@@ -430,7 +445,8 @@ struct Server::Impl {
                 auto now = Clock::now();
                 std::erase_if(attempts,
                               [now](auto& it) { return it.second.empty() || it.second.back() + 60s < now; });
-                allow = allow && layout.valid() && (attempts.size() < 1024 || attempts.count(host));
+                allow =
+                    allow && (patient || layout.valid()) && (attempts.size() < 1024 || attempts.count(host));
                 if (allow) {
                     auto& q = attempts[host];
                     while (!q.empty() && q.front() + 60s < now)
@@ -546,9 +562,13 @@ struct Server::Impl {
         bool shared = wire.u8() != 0;
         Rect screen;
         {
-            std::lock_guard guard(state);
-            if (!layout.valid()) throw Closed{};
+            std::unique_lock guard(state);
             attempts.erase(peer.name);
+            while (!layout.valid()) {
+                if (!patient || peer.cancel) throw Closed{};
+                wake.wait_for(guard, 250ms);
+                wire.check();
+            }
             screen = layout.screen();
         }
         if (!shared) drop(&peer);
@@ -616,6 +636,7 @@ struct Server::Impl {
         if (writer.joinable()) writer.join();
         if (authenticated) {
             --viewers;
+            events.disconnected();
             events.log("Disconnected from " + peer.name);
         }
     }
@@ -925,7 +946,7 @@ struct Server::Impl {
     }
 };
 
-Server::Server(Events& e) : impl(std::make_unique<Impl>(e)) {}
+Server::Server(Events& e, bool patient) : impl(std::make_unique<Impl>(e, patient)) {}
 Server::~Server() = default;
 void Server::start(const Settings& s) {
     impl->start(s);
@@ -938,6 +959,9 @@ void Server::disconnect() {
 }
 bool Server::running() const {
     return !impl->closing;
+}
+unsigned Server::viewers() const {
+    return impl->viewers;
 }
 Stats Server::stats() const {
     return {impl->viewers.load(), impl->bytes.load(), impl->updates.load()};

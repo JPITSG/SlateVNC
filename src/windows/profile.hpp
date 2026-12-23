@@ -12,6 +12,26 @@ struct Preferences {
     bool serverEnabled = false;
 };
 
+inline std::wstring endpoint(const Settings& s) {
+    const std::wstring address(s.address.begin(), s.address.end());
+    return (address.find(L':') == address.npos ? address : L"[" + address + L"]") + L":" +
+           std::to_wstring(s.port);
+}
+inline bool loopback(const Settings& s) {
+    return s.address == "::1" || s.address.rfind("127.", 0) == 0;
+}
+// What the activity log says once the server accepts viewers.
+inline std::vector<std::wstring> announcement(const Settings& s) {
+    std::vector<std::wstring> lines{L"Listening on " + endpoint(s) +
+                                    (s.viewOnly ? L"  ·  View only" : L"  ·  Remote control enabled") +
+                                    (s.encrypted ? L"  ·  Encrypted" : L"")};
+    if (s.encrypted) {
+        const auto pin = keyPin(s.identity);
+        lines.push_back(L"Encryption key pin-sha256  ·  " + std::wstring(pin.begin(), pin.end()));
+    }
+    return lines;
+}
+
 // The caller protects the complete profile with DPAPI and wipes this buffer.
 // The encryption choice and key are separate values, saved without a profile.
 inline std::wstring profileText(const Preferences& p) {

@@ -1,8 +1,7 @@
 // Adapted from K1 Max Manager, copyright (c) 2026 JP IT. See licenses/keyboard.txt.
-#include "update.hpp"
+#include "install.hpp"
 #include <aclapi.h>
 #include <bcrypt.h>
-#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <userenv.h>
@@ -10,21 +9,7 @@
 #include <cwchar>
 
 namespace slate::update {
-namespace {
 using std::wstring;
-struct Handle {
-    HANDLE value;
-    explicit Handle(HANDLE h = nullptr) : value(h) {}
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-    ~Handle() { reset(); }
-    explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
-    void reset(HANDLE h = nullptr) {
-        if (*this) CloseHandle(value);
-        value = h;
-    }
-};
-
 wstring module() {
     wchar_t path[32768];
     DWORD size = GetModuleFileNameW(nullptr, path, 32768);
@@ -33,6 +18,9 @@ wstring module() {
 bool same(const wstring& a, const wstring& b) {
     return !_wcsicmp(a.c_str(), b.c_str());
 }
+wstring folderOf(const wstring& path) {
+    return path.substr(0, path.find_last_of(L'\\'));
+}
 wstring programFolder() {
     PWSTR path = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT_PATH, nullptr, &path))) return {};
@@ -40,6 +28,25 @@ wstring programFolder() {
     CoTaskMemFree(path);
     return dir;
 }
+bool regular(const wstring& path) {
+    auto attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES &&
+           !(attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+}
+wstring randomId() {
+    BYTE bytes[16];
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return {};
+    wstring id;
+    for (int byte : bytes)
+        for (int digit : {byte >> 4, byte & 15})
+            id += L"0123456789abcdef"[digit];
+    return id;
+}
+bool validId(const wstring& id) {
+    return id.size() == 32 && id.find_first_not_of(L"0123456789abcdef") == wstring::npos;
+}
+
+namespace {
 bool trustedOwner(PSID sid) {
     if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid))
         return true;
@@ -54,16 +61,16 @@ bool trustedOwner(PSID sid) {
     return sameSid;
 }
 
-struct Security {
-    PSECURITY_DESCRIPTOR descriptor{};
-    ~Security() { LocalFree(descriptor); }
-    bool read(wstring path) {
-        constexpr DWORD fields =
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-        return GetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, fields, nullptr, nullptr, nullptr, nullptr,
-                                     &descriptor) == ERROR_SUCCESS;
-    }
-};
+} // namespace
+
+bool Security::read(wstring path) {
+    constexpr DWORD fields =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    return GetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT, fields, nullptr, nullptr, nullptr, nullptr,
+                                 &descriptor) == ERROR_SUCCESS;
+}
+
+namespace {
 
 struct TokenIdentity {
     alignas(TOKEN_USER) BYTE data[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
@@ -115,6 +122,8 @@ bool sameAccount(HANDLE parent) {
     return a && b && EqualSid(a, b);
 }
 
+} // namespace
+
 DWORD checkPermissions(PSECURITY_DESCRIPTOR sd, bool folder, PSID user) {
     const DWORD unreadable = folder ? cannotInspectFolder : cannotInspectFile;
     PSID owner{};
@@ -143,6 +152,8 @@ DWORD checkPermissions(PSECURITY_DESCRIPTOR sd, bool folder, PSID user) {
     }
     return ERROR_SUCCESS;
 }
+
+namespace {
 
 // Opening the running executable for writing can fail because it is mapped.
 // Check its ACL against the real token without creating or changing any files.
@@ -215,7 +226,7 @@ HANDLE restartToken(HANDLE original) {
 
 HANDLE startProcess(const wstring& path, const wstring& args, HANDLE token) {
     wstring line = L"\"" + path + L"\" " + args;
-    wstring dir = path.substr(0, path.find_last_of(L'\\'));
+    wstring dir = folderOf(path);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -238,18 +249,13 @@ HANDLE startProcess(const wstring& path, const wstring& args, HANDLE token) {
 }
 
 namespace {
-bool regular(const wstring& path) {
-    auto attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES &&
-           !(attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
-}
 // Keep the directory name stable while Windows starts an elevated process.
 // Deny writes and renames of the image until the launch has completed.
 struct LaunchGuard {
     Handle folder, image;
     bool lock(const wstring& path) {
         const auto dir = programFolder();
-        if (dir.empty() || !same(dir, path.substr(0, path.find_last_of(L'\\')))) return false;
+        if (dir.empty() || !same(dir, folderOf(path))) return false;
         folder.reset(CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -285,7 +291,7 @@ bool sourceProcess(HANDLE process, const wstring& path) {
     return QueryFullProcessImageNameW(process, 0, file, &n) && same(path, file);
 }
 wstring targetPath(const wstring& file) {
-    return file.substr(0, file.find_last_of(L'\\') + 1) + filename;
+    return folderOf(file) + L"\\" + filename;
 }
 InstallPlan checkLocation(const wstring& file, bool helper = false) {
     auto attr = GetFileAttributesW(file.c_str());
@@ -386,32 +392,28 @@ DWORD fileError(DWORD fallback) {
     }
 }
 
-struct Staged {
-    wstring path;
-    bool created = false;
-    ~Staged() {
-        if (created) DeleteFileW(path.c_str());
-    }
-    DWORD write(const Bytes& data, const Release& r) {
-        Handle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                                FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (!file) return fileError(cannotCreateStage);
-        created = true;
-        DWORD n = 0;
-        if (!WriteFile(file.value, data.data() + ticketSize, r.size, &n, nullptr) ||
-            !FlushFileBuffers(file.value))
-            return fileError(cannotWriteStage);
-        if (n != r.size) return cannotWriteStage;
-        if (SetFilePointer(file.value, 0, nullptr, FILE_BEGIN) != 0) return cannotReadStage;
-        Bytes verify(r.size);
-        if (!ReadFile(file.value, verify.data(), r.size, &n, nullptr)) return fileError(cannotReadStage);
-        if (n != r.size) return cannotReadStage;
-        if (!verifyImage(r, verify)) return stageMismatch;
-        file.reset();
-        return versionMatches(path, r) ? ERROR_SUCCESS : DWORD(wrongVersion);
-    }
-};
+} // namespace
 
+DWORD Staged::write(const Bytes& data, const Release& r) {
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file) return fileError(cannotCreateStage);
+    created = true;
+    DWORD n = 0;
+    if (!WriteFile(file.value, data.data() + ticketSize, r.size, &n, nullptr) ||
+        !FlushFileBuffers(file.value))
+        return fileError(cannotWriteStage);
+    if (n != r.size) return cannotWriteStage;
+    if (SetFilePointer(file.value, 0, nullptr, FILE_BEGIN) != 0) return cannotReadStage;
+    Bytes verify(r.size);
+    if (!ReadFile(file.value, verify.data(), r.size, &n, nullptr)) return fileError(cannotReadStage);
+    if (n != r.size) return cannotReadStage;
+    if (!verifyImage(r, verify)) return stageMismatch;
+    file.reset();
+    return versionMatches(path, r) ? ERROR_SUCCESS : DWORD(wrongVersion);
+}
+
+namespace {
 // The installed copy is the only program given to runas. It creates its
 // own short-lived helper beside itself, outside user-writable temp folders.
 DWORD prepare(const Handoff& h, DWORD pid, bool reopen, InstallMode mode) {
@@ -546,6 +548,24 @@ wstring finishId;
 bool openAfter = false;
 } // namespace
 
+DWORD elevate(HWND window, const wstring& file, const wstring& args, Handle& process) {
+    const auto folder = folderOf(file);
+    SHELLEXECUTEINFOW exec{};
+    exec.cbSize = sizeof(exec);
+    exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    exec.hwnd = window;
+    exec.lpVerb = L"runas";
+    exec.lpFile = file.c_str();
+    exec.lpParameters = args.c_str();
+    exec.lpDirectory = folder.c_str();
+    exec.nShow = SW_HIDE;
+    HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    DWORD error = ShellExecuteExW(&exec) ? ERROR_SUCCESS : GetLastError();
+    if (SUCCEEDED(com)) CoUninitialize();
+    process.reset(exec.hProcess);
+    return error == ERROR_ACCESS_DENIED ? DWORD(approvalDenied) : error;
+}
+
 InstallPlan checkInstallation() {
     return checkLocation(module());
 }
@@ -553,17 +573,10 @@ InstallPlan checkInstallation() {
 DWORD install(HWND owner, const Bytes& package, bool reopen) {
     Release r{};
     if (!verifyPackage(package, r)) return ERROR_INVALID_DATA;
-    uint8_t bytes[16];
-    wchar_t id[32];
-    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
-        return cannotCreateId;
-    constexpr wchar_t hex[] = L"0123456789abcdef";
-    for (size_t i = 0; i < sizeof(bytes); ++i) {
-        id[2 * i] = hex[bytes[i] >> 4];
-        id[2 * i + 1] = hex[bytes[i] & 15];
-    }
+    const auto id = randomId();
+    if (id.empty()) return cannotCreateId;
     wstring file = module();
-    Handoff h(file, wstring(id, id + 32));
+    Handoff h(file, id);
     const auto plan = checkLocation(file);
     if (plan.error) return plan.error;
     Handle map(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, (DWORD)package.size(),
@@ -585,22 +598,7 @@ DWORD install(HWND owner, const Bytes& package, bool reopen) {
         if (!guard.lock(file)) return fileError(cannotInspectInstall);
         const auto beforeApproval = checkLocation(file);
         if (beforeApproval.error || beforeApproval.mode != plan.mode) return accessChanged;
-        SHELLEXECUTEINFOW exec{};
-        exec.cbSize = sizeof(exec);
-        exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-        exec.hwnd = owner;
-        exec.lpVerb = L"runas";
-        exec.lpFile = file.c_str();
-        exec.lpParameters = args.c_str();
-        const auto dir = programFolder();
-        exec.lpDirectory = dir.c_str();
-        exec.nShow = SW_HIDE;
-        HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        DWORD error = ShellExecuteExW(&exec) ? ERROR_SUCCESS : GetLastError();
-        if (SUCCEEDED(com)) CoUninitialize();
-        if (error == ERROR_ACCESS_DENIED) return approvalDenied;
-        if (error) return error;
-        child.reset(exec.hProcess);
+        if (auto error = elevate(owner, file, args, child)) return error;
     } else if (!launch(file, args, child))
         return ERROR_PROCESS_ABORTED;
     DWORD status = 0;
@@ -628,8 +626,8 @@ bool command(const wchar_t* line, DWORD& result) {
     wstring action = count == 3 ? argv[0] : L"", arg = count == 3 ? argv[1] : L"",
             id = count == 3 ? argv[2] : L"";
     LocalFree(argv);
-    if (id.size() != 32 || id.find_first_not_of(L"0123456789abcdef") != wstring::npos || arg.empty() ||
-        arg.size() > 10 || arg.find_first_not_of(L"0123456789") != wstring::npos)
+    if (!validId(id) || arg.empty() || arg.size() > 10 ||
+        arg.find_first_not_of(L"0123456789") != wstring::npos)
         return true;
     auto parsed = std::wcstoull(arg.c_str(), nullptr, 10);
     if (!parsed || parsed > UINT32_MAX) return true;
