@@ -56,7 +56,8 @@ ctest --test-dir build/test -C Release -R service --verbose
 - **View only**, **Stop server**, **Start server** and **Exit** must each take effect at once.
 - Without a selected display, a viewer must receive nothing and be disconnected after 15 seconds. One that is still waiting when a display is selected must get its picture.
 - The service must open the app for whoever is signed in, with its icon next to the clock. When the service is removed, the app must serve viewers on the same port with the same settings. When it is installed again, it must continue with them.
-- On the lock screen, a connected viewer must see a new picture and reach the password with Ctrl+Alt+Del. The Windows policy that allows this must return to what it was. On GitHub's machines the test then gives the account a new password, types it with Caps Lock on and must see the desktop again.
+- On the lock screen, a connected viewer must see a new picture and reach the password with Ctrl+Alt+Del. The Windows policy that allows this must return to what it was. On GitHub's machines the test then gives the account a new password and types it with Caps Lock on, which must unlock the session.
+- There the test also has Windows show its sign-in screen in a new session, where nobody has signed in yet. The viewer must follow, sign in and see the desktop again.
 
 If a step fails, the log ends with small pictures of what the viewer saw, as text. Open one like an address in a browser.
 

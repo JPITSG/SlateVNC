@@ -25,10 +25,11 @@ from struct import pack, unpack
 EMULATED = "emulated" in sys.argv
 if EMULATED:
     sys.argv.remove("emulated")
-from wire import authenticate, dial, enc, number, read
+from wire import authenticate, dial, enc, number, read, request
 
 SYSTEM, NETWORK = "S-1-5-18", "S-1-5-19"
 STOPPED, STARTING, LISTENING = 0, 1, 3
+NOBODY = "4294967295"  # Windows is still preparing the session at the PC.
 finished = []
 seen = {}  # Pictures to show if something fails.
 
@@ -116,6 +117,8 @@ class Picture:
 
     def changes(self, other):
         """How many pixels differ."""
+        if (self.width, self.height) != (other.width, other.height):
+            return self.width * self.height
         return sum(map(operator.ne, self.colors(), other.colors()))
 
     def address(self):
@@ -155,29 +158,34 @@ class Viewer:
         self.width, self.height = unpack(">HH", read(self.sock, 4))
         read(self.sock, 16)
         assert read(self.sock, number(self.sock)) == b"Slate VNC"
-        self.sock.sendall(enc(0))
+        self.sock.sendall(enc(0, -223))
 
     def waits(self, seconds):
         """Whether the server neither sends anything nor hangs up for so long."""
         return not select.select([self.sock], [], [], seconds)[0]
 
-    def update(self, incremental=False):
-        """The next update, as rectangles of pixels."""
-        self.sock.sendall(pack(">BBHHHH", 3, incremental, 0, 0, self.width, self.height))
+    def update(self):
+        """The whole desktop, as rectangles of pixels."""
+        self.sock.sendall(request(w=self.width, h=self.height))
         parts = []
-        while (kind := read(self.sock, 1)[0]) != 0:
-            assert kind == 3
-            read(self.sock, 3)
-            self.text.append(read(self.sock, number(self.sock)))
-        read(self.sock, 1)
-        for _ in range(unpack(">H", read(self.sock, 2))[0]):
-            x, y, w, h, encoding = unpack(">HHHHi", read(self.sock, 12))
-            assert encoding == 0
-            parts.append((x, y, w, h, read(self.sock, w * h * 4)))
+        while not parts:
+            while (kind := read(self.sock, 1)[0]) != 0:
+                assert kind == 3
+                read(self.sock, 3)
+                self.text.append(read(self.sock, number(self.sock)))
+            read(self.sock, 1)
+            for _ in range(unpack(">H", read(self.sock, 2))[0]):
+                x, y, w, h, encoding = unpack(">HHHHi", read(self.sock, 12))
+                if encoding == -223:  # The desktop has a new size. The pixels follow.
+                    self.width, self.height = w, h
+                    continue
+                assert encoding == 0
+                parts.append((x, y, w, h, read(self.sock, w * h * 4)))
         return parts
 
     def picture(self):
-        picture = Picture(self.width, self.height, self.update())
+        parts = self.update()  # This can change the size.
+        picture = Picture(self.width, self.height, parts)
         seen.pop("Last", None)
         seen["Last"] = picture
         return picture
@@ -261,8 +269,13 @@ def main():
     app, helper, *release = sys.argv[1:]
     admin = Client(helper)
     account = admin.expect(r"account (\S+)")[1]
-    here = admin.expect(r"session (\d+) of (\d+)")
-    seated = here[1] == here[2]  # Whether this test runs where the service looks.
+
+    def session():
+        """The session of this test, the one at the PC, and whether the first is locked."""
+        return admin.ask("session", r"session (\d+) of (\d+) locked=(.)").groups()
+
+    here = session()
+    seated = here[0] == here[1]  # Whether this test runs where the service looks.
     # Windows starts apps without administrator rights, so test the service like that.
     client = Client(helper) if EMULATED else Client(helper, "without-rights")
     assert client.expect(r"account (\S+)")[1] == account
@@ -303,7 +316,7 @@ def main():
 
     def person():
         """The app that the service opened for whoever is at the PC."""
-        return next((p for p in admin.processes() if p[1:3] == (int(here[2]), account)), None)
+        return next((p for p in admin.processes() if p[1:3] == (int(here[1]), account)), None)
 
     def app_state():
         """Whether there is a taskbar, the app and its icon."""
@@ -332,7 +345,7 @@ def main():
         service, network, desktop = settle(lambda: (r := roles()) and None not in r and r)
         if not EMULATED:
             assert network[3] == 4096, "the process that viewers reach may change next to nothing"
-            assert desktop[1] == int(here[2]) and desktop[3] == service[3] == 16384
+            assert desktop[1] == int(here[1]) and desktop[3] == service[3] == 16384
 
     if seated:
         with step("Pointer and clipboard"):
@@ -465,33 +478,49 @@ def main():
             client.phase(LISTENING, ".* available=1")
             view().update()
 
+    def attention(before):
+        """Ctrl+Alt+Del must open the page for the password and leave the policy as it was."""
+        policy = attention_policy()
+        viewer.press(0xFFE3, 0xFFE9, 0xFFFF)
+        settle(lambda: before.changes(viewer.picture()) > 1000)
+        viewer.calm("Password")
+        settle(lambda: attention_policy() == policy)
+
+    def sign_in():
+        """Types the password. It must arrive as typed, whatever Caps Lock is."""
+        for key in (0xFFE5, *password.encode(), 0xFFE5):
+            viewer.press(key)
+        viewer.calm("Typed")
+        viewer.press(0xFF0D)
+        settle(lambda: session() == here, 30)
+        settle(lambda: desktop.changes(viewer.picture()) < half, 30)
+
     if seated and not EMULATED:
         with step("Lock screen"):
             viewer = view()
             desktop = viewer.picture()
             half = viewer.width * viewer.height // 2
             admin.ask("lock", "locked")
-            settle(lambda: desktop.changes(viewer.picture()) > half)
+            settle(lambda: desktop.changes(viewer.picture()) > half and session()[2] == "1")
             locked = viewer.calm("Locked")
             assert len(set(locked.colors())) > 1, "the picture is empty"
 
         with step("Ctrl+Alt+Del"):
-            policy = attention_policy()
-            viewer.press(0xFFE3, 0xFFE9, 0xFFFF)
-            settle(lambda: locked.changes(viewer.picture()) > 1000)
-            viewer.calm("Password")
-            settle(lambda: attention_policy() == policy)
+            attention(locked)
 
         if "GITHUB_ACTIONS" in os.environ:  # Nobody needs the password of that PC afterwards.
             with step("Unlock"):
-                password, caps_lock = "Test123!", 0xFFE5
+                password = "Test123!"
                 subprocess.run(["net", "user", os.environ["USERNAME"], password], check=True)
-                # The characters must arrive as typed, whatever Caps Lock is.
-                for key in (caps_lock, *password.encode(), caps_lock):
-                    viewer.press(key)
-                viewer.calm("Typed")
-                viewer.press(0xFF0D)
-                settle(lambda: desktop.changes(viewer.picture()) < half, 30)
+                sign_in()
+
+            with step("Sign-in screen"):
+                # Windows shows it in another session, where nobody has signed in yet.
+                admin.ask("switch", "switched")
+                other = settle(lambda: (at := session()[1]) not in (here[1], NOBODY) and int(at), 30)
+                settle(lambda: (shown := roles()[2]) and shown[1] == other, 30)
+                attention(viewer.calm("Sign-in screen"))
+                sign_in()
 
     with step("Remove"):
         remove()

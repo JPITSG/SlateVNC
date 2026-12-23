@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <winsafer.h>
+#include <wtsapi32.h>
 #include <iostream>
 #include <sstream>
 
@@ -128,6 +129,21 @@ int withoutRights() {
     GetExitCodeProcess(pi.hProcess, &code);
     return int(code);
 }
+// The session of this program, the one at the PC, and whether this one is locked.
+void sessions() {
+    DWORD own{}, size{};
+    WTSINFOEXW* info{};
+    std::string locked = "?";
+    ProcessIdToSessionId(GetCurrentProcessId(), &own);
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, own, WTSSessionInfoEx,
+                                    reinterpret_cast<LPWSTR*>(&info), &size)) {
+        if (info->Level == 1)
+            locked = std::to_string(info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK);
+        WTSFreeMemory(info);
+    }
+    print("session " + std::to_string(own) + " of " + std::to_string(WTSGetActiveConsoleSessionId()) +
+          " locked=" + locked);
+}
 // Whether Windows shows the icon of the app next to the clock.
 void tray() {
     NOTIFYICONIDENTIFIER icon{};
@@ -155,9 +171,6 @@ int main(int argc, char**) {
     if (argc > 1) return withoutRights();
     HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     print("account " + plain(setup::account()));
-    DWORD session{};
-    ProcessIdToSessionId(GetCurrentProcessId(), &session);
-    print("session " + std::to_string(session) + " of " + std::to_string(WTSGetActiveConsoleSessionId()));
     std::thread([window] {
         std::string line;
         while (std::getline(std::cin, line))
@@ -224,8 +237,14 @@ int main(int argc, char**) {
         else if (word == "displays") {
             for (auto& d : displays())
                 print("display " + plain(d.device) + " id=" + plain(d.id));
-        } else if (word == "lock")
+        } else if (word == "session")
+            sessions();
+        else if (word == "lock")
             print(LockWorkStation() ? "locked" : "failed to lock");
+        else if (word == "switch") // Leaves this session running and lets somebody else sign in.
+            print(WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE)
+                      ? "switched"
+                      : "failed to switch");
         else if (word == "close")
             client.close();
         else {
