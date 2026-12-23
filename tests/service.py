@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -29,7 +30,6 @@ from wire import authenticate, dial, enc, number, read, request
 
 SYSTEM, NETWORK = "S-1-5-18", "S-1-5-19"
 STOPPED, STARTING, LISTENING = 0, 1, 3
-NOBODY = "4294967295"  # Windows is still preparing the session at the PC.
 finished = []
 seen = {}  # Pictures to show if something fails.
 
@@ -197,6 +197,7 @@ class Viewer:
             time.sleep(0.7)
             return before.changes(self.picture()) < 100
         settle(still, 30)
+        seen.pop(name, None)  # The latest one comes last.
         seen[name] = seen.pop("Last")
         return seen[name]
 
@@ -486,14 +487,43 @@ def main():
         viewer.calm("Password")
         settle(lambda: attention_policy() == policy)
 
-    def sign_in():
-        """Types the password. It must arrive as typed, whatever Caps Lock is."""
-        for key in (0xFFE5, *password.encode(), 0xFFE5):
-            viewer.press(key)
+    def enter(*fields):
+        """Signs in. The text must arrive as it is, whatever Caps Lock is."""
+        for key in (0xFFE5, *"\t".join(fields).encode(), 0xFFE5):
+            viewer.press(0xFF09 if key == 9 else key)
         viewer.calm("Typed")
         viewer.press(0xFF0D)
+
+    def back():
+        """Waits for the desktop of this test."""
         settle(lambda: session() == here, 30)
         settle(lambda: desktop.changes(viewer.picture()) < half, 30)
+
+    def leave(how):
+        """Has Windows show another session at the PC. The service must follow."""
+        before = roles()[2]
+        how()
+        settle(lambda: (now := roles()[2]) and now[0] != before[0], 30)
+
+    def setting(path, name, value, kind="REG_DWORD"):
+        """Changes how that PC lets people sign in."""
+        subprocess.run(["reg", "add", rf"HKLM\SOFTWARE\{path}", "/v", name, "/t", kind, "/d", value, "/f"],
+                       check=True)
+
+    def visitor():
+        """The app that the service opened for the other account."""
+        time.sleep(1)
+        there = int(session()[1])
+        return next((p for p in admin.processes() if p[1] == there and p[2] != SYSTEM), None)
+
+    def visitor_icon():
+        """Whether that account sees its icon. Only a program in the same session can tell."""
+        subprocess.run(["schtasks", "/run", "/tn", "tray"])
+        time.sleep(2)
+        with contextlib.suppress(OSError):
+            report = Path(os.environ["PUBLIC"], "tray.txt").read_text()
+            tell(report)
+            return "icon=1" in report
 
     if seated and not EMULATED:
         with step("Lock screen"):
@@ -512,18 +542,41 @@ def main():
             with step("Unlock"):
                 password = "Test123!"
                 subprocess.run(["net", "user", os.environ["USERNAME"], password], check=True)
-                sign_in()
+                enter(password)
+                back()
 
             with step("Sign-in screen"):
                 # That PC signs in by itself, but only knows the password from before.
-                subprocess.run(["reg", "add", r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-                                "/v", "AutoAdminLogon", "/d", "0", "/f"], check=True)
+                setting(r"Microsoft\Windows NT\CurrentVersion\Winlogon", "AutoAdminLogon", "0", "REG_SZ")
                 # Windows asks for one in another session, where nobody has signed in.
-                admin.ask("switch", "switched")
-                other = settle(lambda: (at := session()[1]) not in (here[1], NOBODY) and int(at), 30)
-                settle(lambda: (shown := roles()[2]) and shown[1] == other, 30)
+                leave(lambda: admin.ask("switch", "switched"))
                 attention(viewer.calm("Sign-in screen"))
-                sign_in()
+                enter(password)
+                back()
+
+            with step("Another account"):
+                subprocess.run(["net", "user", "visitor", password, "/add"], check=True)
+                public = Path(os.environ["PUBLIC"])
+                shutil.copy(helper, public / "helper.exe")
+                (public / "tray.cmd").write_text('@cd /d "%~dp0"\n@echo tray| helper.exe > tray.txt\n')
+                subprocess.run(["powershell", "-Command", "Register-ScheduledTask tray"
+                                f" -Action (New-ScheduledTaskAction '{public / 'tray.cmd'}')"
+                                " -Principal (New-ScheduledTaskPrincipal visitor -LogonType Interactive)"],
+                               check=True)
+                # Windows must ask for the name, but not for anything else.
+                setting(r"Microsoft\Windows\CurrentVersion\Policies\System", "dontdisplaylastusername", "1")
+                setting(r"Policies\Microsoft\Windows\OOBE", "DisablePrivacyExperience", "1")
+                leave(lambda: admin.ask("switch", "switched"))
+                attention(viewer.calm("Sign-in screen"))
+                enter("visitor", password)
+                # The service opens the app there before Windows shows the taskbar.
+                guest = settle(visitor, 90)
+                settle(visitor_icon, 90)
+                visited = viewer.picture()
+                assert visited.changes(seen["Typed"]) > half
+                leave(lambda: subprocess.run(["logoff", str(guest[1])], check=True))
+                assert visited.changes(viewer.calm("Signed out")) > half
+                assert guest[0] not in [p[0] for p in admin.processes()]
 
     with step("Remove"):
         remove()
