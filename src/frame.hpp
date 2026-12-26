@@ -96,7 +96,7 @@ struct Frame {
 
 struct ScrollCopy {
     Rect destination;
-    int sourceY;
+    int sourceX, sourceY;
 };
 
 // Requires a complete previous framebuffer in the same pixel format.

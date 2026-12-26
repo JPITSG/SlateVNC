@@ -18,7 +18,7 @@ GitHub runs all of them on Windows and Linux for every push. The page of each ru
 
 - Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups and the time available for a repaint after input at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
 - The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Hextile, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
-- Palette tests alternate 2 to 16 colors with ordinary pixels on the same connection. They check odd widths, row padding, channel order, cursor blending and the decoded colors. The loopback client also compares Hextile, Tight, Zlib and ZRLE against Raw in both byte orders of RGB565, checks all 256 intensities of each channel and exercises indexed and true-color 8-bit output.
+- Palette tests alternate 2 to 16 colors with ordinary pixels on the same connection. Tight tests also cover 17, 255, 256 and 257 colors, including a return to ordinary pixels and colors that coincide after conversion to RGB565. They check odd widths, row padding, channel order, cursor blending and the decoded colors. The loopback client also compares Hextile, Tight, Zlib and ZRLE against Raw in both byte orders of RGB565, checks all 256 intensities of each channel and exercises indexed and true-color 8-bit output.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - **wire_encrypted** runs the wire tests again over TLS, with OpenSSL as the viewer. It also checks that a viewer asking for an open connection, RFB 3.3, another VeNCrypt version or subtype, TLS 1.1 or a cipher without AES-GCM never reaches the password. It compares the certificate's key with the one the server reports, delivers a handshake one byte at a time and splits messages across records. A changed byte must end the session without its input taking effect. Another test sends 4,320 key events while three 4K updates arrive, then checks every pixel and the order of every event.
@@ -37,7 +37,7 @@ GitHub runs all of them on Windows and Linux for every push. The page of each ru
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
 - The fragmented update test makes 128 separate changes and compares every pixel received by a Tight viewer with a second viewer using Raw. It alternates incremental updates with forced partial refreshes to check that the server remembers the unchanged parts of each tile.
 - An RGBX viewer advertises ZRLE, Hextile, Zlib, RRE, CopyRect, Raw, DesktopSize and LastRect. It checks every pixel against Raw through upward and downward scrolls, a one-pixel edit, a translucent pointer, separate panels, changes of format and compression, bursts of 35 separate rectangles and 128 neighboring changes that must arrive in at most eight. The same Zlib decoder handles both serial and parallel batches.
-- CopyRect tests include a skipped frame, a gap between shared displays and changes of monitor identity and layout generation. The startup test sends a second full request while the first frame is blocked on the socket, then checks with a Fence that a later refresh still receives its own response.
+- CopyRect tests include sideways and diagonal moves, edits within shifted areas, overlapping sources, a skipped frame, a gap between shared displays and changes of monitor identity and layout generation. The probe test repeats a pan with CopyRect disabled and enabled. The startup test sends a second full request while the first frame is blocked on the socket, then checks with a Fence that a later refresh still receives its own response.
 - Pointer tests switch to a layout with the same outer bounds, a hidden middle screen and an offset right screen. They check stale input, negative coordinates, edges, clicks and scrolling in gaps, and a held button crossing a gap. A software cursor extending past a shared edge must leave the gap black.
 - The distribution test stages four versions in a temporary directory, including a change from patch 9 to 10. It checks which files survive, verifies the hashes, and ensures that rebuilding and switching to Debug leave the two older releases intact.
 - On Windows, the **updates** test checks the published executable with the same Windows verification code as the app. It tests changed signatures, truncation, corrupted images, version mismatches, ignored releases, reinstall and downgrade decisions, and malformed helper arguments. It also checks synthetic Program Files permissions, including inherited TrustedInstaller access, untrusted owners and unsafe write grants. It verifies distinct explanations for file and folder ownership, administrator approval, disk errors, HTTP responses and WinHTTP failures. Disabling staging keeps the published executable intact while building the test targets.
@@ -127,7 +127,7 @@ Type `large` in the fixture terminal and repeat the original loop to check a 384
 
 To test encryption, run `build/test/slate_fixture 15999 view-only tls`. The second line of output is the `pin-sha256` value that a viewer should show. TigerVNC 1.7.0 and 1.16.2 on Linux connected to this fixture, and 1.16.2 displayed the same value. Version 1.16.2 asked twice on the first connection and not at all on the second. Version 1.7.0 asks about the host name every time.
 
-For a scrolling test, type `page` before connecting. Then use `down`, `up` and `edit` to scroll the content inside fixed margins. The last command also edits one pixel inside the moved area. Use `panels` to change the two sides while leaving the center of the desktop still, or `detail` for a high-detail image.
+For a scrolling test, type `page` before connecting. Then use `down`, `up` and `edit` to scroll the content inside fixed margins. The last command also edits one pixel inside the moved area. Follow with `pan` to move sideways, then `drag` for a diagonal shift with a small edit. On the initial 131 × 75 desktop, `shades` draws a grayscale ramp and `accent` adds a 257th color. Use `panels` to change the two sides while leaving the center of the desktop still, or `detail` for a high-detail image.
 
 ## Measuring a running server
 
@@ -143,7 +143,7 @@ The probe connects as a shared viewer. It sends no input or clipboard data. It d
 - **From connection start** reports elapsed time to the successful authentication result, the first byte of the framebuffer update and the complete first frame. This includes address resolution, TCP setup, RFB negotiation and client processing. To measure capture startup, disconnect other viewers and let capture go idle first.
 - **First refresh** starts when the probe sends its first request and encoding selection in one write immediately after ServerInit. This write also requests the selected pixel format if the server offered a different one. The default is 32-bit true color. Capture may already be underway. The probe negotiates Fence afterwards so its round trip is separate from startup.
 - Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
-- Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
+- Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins. Add `--copyrect` with `--observe` to let the server reuse pixels and count how many it copies. To compare traffic, repeat the same scrolling or panning motion with and without `--copyrect`.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
 
 To measure the transition from the first frame to live updates, run this command while a shared display shows continuous motion.
@@ -153,6 +153,92 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Responsiveness in 1.0.40
+
+The Windows x64 release builds alternated on a shared host running Wine 5.0.2. The app captured a virtual display with GDI. A viewer connected over TCP loopback. Times are in milliseconds and exclude physical display latency. Use the [latency probe](#measuring-a-running-server) to check a particular PC and connection. Native Windows and GPU capture can give different results.
+
+### Moving text
+
+A 1728 × 912 pane of shaded text moved within a 1920 × 1080 desktop at the default 60 fps limit. The viewer used full-color Tight, CopyRect and TLS. The timer ran from the command to repaint until receipt of the last byte needed to reproduce the pane. The viewer decoded and checked every pixel. If capture caught a repaint partway through, the time includes the additional request to finish it.
+
+Each cell gives the median for **1.0.39 → 1.0.40**. After warmups there were 48 trials per move and build on loopback, 36 with a simulated 25 Mbit/s link and 16 at 5 Mbit/s. The two limits applied in both directions with 30 and 80 ms added round trip respectively.
+
+| Move | Loopback | 25 Mbit/s | 5 Mbit/s |
+| --- | ---: | ---: | ---: |
+| Scroll down | 20.8 → 16.1 | 49.4 → 48.4 | 146.5 → 136.8 |
+| Scroll up | 15.1 → 17.1 | 57.5 → 54.6 | 185.7 → 173.4 |
+| Scroll with a one-pixel edit | 17.9 → 13.7 | 107.4 → 47.7 | 420.8 → 136.4 |
+| Pan sideways by 53 pixels | 27.1 → 16.1 | 179.6 → 41.1 | 802.7 → 100.7 |
+| Move diagonally with an edit | 22.2 → 15.6 | 184.2 → 46.0 | 823.7 → 132.9 |
+
+At 25 Mbit/s, the median horizontal update shrank from 445,996 to 7,018 bytes. Both versions already copied ordinary vertical scrolls. Gains there were smaller and timing varied. The 95th percentile for scrolling down at 25 Mbit/s rose from 58.1 to 63.1 ms.
+
+For sustained motion, the pane moved one pixel at a time for eight seconds, reversing halfway through. A single pixel changed on the return trip. The application painted 30 times per second. The viewer requested its next update after decoding and checking the previous one. Only distinct images matching the entire pane counted. The rate includes the wait for the final image.
+
+| Simulated link | Images/s 1.0.39 | Images/s 1.0.40 | Last repaint to decoded image 1.0.39 | Last repaint to decoded image 1.0.40 |
+| --- | ---: | ---: | ---: | ---: |
+| 25 Mbit/s, 30 ms round trip | 5.2 | 25.8 | 242 ms | 48 ms |
+| 5 Mbit/s, 80 ms round trip | 1.2 | 11.0 | 1,099 ms | 130 ms |
+
+Each figure is the median of four runs per build. With ContinuousUpdates enabled, the server could send changes as they arrived. The viewer received all 240 distinct positions in every 1.0.40 run at both link speeds. The median for 1.0.39 was 68 positions at 25 Mbit/s and 26 at 5 Mbit/s. These results depend on viewer buffering and the simulated link.
+
+CopyRect makes a large difference here. Repeating the 53-pixel pan on 1.0.40 at 25 Mbit/s took a median of 151 ms with CopyRect disabled in the viewer and 42 ms with it enabled, over ten trials each.
+
+### Input during motion
+
+While the pane kept moving at 30 Hz, the viewer sent a key press or click immediately after decoding an update and continued requesting incremental updates. Each event switched an 84 × 47 block below the pane between black and white. The timer stopped when the viewer decoded the entire changed block.
+
+| Simulated link | Events per build | Median 1.0.39 | Median 1.0.40 | 95th percentile 1.0.39 | 95th percentile 1.0.40 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 25 Mbit/s, 30 ms round trip | 64 | 378 | 70 | 393 | 78 |
+| 5 Mbit/s, 80 ms round trip | 24 | 1,653 | 185 | 1,693 | 228 |
+
+Most of the gain came from getting the updated screen back to the viewer. At 25 Mbit/s, the test window reported repainting after about 16 ms in both builds. The median amount of screen data received while waiting fell from 905 kB to 1.6 kB.
+
+### Input on a quiet desktop
+
+After a quiet interval, the viewer sent a key press or click and waited for a changed pixel. The test application delayed its repaint by 0 to 23 ms. Each row covers 1,056 events per build and includes that delay.
+
+| Display and connection | Limit | Median 1.0.39 | Median 1.0.40 | 95th percentile 1.0.39 | 95th percentile 1.0.40 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1280 × 720, plain | 30 fps | 22.47 | 21.52 | 51.35 | 42.71 |
+| 1280 × 720, plain | 60 fps | 19.51 | 17.54 | 37.71 | 37.00 |
+| 1600 × 900, TLS | 30 fps | 28.09 | 24.60 | 54.59 | 47.57 |
+| 1600 × 900, TLS | 60 fps | 22.49 | 20.37 | 40.29 | 40.78 |
+
+The extra GDI reads cost about one percentage point of one CPU core at 60 fps. During these tests the app process used 11.5% → 12.5% at 1280 × 720 and 18.6% → 19.5% at 1600 × 900. These figures exclude the viewer and the Wine server.
+
+The 90, 120 and 144 fps limits keep their existing capture schedule. Repeating both display tests at those limits with 264 events per build and setting gave median differences of up to 1.2 ms in either direction.
+
+### First image on a limited link
+
+The 1920 × 1080 text page used 228 shades of gray. A fresh viewer connected to the running app with TLS and full-color Tight after 340 ms without viewers. First image starts with RFB negotiation on an open TCP connection and includes authentication. Refresh starts with a full request on that connection. Both stop at the last byte received.
+
+| Simulated link | Trials per build | First image 1.0.39 | First image 1.0.40 | Refresh 1.0.39 | Refresh 1.0.40 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 25 Mbit/s, 30 ms round trip | 10 | 479 | 391 | 209 | 123 |
+| 5 Mbit/s, 80 ms round trip | 6 | 1,663 | 1,228 | 967 | 532 |
+
+The median first image shrank from about 552 kB to 280 kB. Authentication time changed little. Savings depend on content. On a separate test server with 1,527 colors of text and background, the first image at 25 Mbit/s took 546 → 548 ms over eight trials per build.
+
+On unrestricted loopback the effect was less clear. The first test alternated app launches, with 40 connections per launch across five encoding and color combinations. Host load varied substantially. Full-color Tight with TLS took 23.69 → 31.81 ms from connection start through first image. A repeat paired adjacent connections to the two builds, alternating which went first. The median was 17.30 → 15.99 ms and the 95th percentile was 23.88 → 27.75 ms. Each test included 48 connections per build for this combination. The paired test also measured 96 full refreshes per build at 4.63 → 3.63 ms.
+
+### Full refreshes and multiple viewers
+
+A Windows test server with the image already prepared sent full updates over plain TCP loopback. The viewer opened 25 connections and requested three additional refreshes on each. Median refresh times varied with the image and the requested encoding.
+
+| Image | Encoding | 1.0.39 | 1.0.40 |
+| --- | --- | ---: | ---: |
+| 1920 × 1080 editor with an inset photo | Tight | 11.85 | 7.59 |
+| Same editor | ZRLE | 14.67 | 9.61 |
+| 2192 × 1464 app screenshot | Tight | 3.24 | 3.43 |
+| 3840 × 1200 mixed desktop | Raw | 6.31 | 4.14 |
+| Same desktop | Raw RGB565 | 5.58 | 2.93 |
+
+Raw used the same number of bytes in both builds. With five viewers refreshing the mixed desktop and a sixth requesting a single pixel over TLS, neither build consistently finished the full batch faster. On the same Windows test server, all 2,016 key and pointer events arrived in order across both builds, including while viewers held up large Raw writes.
+
+In a separate 27-minute run on 1.0.40, six encrypted viewers shared a 1024 × 768 desktop through the simulated service link. One supplied the Raw reference. The others skipped frames, switched pixel formats and encodings, requested partial regions and reconnected 208 times. All 16,716 decoded updates matched the reference at the requested precision, including 108,707 CopyRect rectangles. A separate Linux replay checked 10,500 randomized moves and edits with address and undefined behavior sanitizers.
 
 ## Responsiveness in 1.0.39
 
@@ -169,7 +255,7 @@ A separate test ran the release executables with GDI on a 1280 × 720 virtual di
 | 30 fps | 30.53 | 24.86 | 50.58 | 51.63 |
 | 60 fps | 22.15 | 21.71 | 38.33 | 37.19 |
 
-Only the 30 fps GDI path checks for an earlier repaint. The median improved there, though the 95th percentile rose by about 1 ms. The default 60 fps result changed little. The viewer also tried to connect as soon as the port opened. Four of eight launches needed a retry in 1.0.38. All eight connected on the first attempt in 1.0.39.
+In 1.0.39 only the 30 fps GDI path checked for an earlier repaint. The median improved there, though the 95th percentile rose by about 1 ms. The default 60 fps result changed little. The viewer also tried to connect as soon as the port opened. Four of eight launches needed a retry in 1.0.38. All eight connected on the first attempt in 1.0.39.
 
 ### Service and reconnects
 
@@ -459,10 +545,13 @@ build/test/slate_bench --wide
 build/test/slate_bench --wide --rgb565
 build/test/slate_bench --photo
 build/test/slate_bench --patches
+build/test/slate_bench --motion
 build/test/slate_bench --link
 ```
 
-With a multi-configuration generator, run the executable from the Release subdirectory. The `--link` option measures the [service handoff](#service-handoff). The default run measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. Add `--rgb565` to any encoder run to request 16-bit pixels. This omits the canvas row, which requires RGBX. The benchmark generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
+With a multi-configuration generator, run the executable from the Release subdirectory. The `--link` option measures the [service handoff](#service-handoff). The default run measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. Add `--rgb565` to any encoder run to request 16-bit pixels. This omits the canvas row, which requires RGBX. The benchmark generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write for these tests. Each case has two warmups and 30 measured samples.
+
+Use `slate_bench --motion` to repeat the scrolling and panning workload with Tight and ZRLE. This test times the CopyRect search and encoding together, starting with the changed regions. It reports the mean bytes sent and pixels copied on the viewer for each step on a 1024 × 768 desktop. The sequence matches the fixture commands `down`, `up`, `edit`, `down`, `pan`, `drag`, `down` after `page`. The two later `down` steps are labeled `clear` and `return` to distinguish them from the first. Use `--motion --rgb565` for the same sequence in 16-bit color.
 
 One run of the original 1.0.0 Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
 

@@ -36,7 +36,7 @@ Click the eye in **Password · saved** to check your password. Click it again to
 | Check connections | Look at the viewer count and **Activity** log. The tray icon flashes red while a viewer is connected. |
 | Disconnect viewers | Click **Disconnect all** to leave the server listening, or **Stop server** to stop accepting connections. |
 | Run in the background | Click **X** or press **Esc** to minimize to the system tray. Viewers stay connected. Click the tray icon to reopen the window, or right-click it and choose **Exit** to quit. |
-| Adjust performance | Stop the server to change **GPU capture** or the frame rate limit. Start with the default 60 fps and use Tight encoding with full color in the viewer. |
+| Adjust performance | Stop the server to change **GPU capture** or the frame rate limit. Start with the default 60 fps and use full-color Tight in the viewer. Enable CopyRect if the viewer offers it. |
 
 <details>
 <summary>See an active encrypted, view-only session</summary>
@@ -86,7 +86,7 @@ Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under
 ## Capture and compatibility
 
 - **Lossless updates.** Full-color mode preserves captured RGB values. Slate VNC can send a change as small as one pixel and compresses large Tight, ZRLE and Zlib updates on up to four threads.
-- **Fast scrolling.** Viewers that support CopyRect can reuse pixels they already have. Slate VNC verifies the moved area before copying it and sends new rows separately.
+- **Scrolling and panning.** Viewers that support CopyRect can reuse pixels when content moves vertically, sideways or diagonally. Slate VNC checks the moved pixels and sends newly exposed areas and edits separately.
 - **GPU capture.** Slate VNC can keep sending desktop changes with GDI while GPU capture starts. Each compatible display switches to DXGI Desktop Duplication when its first full image is ready. Rotated or unsupported displays stay on GDI. Frame rate limits range from 30 to 144 fps.
 - **Standard VNC.** The server supports RFB 3.3, 3.7, and 3.8 over TCP, optional VeNCrypt TLS encryption, and Raw, Hextile, Zlib, ZRLE, lossless Tight, CopyRect and solid RRE fills.
 

@@ -255,15 +255,46 @@ struct Writer {
     }
 };
 
-// Tight and ZRLE can both send a small palette once, then compress
-// indices. Use only exact RGB matches. A collision or a seventeenth
-// color just means using the ordinary pixels instead.
+// Tight allows 256 colors, enough for every shade of gray in text.
+// Small areas and ZRLE tiles use at most 16. A collision or a full
+// table means using ordinary pixels for the whole rectangle.
 struct Palette {
-    Pixel colors[16];
+    Pixel colors[256];
     int count = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    // Once we know two colors, check 16 pixels at a time. Leave the
+    // entire group to the scalar loop if a third color appears in it.
+    int binary(const Pixel* row, int w, Byte* out) const {
+        const auto bg = _mm_set1_epi32(int(colors[0]));
+        const auto fg = _mm_set1_epi32(int(colors[1]));
+        int x = 0;
+        for (; x <= w - 16; x += 16) {
+            __m128i hit[4];
+            auto valid = _mm_set1_epi32(-1);
+            for (int i = 0; i < 4; ++i) {
+                auto p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x + 4 * i));
+                auto rgb = _mm_and_si128(p, _mm_set1_epi32(0xffffff));
+                hit[i] = _mm_cmpeq_epi32(rgb, fg);
+                valid = _mm_and_si128(valid, _mm_or_si128(_mm_cmpeq_epi32(rgb, bg), hit[i]));
+            }
+            if (_mm_movemask_epi8(valid) != 0xffff) break;
+            auto left = _mm_packs_epi32(hit[0], hit[1]);
+            auto right = _mm_packs_epi32(hit[2], hit[3]);
+            auto indices = _mm_sub_epi8(_mm_setzero_si128(), _mm_packs_epi16(left, right));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), indices);
+        }
+        return x;
+    }
+#endif
+    template <int limit = 16>
     bool index(const Pixel* src, int w, int h, int pitch, Byte* out, const Writer& writer) {
-        // Each entry holds the RGB value and a one-based index in the high byte.
-        Pixel slots[256]{};
+        constexpr int bits = limit == 16 ? 8 : 10;
+        const bool reduced = writer.f.red < 255 || writer.f.green < 255 || writer.f.blue < 255;
+        unsigned codes[limit];
+        Pixel slots[1 << bits];
+        Byte indices[1 << bits];
+        // No RGB value has a set high byte, so even black can be a key.
+        std::fill_n(slots, 1 << bits, 0xffffffffu);
         for (int y = 0; y < h; ++y) {
             const auto* row = src + y * pitch;
             if (y && !std::memcmp(row, row - pitch, w * sizeof(Pixel))) {
@@ -271,25 +302,31 @@ struct Palette {
                 out += w;
                 continue;
             }
-            for (int x = 0; x < w; ++x) {
-                Pixel color = row[x] & 0xffffff;
-                auto& slot = slots[(color * 2654435761u) >> 24];
-                if (!slot || (slot & 0xffffff) != color) {
-                    if (slot || count == 16) return false;
-                    colors[count++] = color;
-                    slot = color | (unsigned(count) << 24);
-                }
-                *out++ = Byte((slot >> 24) - 1);
+            int x = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (count == 2) {
+                x = binary(row, w, out);
+                out += x;
             }
-        }
-        // Narrow channels can map two distinct source colors to the same
-        // value. Use ordinary pixels if the palette would have duplicates.
-        if (writer.f.red < 255 || writer.f.green < 255 || writer.f.blue < 255) {
-            unsigned codes[16];
-            for (int i = 0; i < count; ++i) {
-                unsigned value = writer.color(colors[i]);
-                if (std::find(codes, codes + i, value) != codes + i) return false;
-                codes[i] = value;
+#endif
+            for (; x < w; ++x) {
+                Pixel color = row[x] & 0xffffff;
+                unsigned k = (color * 2654435761u) >> (32 - bits);
+                if (slots[k] != color) {
+                    if (slots[k] != 0xffffffffu || count == limit) return false;
+                    slots[k] = color;
+                    int index = count;
+                    if (reduced) {
+                        // Different source colors can round to the same
+                        // output. Reuse its first palette entry in that case.
+                        auto code = writer.color(color);
+                        index = int(std::find(codes, codes + count, code) - codes);
+                        if (index == count) codes[index] = code;
+                    }
+                    indices[k] = Byte(index);
+                    if (index == count) colors[count++] = color;
+                }
+                *out++ = indices[k];
             }
         }
         return count >= 2;
@@ -557,7 +594,9 @@ bool detailed(const Tile& tile, Rect part) {
         int x = part.x % tileSize + i * (part.w - 4) / 3;
         int y = part.y % tileSize + i * (part.h - 1) / 3;
         const auto* p = tile.data + y * tileSize + x;
-        if (!std::memcmp(p, p + 1, 3 * sizeof(Pixel))) return false;
+        // A text edge can divide a probe into two flat pairs. Treat it
+        // as UI so it doesn't split an adjacent photo into tiny panels.
+        if (!((p[0] ^ p[1]) & 0xffffff) || !((p[2] ^ p[3]) & 0xffffff)) return false;
     }
     return true;
 }
@@ -672,7 +711,8 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
         bool indexed = false;
         if (writer.tryPalette(size)) {
             data.resize(size);
-            indexed = palette.index(src, r.w, r.h, r.w, data.data(), writer);
+            indexed = size >= 4096 ? palette.index<256>(src, r.w, r.h, r.w, data.data(), writer)
+                                   : palette.index(src, r.w, r.h, r.w, data.data(), writer);
         }
         if (indexed) {
             packet.u8(control | 0x40); // Basic with an explicit filter.
@@ -797,7 +837,10 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
     // offset the history lost where another worker takes over the stream.
     const int batchPixels = encoding == Tight ? 24576 : 65536;
     auto first = take(4096);
-    const auto count = unsigned(workers.size());
+    // Two workers can convert upcoming Raw strips while the sender
+    // writes the previous one. More would mostly compete for memory.
+    auto count = unsigned(workers.size());
+    if (encoding == Raw) count = std::min(count, 2u);
     unsigned pending = 0;
     auto submit = [&](unsigned index) {
         if (!workers[index]) workers[index] = std::make_unique<Worker>(int(index), *this);
@@ -920,7 +963,7 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
     packet.update(count);
     for (auto& copy : extras.copies) {
         packet.rect(copy.destination, CopyRect);
-        packet.u16(copy.destination.x);
+        packet.u16(copy.sourceX);
         packet.u16(copy.sourceY);
     }
     if (shape) cursor(frame.cursor, fmt);
@@ -930,12 +973,13 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         send(packet, false);
         packet.clear();
     }
-    if (encoding != Raw && encoding != Hextile && chunks.size() >= 2) {
+    if (encoding != Hextile && (encoding != Raw || extras.allowRawWorkers) && chunks.size() >= 2) {
         int total = 0;
         for (Rect r : chunks)
             total += r.w * r.h;
-        if (total >= (encoding == Tight ? 49152 : 131072))
-            return parallel(frame, chunks, encoding, fmt, !localCursor, mode, send);
+        // Raw needs a large transfer to outweigh thread startup and handoff.
+        const int minimum = encoding == Raw ? 768 * 1024 : encoding == Tight ? 49152 : 131072;
+        if (total >= minimum) return parallel(frame, chunks, encoding, fmt, !localCursor, mode, send);
     }
     for (size_t i = 0; i < chunks.size(); ++i) {
         rectangle(frame, chunks[i], encoding, fmt, !localCursor, mode);

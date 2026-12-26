@@ -426,6 +426,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             output.openGdi(l);
         Cadence cadence(fps, Clock::now());
         std::optional<Clock::time_point> retry;
+        bool lateInput = false;
         UINT acquireWait = 0;
         Clock::time_point gpuDeadline{};
         using Sources = std::vector<std::unique_ptr<Duplication>>;
@@ -553,6 +554,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 server.pause(2s)) {
                 paused = true;
                 retry.reset();
+                lateInput = false;
                 acquireWait = 0;
                 continue;
             }
@@ -570,21 +572,28 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             auto now = Clock::now();
             const auto cost = now - begin;
             const auto deadline = cadence.next(now, idleGpu);
-            // After a quiet GDI read we've already waited a full frame. Allow
-            // one earlier look if there's room before the next regular read.
+            // A quiet GDI read leaves room for an early check. Keep a
+            // late input pending through a missed early check, but only
+            // follow it up once and only if the regular read is quiet too.
+            const bool followUp = std::exchange(lateInput, false);
+            auto early = cadence.midpoint(now, cost);
             const bool listen = !regular && !published && !gpu && ready && !startup && cancel && inputEvent &&
-                                cadence.afterInput(now, cost) < deadline;
-            if (listen) listening = true;
-            const bool input = timer.waitUntil(deadline, cancel.value, listen ? inputEvent.value : nullptr);
-            if (listen) listening = false;
-            if (input && !stop.stop_requested()) {
-                const auto early = cadence.afterInput(Clock::now(), cost);
-                if (early < deadline) {
-                    retry = deadline;
-                    cadence = Cadence(fps, early);
-                }
-                timer.waitUntil(early, cancel.value);
+                                early < deadline;
+            if (!listen || !followUp) {
+                if (listen) listening = true;
+                const bool input =
+                    timer.waitUntil(deadline, cancel.value, listen ? inputEvent.value : nullptr);
+                if (listen) listening = false;
+                if (!input || stop.stop_requested()) continue;
+                const auto stamp = Clock::now();
+                early = cadence.afterInput(stamp, cost);
+                lateInput = cadence.mayMissPaint(stamp);
             }
+            if (early < deadline) {
+                retry = deadline;
+                cadence = Cadence(fps, early);
+            }
+            timer.waitUntil(early, cancel.value);
         }
         if (failed && follow)
             waitFor(cancel.value, 100ms); // Keep the viewers for the next desktop.

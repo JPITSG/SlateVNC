@@ -21,6 +21,7 @@ VERSION = b"RFB 003.008\n"
 ENCODINGS = {"tight": 7, "zrle": 16, "zlib": 6, "hextile": 5, "raw": 0}
 PIXEL_FORMAT = pack(">4B3H3Bxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 RGB565 = pack(">4B3H3Bxxx", 16, 16, 0, 1, 31, 63, 31, 11, 5, 0)
+COPY_RECT = 1
 FENCE = -312
 VENCRYPT, X509_VNC = 19, 261
 REQUEST = 0x80000000
@@ -44,12 +45,14 @@ def fence(flags):
 
 
 class Probe:
-    def __init__(self, sock, stream, rgb565=False):
+    def __init__(self, sock, stream, rgb565=False, copyrect=False):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = sock
         self.stream = stream
         self.pin = None
         self.count = 0
+        self.copyrect = copyrect
+        self.copied_pixels = 0
         self.format = RGB565 if rgb565 else PIXEL_FORMAT
         self.raw_bytes = 2 if rgb565 else 4
         self.tight_bytes = 2 if rgb565 else 3
@@ -127,8 +130,15 @@ class Probe:
             check(n <= 1048576)
             self.skip(n)
 
+    def encodings(self, name, *extensions):
+        ids = [ENCODINGS[name]]
+        if self.copyrect:
+            ids.append(COPY_RECT)
+        ids.extend(extensions)
+        return pack(">BxH" + "i"*len(ids), 2, len(ids), *ids)
+
     def set_encoding(self, name):
-        self.sock.sendall(pack(">BxHii", 2, 2, ENCODINGS[name], FENCE))
+        self.sock.sendall(self.encodings(name, FENCE))
 
     def enable_fence(self):
         check(self.message() == 248 and self.read(8) == fence(REQUEST | 1)[1:])
@@ -191,7 +201,7 @@ class Probe:
         x, y = (self.width - width) // 2, (self.height - height) // 2
         request = pack(">BBHHHH", 3, incremental, x, y, width, height)
         if encoding is not None:
-            request = pack(">BxHi", 2, 1, ENCODINGS[encoding]) + request
+            request = self.encodings(encoding) + request
         # Send SetPixelFormat (if needed), SetEncodings and the first request
         # in one write. Fence negotiation stays off the path to the first image.
         request = self.format_request + request
@@ -202,18 +212,26 @@ class Probe:
         check(self.message() == 0)
         first = now()
         n = unpack(">xH", self.read(3))[0]
-        area = 0
+        area = copied = 0
         for _ in range(n):
             w, h, kind = unpack(">4xHHi", self.read(12))
             area += w * h
             check(area <= self.width * self.height)
-            self.skip(self.payload(kind, w, h))
+            if kind == COPY_RECT:
+                check(self.copyrect and incremental, "Unexpected CopyRect")
+                sx, sy = unpack(">HH", self.read(4))
+                check(sx + w <= self.width and sy + h <= self.height, "Invalid CopyRect source")
+                copied += w * h
+            else:
+                self.skip(self.payload(kind, w, h))
+        self.copied_pixels += copied
         end = now()
         check(incremental or area == width * height, "Incomplete refresh")
         return (first - start) * 1000, (end - start) * 1000, self.count - size
 
     def observe(self, seconds):
         # The desktop may be completely idle. The wait is NOT input latency.
+        before = self.copied_pixels
         stop = now() + seconds
         samples = []
         while now() < stop:
@@ -227,6 +245,8 @@ class Probe:
             print("  Intervals including wait for change:", stats([s[1] for s in samples]))
             print("  First byte to last:", stats([s[1] - s[0] for s in samples]))
             print(f"  Median bytes={statistics.median(s[2] for s in samples):.0f}")
+            if self.copyrect:
+                print(f"  Pixels reused by CopyRect={self.copied_pixels - before:,}")
 
 
 def first_frame(probe, key, encoding, started):
@@ -239,11 +259,13 @@ def first_frame(probe, key, encoding, started):
 
 def connect(args):
     sock = socket.create_connection((args.host, args.port), timeout=10)
-    return contextlib.closing(Probe(sock, sock.makefile("rb", buffering=65536), args.rgb565))
+    return contextlib.closing(Probe(sock, sock.makefile("rb", buffering=65536),
+                                    args.rgb565, getattr(args, "copyrect", False)))
 
 
 def startup(args, key):
     auth, first, complete, changes = [], [], [], []
+    copied = 0
     for i in range(args.samples):
         if i:
             time.sleep(0.5)
@@ -258,6 +280,7 @@ def startup(args, key):
                 probe.sock.settimeout(args.observe)
                 try:
                     changes.append(probe.update(probe.width, probe.height, True)[0])
+                    copied += probe.copied_pixels
                 except socket.timeout:
                     pass  # A static desktop may never send another update.
     print("From connection start to authentication:", stats(auth))
@@ -267,6 +290,8 @@ def startup(args, key):
         print(f"Next incremental update received on {len(changes)}/{args.samples} connections")
         if changes:
             print("  Request to first byte including wait for change:", stats(changes))
+            if args.copyrect:
+                print(f"  Pixels reused by CopyRect={copied:,}")
 
 
 def measure(probe, key, args, started):
@@ -302,6 +327,7 @@ def main():
     parser.add_argument("--port", type=int, default=5900)
     parser.add_argument("--encoding", choices=ENCODINGS, default="tight")
     parser.add_argument("--rgb565", action="store_true", help="request 16-bit RGB565 pixels")
+    parser.add_argument("--copyrect", action="store_true", help="allow CopyRect during --observe")
     parser.add_argument("--startup", action="store_true", help="measure fresh connections only")
     parser.add_argument("--samples", type=int, default=10, help="requests per region or connections with --startup")
     parser.add_argument("--observe", type=float, default=0,

@@ -65,6 +65,7 @@ enum Encoding : int {
 bool supported(int encoding);
 struct UpdateExtras {
     bool zlib = false, rre = false;
+    bool allowRawWorkers = true;
     std::vector<ScrollCopy> copies;
     // Browser canvases usually decode on one thread in a scripting language.
     // Choose an encoding for each rectangle that needs little work there.

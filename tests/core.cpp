@@ -235,8 +235,40 @@ void testPalettes() {
     }
 }
 
+void testShades() {
+    // All 256 shades fit the Tight filter, with index 255 and a palette
+    // length byte of 255. One more color must use ordinary pixels.
+    const Rect screen{0, 0, 131, 75};
+    Composer source(selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"}), 1);
+    std::vector<Pixel> pixels(screen.w * screen.h);
+    Encoder encoder;
+    Viewer viewer(screen);
+    for (int colors : {2, 3, 17, 256, 257, 255, 2}) {
+        for (int i = 0; i < int(pixels.size()); ++i) {
+            int k = i % colors;
+            // A third color can turn up late in a vector of 16 indices.
+            if (colors == 3) k = i == 2 * screen.w + 27 ? 2 : i % 2;
+            pixels[i] = (Pixel(i) << 24) | (k == 256 ? 0xabcdef : k * 0x010101);
+        }
+        source.blit(screen, pixels.data(), screen.w * 4);
+        auto frame = source.publish();
+        CHECK(frame);
+        viewer.wire.clear();
+        encoder.update(*frame, {screen}, Tight, {}, true, false, false, [&](View bytes, bool last) {
+            CHECK(last);
+            viewer.wire.assign(bytes.begin(), bytes.end());
+        });
+        viewer.apply({});
+        for (auto& pixel : pixels)
+            pixel &= 0xffffff;
+        CHECK(viewer.image == pixels);
+        CHECK(bool(viewer.wire.at(16) & 0x40) == (colors <= 256));
+        if (colors <= 256) CHECK(viewer.wire.at(18) == colors - 1);
+    }
+}
+
 void testStreams() {
-    const Rect screen{0, 0, 1100, 700};
+    const Rect screen{0, 0, 1121, 703};
     std::mt19937 random(7);
     auto upTo = [&](int n) { return int(random() % n); };
     Composer source(selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"}), 1);
@@ -280,6 +312,11 @@ void testStreams() {
         UpdateExtras extras;
         int encoding = std::array{Raw, Hextile, Tight, Zlib, Zrle, Zrle, Zrle}[upTo(7)];
         if (connect) encoding = Zrle;
+        // Exercise Raw above the parallel threshold on the same connection
+        // as compressed frames, including a partial tile at both edges.
+        const bool rawRefresh = step % 12 == 1;
+        if (rawRefresh) encoding = Raw;
+        extras.allowRawWorkers = step % 24 < 12;
         if (connect || upTo(2)) {
             format.rs = 0;
             format.bs = 16;
@@ -289,7 +326,8 @@ void testStreams() {
         viewer->wire.clear();
         bool complete = false;
         encoder->update(
-            *frame, damage.take(*frame, screen, upTo(4) == 0, false), encoding, format, true, false, false,
+            *frame, damage.take(*frame, screen, upTo(4) == 0 || rawRefresh, false), encoding, format, true,
+            false, false,
             [&](View packet, bool last) {
                 CHECK(!complete && !packet.empty());
                 viewer->wire.insert(viewer->wire.end(), packet.begin(), packet.end());
@@ -386,6 +424,7 @@ void testCoalesce() {
 
 int main() {
     testPalettes();
+    testShades();
     testStreams();
     testCoalesce();
     testMessages();
@@ -396,9 +435,16 @@ int main() {
     for (int fps : {30, 60, 90, 120, 144}) {
         Cadence check(fps, start);
         auto normal = check.next(start, false);
-        CHECK(check.afterInput(start, 2ms) == (fps == 30 ? start + 9ms : normal));
+        auto period = normal - start;
+        auto paint = fps == 30 ? start + 9ms : fps == 60 ? start + period / 2 : normal;
+        CHECK(check.afterInput(start, 2ms) == paint);
         CHECK(check.afterInput(normal - 6ms, 1ms) == normal);
         CHECK(check.afterInput(start, 25ms) == normal);
+        CHECK(check.midpoint(start + 2ms, 2ms) == (fps <= 60 ? normal - period / 2 : normal));
+        CHECK(check.midpoint(normal - 3ms, 2ms) == normal);
+        CHECK(check.midpoint(start, period / 2) == normal);
+        CHECK(!check.mayMissPaint(normal - 17ms));
+        CHECK(check.mayMissPaint(normal - 16ms));
         CHECK(check.next(normal, false) == normal + (normal - start));
         Cadence cadence(fps, start);
         auto deadline = start;
@@ -526,39 +572,45 @@ int main() {
         Display right{L"r", L"R", L"2", {0, 3, 341, 313}};
         auto layout = selectDisplays({left, right}, {L"l", L"r"});
         Composer scroll(layout, 3);
-        auto draw = [&](int offset, Pixel pad) {
+        auto draw = [&](int dx, int dy, Pixel pad) {
             for (auto& display : layout.displays) {
                 Rect box = layout.local(display.bounds);
                 std::vector<Pixel> pixels(box.w * box.h);
                 for (int y = 0; y < box.h; ++y)
                     for (int x = 0; x < box.w; ++x)
-                        pixels[y * box.w + x] = pad | (unsigned(y + offset) << 10) | unsigned(x);
+                        pixels[y * box.w + x] = pad | ((unsigned(y + dy) & 1023) << 10) |
+                                                (unsigned(x + dx) & 1023) |
+                                                (display.id == L"l" ? 0x800000 : 0);
                 // Break one match at the end of a tile row. A copy must
                 // avoid the changed pixel even if its neighbors match.
-                if (offset == 41) pixels[63 * box.w + 63] ^= 1;
+                if (dy || dx) pixels[63 * box.w + 63] ^= 1;
                 scroll.blit(box, pixels.data(), box.w * 4);
             }
             return scroll.publish();
         };
-        auto base = draw(0, 0);
-        draw(17, 0);
-        auto now = draw(41, 0xff000000);
-        std::vector<Rect> pixels{layout.screen()};
-        auto copies = findScroll(*base, *now, false, pixels);
-        CHECK(!copies.empty());
-        for (auto copy : copies) {
-            Rect dst = copy.destination;
-            Rect src{dst.x, copy.sourceY, dst.w, dst.h};
-            CHECK(src.y == dst.y + 41);
-            std::vector<Pixel> original(src.w * src.h), moved(original.size());
-            base->read(src, original.data(), false);
-            now->read(dst, moved.data(), false);
-            for (size_t i = 0; i < original.size(); ++i)
-                CHECK(!((original[i] ^ moved[i]) & 0xffffff));
-            CHECK(std::any_of(layout.displays.begin(), layout.displays.end(), [&](const Display& display) {
-                Rect r = layout.local(display.bounds);
-                return intersect(src, r) == src && intersect(dst, r) == dst;
-            }));
+        auto base = draw(0, 0, 0);
+        draw(0, 17, 0); // Skip an intermediate snapshot.
+        auto now = base;
+        for (auto [dx, dy] : {std::pair{0, 41}, {17, 0}, {-31, 43}, {65, -17}, {12, 27}, {-33, -17}}) {
+            now = draw(dx, dy, 0xff000000);
+            std::vector<Rect> pixels{layout.screen()};
+            auto copies = findScroll(*base, *now, false, pixels);
+            CHECK(!copies.empty());
+            for (auto copy : copies) {
+                Rect dst = copy.destination;
+                Rect src{copy.sourceX, copy.sourceY, dst.w, dst.h};
+                CHECK(src.x == dst.x + dx && src.y == dst.y + dy);
+                std::vector<Pixel> original(src.w * src.h), moved(original.size());
+                base->read(src, original.data(), false);
+                now->read(dst, moved.data(), false);
+                for (size_t i = 0; i < original.size(); ++i)
+                    CHECK(!((original[i] ^ moved[i]) & 0xffffff));
+                CHECK(
+                    std::any_of(layout.displays.begin(), layout.displays.end(), [&](const Display& display) {
+                        Rect r = layout.local(display.bounds);
+                        return intersect(src, r) == src && intersect(dst, r) == dst;
+                    }));
+            }
         }
         Frame changed = *now;
         auto rejected = [&] {
@@ -571,6 +623,20 @@ int main() {
         changed.epoch = base->epoch;
         changed.layout.displays.front().id = L"replacement";
         CHECK(rejected());
+    }
+
+    // Nothing from the old picture can be reused. Leave the damage
+    // unchanged when the initial probes find no matching pixels.
+    {
+        Rect size{0, 0, 1024, 512};
+        Composer source(selectDisplays({{L"d", L"monitor", L"display", size}}, {L"d"}), 1);
+        auto before = source.publish();
+        std::vector<Pixel> picture(size.w * size.h, 0xabcdef);
+        source.blit(size, picture.data(), size.w * 4);
+        auto after = source.publish();
+        std::vector<Rect> pixels{size};
+        CHECK(findScroll(*before, *after, false, pixels).empty());
+        CHECK(pixels == std::vector<Rect>{size});
     }
 
     // Switch sources with different padding, then change one pixel and

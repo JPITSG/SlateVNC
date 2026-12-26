@@ -301,7 +301,7 @@ def test_probe():
         # A static desktop times out only the optional second request. The
         # probe must still measure the first frame and reconnect cleanly.
         args = SimpleNamespace(host="127.0.0.1", port=port, encoding="tight",
-                               samples=2, observe=0.05, rgb565=False)
+                               samples=2, observe=0.05, rgb565=False, copyrect=False)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             startup(args, KEY)
         assert "complete first frame: n=2" in output.getvalue()
@@ -373,6 +373,44 @@ def test_palettes():
             probe.set_encoding("tight")
             probe.enable_fence()
             assert probe.echo() >= 0
+        with connect(port) as s:
+            # All 256 shades fit one Tight palette. Check the fallback
+            # with a 257th color, then the merged entries in both RGB565
+            # byte orders. Keep the same streams across format changes.
+            stream = decoder(7)
+            for big in (None, 0, 1):
+                if big is not None:
+                    s.sendall(format565(big))
+                for cmd in ("shades", "accent", "shades"):
+                    signal(cmd)
+                    s.sendall(enc(7) + request(0, 0, 0, 131, 75))
+                    assert header(s) == (0, 0, 131, 75, 7)
+                    actual = decode(s, 7, stream, 131, 75, big is not None)
+                    target = [pack("<I", (i % 256) * 0x010101) for i in range(131*75)]
+                    if cmd == "accent":
+                        target[-1] = pack("<I", 0xabcdef)
+                    if big is not None:
+                        target = [pack(">H" if big else "<H", rgb565(*p[:3])) for p in target]
+                    assert actual == b"".join(target)
+
+
+def test_probe_copies():
+    with fixture("view-only") as (port, signal, _):
+        signal("page")
+        for enabled in (False, True):
+            args = SimpleNamespace(host="127.0.0.1", port=port, rgb565=False, copyrect=enabled)
+            with probe_connection(args) as probe:
+                assert probe.login(KEY) == (1024, 768)
+                probe.update(1024, 768, encoding="tight")
+                signal("pan")
+                probe.update(1024, 768, True)
+                assert (probe.copied_pixels > 500000) == enabled
+                probe.set_encoding("zrle")
+                probe.enable_fence()
+                start = probe.copied_pixels
+                signal("down")
+                probe.update(1024, 768, True)
+                assert (probe.copied_pixels - start > 500000) == enabled
 
 
 def test_probe_writes():
@@ -643,11 +681,11 @@ def test_rgbx_viewer():
         image = bytearray(width * height * 4)
         streams = {6: decoder(6), 16: decoder(16)}
 
-        def receive(sock, target, incremental=False, region=screen):
+        def receive(sock, target, incremental=False, region=screen, shift=None):
             sock.sendall(request(incremental, *region))
             assert read(sock, 2) == bytes(2)
             count = unpack(">H", read(sock, 2))[0]
-            kinds = []
+            kinds, copies = [], []
             for _ in range(count):
                 x, y, w, h, kind = unpack(">HHHHi", read(sock, 12))
                 assert w and h and x+w <= width and y+h <= height
@@ -657,6 +695,12 @@ def test_rgbx_viewer():
                     assert incremental and all(k == 1 for k in kinds)
                     sx, sy = unpack(">HH", read(sock, 4))
                     assert sx+w <= width and sy+h <= height
+                    if shift is not None:
+                        assert (sx-x, sy-y) == shift
+                    # Every source still contains pixels from the previous update.
+                    assert all(sx+w <= a or a+c <= sx or sy+h <= b or b+d <= sy
+                               for a, b, c, d in copies)
+                    copies.append((x, y, w, h))
                     # Snapshot the whole source before overwriting overlaps.
                     data = bytearray()
                     for row in range(sy, sy+h):
@@ -673,10 +717,15 @@ def test_rgbx_viewer():
                     pos = 4 * ((y + row) * width + x)
                     target[pos:pos+4*w] = data[row*4*w:(row+1)*4*w]
                 kinds.append(kind)
+            if shift is not None:
+                # One edit or the pointer may split the moved area into pieces.
+                dx, dy = shift
+                possible = (960-abs(dx)) * (672-abs(dy))
+                assert sum(w*h for _, _, w, h in copies) >= possible * 0.90
             return kinds
 
-        def check(incremental=True):
-            kinds = receive(client, image, incremental)
+        def check(incremental=True, shift=None):
+            kinds = receive(client, image, incremental, shift=shift)
             reference = bytearray(len(image))
             receive(raw, reference)
             assert image == reference
@@ -684,9 +733,11 @@ def test_rgbx_viewer():
 
         assert 6 in check(False)
         assert image[:4] == b"\x12\x34\x56\0"
-        for action in ("down", "up", "edit", "down"):
+        for action, shift in (("down", (0, 73)), ("up", (0, -113)), ("edit", (0, 73)),
+                              ("down", (0, 73)), ("pan", (53, 0)), ("drag", (-39, -31)),
+                              ("down", (-14, 73))):
             signal(action)
-            assert 1 in check()
+            assert 1 in check(shift=shift)
         # A partial refresh or a format reset invalidates the copy base.
         assert 1 not in receive(client, image, False, (0, 0, 32, 16))
         signal("up")
@@ -1433,6 +1484,7 @@ if __name__ == "__main__":
         test_encrypted_duplex()
     else:
         test_probe_writes()
+    test_probe_copies()
     test_palettes()
     test_word_streams()
     test_setup_delivery()

@@ -1068,6 +1068,10 @@ struct Server::Impl {
             UpdateExtras extras;
             extras.zlib = options.zlib;
             extras.rre = options.rre;
+            // Keep small requests responsive when several viewers share
+            // the memory bandwidth needed by large uncompressed updates.
+            if (options.encoding == Raw)
+                extras.allowRawWorkers = viewers.load(std::memory_order_relaxed) <= 2;
             if (options.copy && complete && previous && !full && area == screen && !parts.empty())
                 extras.copies = findScroll(*previous, *f, !options.cursor, parts);
             previous.reset();

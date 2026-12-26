@@ -9,20 +9,33 @@ class Cadence {
     Clock::duration interval;
     Time deadline;
 
+    // Only the 30 and 60 fps schedules leave two useful repaint windows.
+    // Budget the last read's cost and a millisecond of scheduling jitter.
+    Time ifRoom(Time early, Clock::duration cost) const {
+        using namespace std::chrono_literals;
+        return interval >= 16ms && early + cost + 1ms < deadline ? early : deadline;
+    }
+
   public:
     static constexpr auto idleInterval = std::chrono::milliseconds(4);
     Cadence(int fps, Time start)
         : interval(Clock::duration(std::chrono::seconds(1)) / fps), deadline(start) {}
 
-    // Give the application time to paint. Leave room for the last measured
-    // cost of capture and a millisecond of scheduling jitter.
     Time afterInput(Time now, Clock::duration cost) const {
         using namespace std::chrono_literals;
-        constexpr auto paint = 9ms;
-        // Only the 30 fps schedule leaves two such windows between reads.
-        if (interval < 2 * paint) return deadline;
-        const auto early = now + paint;
-        return early + cost + 1ms < deadline ? early : deadline;
+        const auto paint = std::min(interval / 2, Clock::duration(9ms));
+        return ifRoom(now + paint, cost);
+    }
+
+    // A regular read less than one 60 Hz refresh after input can precede
+    // the repaint. If still quiet, also look halfway to the next read.
+    bool mayMissPaint(Time input) const {
+        using namespace std::chrono_literals;
+        return deadline - input < 17ms;
+    }
+
+    Time midpoint(Time now, Clock::duration cost) const {
+        return ifRoom(std::max(now, deadline - interval / 2), cost);
     }
 
     Time next(Time now, bool idleGpu) {

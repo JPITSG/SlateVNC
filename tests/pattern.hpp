@@ -43,3 +43,22 @@ inline void patches(slate::Composer& source, unsigned seed) {
             source.blit({x, y, 60, 60}, patch.data(), 60 * 4);
         }
 }
+
+// A moving pane on a 1024 x 768 desktop. The fixed margins and pointer
+// stay still while the pane scrolls over a wider image.
+inline std::shared_ptr<const slate::Frame> scrollingPage(slate::Composer& source, int left, unsigned top,
+                                                         bool edit) {
+    constexpr slate::Rect pane{31, 41, 960, 672};
+    constexpr int pitch = pane.w + 64;
+    std::vector<slate::Pixel> pixels(pitch * pane.h);
+    for (int y = 0; y < pane.h; ++y) {
+        std::mt19937 noise(top + y + 1);
+        for (int x = 0; x < pitch; x += 8)
+            std::fill_n(pixels.data() + y * pitch + x, 8, noise() & 0xffffff);
+    }
+    if (edit) pixels[230 * pitch + left + 389] ^= 1;
+    source.blit(pane, pixels.data() + left, pitch * 4);
+    auto shape = std::make_shared<slate::CursorShape>(
+        slate::CursorShape{17, 21, 3, 5, std::vector<slate::Pixel>(17 * 21, 0x80e05212)});
+    return source.publish({517, 285, shape});
+}

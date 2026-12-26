@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     if (encrypted) s.identity = createIdentity();
     std::uint64_t epoch = 0;
     unsigned sequence = 0;
-    int top = 0;
+    unsigned top = 0;
     std::unique_ptr<Composer> image;
     auto create = [&](int w, int h, bool mixed = false) {
         Layout layout = selectDisplays({{L"d", L"Monitor", L"display", {-50, 20, w, h}}}, {L"d"});
@@ -138,27 +138,15 @@ int main(int argc, char** argv) {
         if (cmd == "large") create(3840, 2160);
         if (cmd == "wide") create(3840, 1200, true);
         if (cmd == "grid") create(1024, 512);
-        if (cmd == "page" || cmd == "down" || cmd == "up" || cmd == "edit") {
+        if (cmd == "page" || cmd == "down" || cmd == "up" || cmd == "edit" || cmd == "pan" || cmd == "drag") {
             if (cmd == "page") {
                 create(1024, 768);
                 top = 0;
-            } else {
-                top += cmd == "up" ? -113 : 73;
+            } else if (cmd != "pan") {
+                top += cmd == "up" ? -113 : cmd == "drag" ? -31 : 73;
             }
-            // A scrolling pane with fixed margins, a translucent pointer
-            // and an optional one-pixel change inside the moved area.
-            Rect pane{31, 41, 960, 672};
-            std::vector<Pixel> pixels(pane.w * pane.h);
-            for (int y = 0; y < pane.h; ++y) {
-                std::mt19937 noise(unsigned(top + y) + 1);
-                for (int x = 0; x < pane.w; x += 8)
-                    std::fill_n(pixels.data() + y * pane.w + x, 8, noise() & 0xffffff);
-            }
-            if (cmd == "edit") pixels[230 * pane.w + 389] ^= 1;
-            image->blit(pane, pixels.data(), pane.w * 4);
-            auto shape = std::make_shared<CursorShape>(
-                CursorShape{17, 21, 3, 5, std::vector<Pixel>(17 * 21, 0x80e05212)});
-            server().publish(image->publish({517, 285, shape}));
+            const int left = cmd == "pan" ? 53 : cmd == "drag" ? 14 : 0;
+            server().publish(scrollingPage(*image, left, top, cmd == "edit" || cmd == "drag"));
         }
         if (split && cmd == "interrupt") {
             // Stop a repaint of the page after the server has staged its first
@@ -219,6 +207,14 @@ int main(int argc, char** argv) {
                     colors[y * 131 + x] = 0x100000 + i % count * 0x050703;
                 }
             }
+            image->blit({0, 0, 131, 75}, colors.data(), 131 * 4);
+            if (auto frame = image->publish()) server().publish(std::move(frame));
+        }
+        if (cmd == "shades" || cmd == "accent") {
+            std::vector<Pixel> colors(131 * 75);
+            for (int i = 0; i < int(colors.size()); ++i)
+                colors[i] = (i & 255) * 0x010101;
+            if (cmd == "accent") colors.back() = 0xabcdef;
             image->blit({0, 0, 131, 75}, colors.data(), 131 * 4);
             if (auto frame = image->publish()) server().publish(std::move(frame));
         }
