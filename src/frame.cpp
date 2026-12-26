@@ -51,26 +51,9 @@ Rect Cursor::bounds() const {
 }
 
 void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
-    // Finish each tile before moving on. Following desktop rows instead
-    // would jump between distant tiles every 64 pixels.
-    for (int y = r.y, h; y < r.bottom(); y += h) {
-        h = std::min(tileSize - y % tileSize, r.bottom() - y);
-        for (int x = r.x, w; x < r.right(); x += w) {
-            w = std::min(tileSize - x % tileSize, r.right() - x);
-            const Pixel* src = tiles[(y / tileSize) * columns + x / tileSize]->data +
-                               (y % tileSize) * tileSize + x % tileSize;
-            Pixel* dst = out + std::size_t(y - r.y) * r.w + (x - r.x);
-            if (r.w == tileSize && w == tileSize) {
-                std::memcpy(dst, src, tileSize * h * sizeof(Pixel));
-                continue;
-            }
-            for (int row = 0; row < h; ++row, src += tileSize, dst += r.w)
-                if (w == tileSize) // A constant size compiles to a few vector moves.
-                    std::memcpy(dst, src, tileSize * sizeof(Pixel));
-                else
-                    std::memcpy(dst, src, w * sizeof(Pixel));
-        }
-    }
+    rows(r, [&](int offset, const Pixel* src, int count) {
+        std::memcpy(out + offset, src, count * sizeof(Pixel));
+    });
     if (!paintCursor || !cursor.shape) return;
     Rect c = cursor.bounds(), clip = intersect(c, r);
     for (int y = clip.y; y < clip.bottom(); ++y)
@@ -90,7 +73,8 @@ void Frame::read(Rect r, Pixel* out, bool paintCursor) const {
         }
 }
 
-Composer::Composer(const Layout& l, std::uint64_t epoch, std::size_t blankBytes) {
+Composer::Composer(const Layout& l, std::uint64_t epoch, std::size_t blankBytes, Input input)
+    : compare(input == Input::Capture) {
     if (!l.valid()) throw std::invalid_argument("Invalid display layout");
     frame.layout = l;
     frame.epoch = epoch;
@@ -143,7 +127,7 @@ void Composer::blit(Rect r, const void* source, int pitch) {
             int offset = (part.y - tile.y) * tileSize + (part.x - tile.x);
             // GDI supplies the entire display even when it is idle. Leave
             // identical regions alone unless an earlier write overlaps.
-            if (old && dest.dirty.empty()) {
+            if (compare && old && dest.dirty.empty()) {
                 int row = 0;
                 while (row < part.h && sameRow(old->data + offset + row * tileSize, in + row * pitch, part.w))
                     ++row;
@@ -213,9 +197,12 @@ std::shared_ptr<const Frame> Composer::publish(Cursor cursor) {
         auto& [t, dirty] = staging[i];
         if (old && dirty.empty()) continue;
         if (!t) t = std::make_shared<Tile>(); // Entire tile in a gap.
-        Rect delta = old ? changes(dirty, *t, *old)
-                         : intersect(screen, {(i % frame.columns) * tileSize, (i / frame.columns) * tileSize,
-                                              tileSize, tileSize});
+        Rect delta = dirty;
+        if (!old)
+            delta = intersect(
+                screen, {(i % frame.columns) * tileSize, (i / frame.columns) * tileSize, tileSize, tileSize});
+        else if (compare)
+            delta = changes(dirty, *t, *old);
         dirty = {};
         // Unchanged tiles remain private scratch for the next capture.
         if (delta.empty()) continue;
@@ -399,42 +386,50 @@ int scrollOffset(const Frame& before, const Frame& after, Rect box) {
     return *best >= 8 ? int(best - votes.begin()) - limit : 0;
 }
 
-// Find the largest rectangle of verified matches. Each column counts
-// consecutive matching rows. A stack of increasing heights finds the best
-// span ending at this row, even with a scrollbar or fixed header in the way.
+// Find the largest rectangle of verified matches. Scan down each column
+// to finish both tiles before moving on. Each group of rows counts the
+// width of its run so far. A stack of increasing widths gives the best
+// span ending here, even with a scrollbar or fixed header in the way.
 Rect matchingBand(const Frame& before, const Frame& after, Rect box, int dy) {
-    struct Bar {
-        int x, height;
+    constexpr int rows = 8;
+    auto matches = [&](int x, int y, int w, int h) {
+        // Whole rows of one tile can be verified in a single comparison.
+        if (w == tileSize && y % tileSize + h <= tileSize && (y + dy) % tileSize + h <= tileSize)
+            return sameRow(rowAt(before, x, y + dy), rowAt(after, x, y), w * h);
+        for (int i = 0; i < h; ++i)
+            if (!sameRow(rowAt(before, x, y + i + dy), rowAt(after, x, y + i), w)) return false;
+        return true;
     };
-    std::vector<int> heights(after.columns);
+    struct Bar {
+        int y, width;
+    };
+    std::vector<int> widths((box.h + rows - 1) / rows);
     std::vector<Bar> stack;
     Rect best;
-    for (int y = box.y; y < box.bottom(); y += 8) {
-        int h = std::min(8, box.bottom() - y);
+    for (int x = box.x; x < box.right();) {
+        int w = std::min(tileSize - x % tileSize, box.right() - x);
         stack.clear();
-        for (int x = box.x;;) {
-            int w = std::min(tileSize - x % tileSize, box.right() - x);
-            int height = 0;
-            if (w) {
-                int i = 0;
-                while (i < h && sameRow(rowAt(before, x, y + i + dy), rowAt(after, x, y + i), w))
-                    ++i;
-                auto& column = heights[x / tileSize];
-                column = i == h ? column + h : 0;
-                height = column;
+        for (int y = box.y;;) {
+            int h = std::min(rows, box.bottom() - y);
+            int width = 0;
+            if (h) {
+                auto& row = widths[(y - box.y) / rows];
+                row = matches(x, y, w, h) ? row + w : 0;
+                width = row;
             }
-            int left = x;
-            while (!stack.empty() && stack.back().height > height) {
+            int top = y;
+            while (!stack.empty() && stack.back().width > width) {
                 auto bar = stack.back();
                 stack.pop_back();
-                left = bar.x;
-                if ((x - left) * bar.height > best.w * best.h)
-                    best = {left, y + h - bar.height, x - left, bar.height};
+                top = bar.y;
+                if ((y - top) * bar.width > best.w * best.h)
+                    best = {x + w - bar.width, top, bar.width, y - top};
             }
-            if (!w) break;
-            if (height && (stack.empty() || stack.back().height < height)) stack.push_back({left, height});
-            x += w;
+            if (!h) break;
+            if (width && (stack.empty() || stack.back().width < width)) stack.push_back({top, width});
+            y += h;
         }
+        x += w;
     }
     return best;
 }

@@ -51,9 +51,23 @@ int main(int argc, char** argv) {
         benchmarkLink({0, 0, 3840, 2160});
         return 0;
     }
-    bool wide = argc == 2 && std::string_view(argv[1]) == "--wide";
-    bool fragmented = argc == 2 && std::string_view(argv[1]) == "--patches";
-    bool grainy = argc == 2 && std::string_view(argv[1]) == "--photo";
+    bool rgb565 = false;
+    std::string_view scene;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view option(argv[i]);
+        if (option == "--rgb565")
+            rgb565 = true;
+        else if (scene.empty() && (option == "--wide" || option == "--patches" || option == "--photo"))
+            scene = option;
+        else
+            return 2;
+    }
+    const bool wide = scene == "--wide", fragmented = scene == "--patches", grainy = scene == "--photo";
+    Format format;
+    if (rgb565) {
+        format = {16, 16, false, true, 31, 63, 31, 11, 5, 0};
+        std::puts("16-bit RGB565");
+    }
     Rect screen = fragmented ? Rect{0, 0, 1024, 512} : wide ? Rect{0, 0, 3840, 1200} : Rect{0, 0, 1920, 1080};
     Layout layout = selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"});
     Composer source(layout, 1);
@@ -73,6 +87,7 @@ int main(int argc, char** argv) {
     } modes[]{{"raw", Raw},     {"hextile", Hextile}, {"zlib", Zlib},
               {"tight", Tight}, {"zrle", Zrle},       {"canvas", Zrle, true}};
     for (auto [name, encoding, canvas] : modes) {
+        if (canvas && rgb565) continue;
         if ((wide || grainy || fragmented) && (encoding == Raw || encoding == Hextile)) continue;
         Encoder encoder;
         Damage viewer;
@@ -91,8 +106,8 @@ int main(int argc, char** argv) {
                 size_t size = 0;
                 auto start = Timer::now();
                 encoder.update(
-                    *frame, parts, encoding, canvas ? rgbx : Format{}, false, false, false,
-                    [&](View packet) {
+                    *frame, parts, encoding, canvas ? rgbx : format, false, false, false,
+                    [&](View packet, bool) {
                         if (i >= 2 && !size) first.push_back(elapsed(start));
                         size += packet.size();
                     },

@@ -300,7 +300,11 @@ void DesktopLink::show(Layout next, bool transient) {
     canvas.reset();
     staged = 0;
     server.layout(layout, ++epoch, transient);
-    if (layout.valid()) canvas = std::make_unique<Composer>(layout, epoch, server.viewers() ? 0 : spareTiles);
+    // ServerLink has already narrowed the changes. A full refresh or
+    // coarser rectangle is safe too, since every pixel in it is supplied.
+    if (layout.valid())
+        canvas = std::make_unique<Composer>(layout, epoch, server.viewers() ? 0 : spareTiles,
+                                            Composer::Input::Changes);
 }
 void DesktopLink::readPixels(Reader& m) {
     Rect r;

@@ -9,12 +9,19 @@
 #include <future>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace slate {
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
 namespace {
 using Clock = std::chrono::steady_clock;
+// Let a new configuration interrupt a delay even without a high-resolution timer.
+void waitFor(HANDLE cancel, std::chrono::milliseconds delay) {
+    if (!cancel || WaitForSingleObject(cancel, DWORD(delay.count())) == WAIT_FAILED)
+        std::this_thread::sleep_for(delay);
+}
+
 struct CaptureTimer {
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
@@ -23,21 +30,31 @@ struct CaptureTimer {
         if (timer) CloseHandle(timer);
         if (period) timeEndPeriod(1);
     }
-    void waitUntil(Clock::time_point deadline) {
+    // Return true only if a viewer's input interrupted the wait.
+    bool waitUntil(Clock::time_point deadline, HANDLE cancel, HANDLE input = nullptr) {
         using Tick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
         auto remaining = std::chrono::ceil<Tick>(deadline - Clock::now());
-        if (remaining <= Tick::zero()) return;
+        if (remaining <= Tick::zero()) return false;
+        HANDLE handles[]{timer, cancel, input};
+        DWORD count = !cancel ? 0 : input ? 2 : 1;
         if (timer) {
             LARGE_INTEGER due{};
             due.QuadPart = -remaining.count();
-            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) &&
-                WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0)
-                return;
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                auto result = WaitForMultipleObjects(count + 1, handles, FALSE, INFINITE);
+                if (result != WAIT_FAILED) return result == WAIT_OBJECT_0 + 2;
+            }
             CloseHandle(timer);
             timer = nullptr;
             period = timeBeginPeriod(1) == TIMERR_NOERROR;
         }
-        std::this_thread::sleep_until(deadline);
+        const auto delay = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+        if (count) {
+            auto result = WaitForMultipleObjects(count, handles + 1, FALSE, DWORD(delay.count()));
+            if (result != WAIT_FAILED) return result == WAIT_OBJECT_0 + 1;
+        }
+        std::this_thread::sleep_for(delay);
+        return false;
     }
 };
 
@@ -331,6 +348,10 @@ void Capture::wake() {
     std::lock_guard lock(idle);
     arrival.notify_all();
 }
+void Capture::afterInput() {
+    // The input thread may hold the server lock. Never wait for capture here.
+    if (listening.exchange(false)) SetEvent(inputEvent.value);
+}
 void Capture::ignore(Rect desktop) {
     std::lock_guard lock(idle);
     quiet = desktop;
@@ -358,6 +379,12 @@ void Capture::configure(const Layout& l, bool hardware, int fps, bool hold) {
     }
 }
 void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardware, int fps) {
+    // Stop can arrive in the middle of a frame interval or while
+    // waiting to retry on a new desktop.
+    Handle cancel(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    std::stop_callback interrupt(stop, [&] {
+        if (cancel) SetEvent(cancel.value);
+    });
     Selection ids;
     for (auto& d : l.displays)
         ids.insert(d.id);
@@ -390,7 +417,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         if (!current()) {
             if (stop.stop_requested()) return;
             if (!follow) server.disconnect();
-            std::this_thread::sleep_for(50ms);
+            waitFor(cancel.value, 50ms);
             continue;
         }
         CaptureTimer timer;
@@ -398,12 +425,14 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
         for (auto& output : outputs)
             output.openGdi(l);
         Cadence cadence(fps, Clock::now());
+        std::optional<Clock::time_point> retry;
         UINT acquireWait = 0;
         Clock::time_point gpuDeadline{};
         using Sources = std::vector<std::unique_ptr<Duplication>>;
         std::future<Sources> starting;
         bool failed = false, first = true, validate = true, ready = true, paused = false;
         while (!stop.stop_requested() && server.viewers()) {
+            const auto begin = Clock::now();
             if (!interactive()) {
                 failed = true;
                 break;
@@ -486,6 +515,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
             validate = false;
             accelerated = gpu;
             bool idleGpu = gpu == int(outputs.size());
+            bool published = false;
             if (ready) {
                 {
                     std::lock_guard lock(idle);
@@ -494,6 +524,7 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                 auto f = canvas.publish(pointer.get(l, outputs));
                 if (f) {
                     idleGpu = false;
+                    published = true;
                     server.publish(std::move(f));
                 }
                 if (paused) server.resume();
@@ -521,16 +552,42 @@ void Capture::loop(std::stop_token stop, Layout l, std::uint64_t id, bool hardwa
                              [](const Output& output) { return output.gpu && !output.gpu->ready; }) &&
                 server.pause(2s)) {
                 paused = true;
+                retry.reset();
                 acquireWait = 0;
                 continue;
             }
             // After a quiet poll, one DXGI output can wake on the next
             // presentation. Never let a quiet display delay another one.
             acquireWait = idleGpu && outputs.size() == 1 ? UINT(Cadence::idleInterval.count()) : 0;
-            if (!acquireWait) timer.waitUntil(cadence.next(Clock::now(), idleGpu));
+            if (acquireWait) continue;
+            // Keep the original deadline if the program hasn't repainted yet.
+            auto regular = std::exchange(retry, std::nullopt);
+            if (regular && !published) {
+                cadence = Cadence(fps, *regular);
+                timer.waitUntil(*regular, cancel.value);
+                continue;
+            }
+            auto now = Clock::now();
+            const auto cost = now - begin;
+            const auto deadline = cadence.next(now, idleGpu);
+            // After a quiet GDI read we've already waited a full frame. Allow
+            // one earlier look if there's room before the next regular read.
+            const bool listen = !regular && !published && !gpu && ready && !startup && cancel && inputEvent &&
+                                cadence.afterInput(now, cost) < deadline;
+            if (listen) listening = true;
+            const bool input = timer.waitUntil(deadline, cancel.value, listen ? inputEvent.value : nullptr);
+            if (listen) listening = false;
+            if (input && !stop.stop_requested()) {
+                const auto early = cadence.afterInput(Clock::now(), cost);
+                if (early < deadline) {
+                    retry = deadline;
+                    cadence = Cadence(fps, early);
+                }
+                timer.waitUntil(early, cancel.value);
+            }
         }
         if (failed && follow)
-            std::this_thread::sleep_for(100ms); // Keep the viewers for the next desktop.
+            waitFor(cancel.value, 100ms); // Keep the viewers for the next desktop.
         else if (failed && !stop.stop_requested()) {
             events.log("Desktop unavailable or locked. Viewers disconnected.");
             server.disconnect();

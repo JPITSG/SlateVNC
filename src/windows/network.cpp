@@ -24,10 +24,20 @@ struct Network final : Events {
     DesktopLink link{*this};
     std::shared_ptr<Pipe> channel;
     std::thread desktop;
+    std::mutex guard;
+    std::condition_variable_any activity;
     std::jthread watcher;
     explicit Network(const Text& pipe) : control(connectPipe(pipe)) {}
 
-    void log(std::string text) override { report(FromNetwork::Log, text); }
+    void log(std::string text) override {
+        // Each arrival and departure posts a log entry. Wake the tray
+        // reporter without waiting for the next traffic sample.
+        {
+            std::lock_guard lock(guard);
+            activity.notify_one();
+        }
+        report(FromNetwork::Log, text);
+    }
     void paste(std::string text) override { report(FromNetwork::Paste, text); }
     void report(FromNetwork kind, const std::string& text) {
         Message m(kind);
@@ -51,10 +61,14 @@ struct Network final : Events {
     void watch(std::stop_token stop, const std::string& address) {
         Stats sent;
         auto shown = Clock::now();
+        auto checkAddress = shown + 5s;
         bool lost = false;
-        for (unsigned tick = 1; !stop.stop_requested(); ++tick) {
-            std::this_thread::sleep_for(100ms);
-            if (tick % 5) continue;
+        for (;;) {
+            {
+                std::unique_lock lock(guard);
+                activity.wait_for(lock, stop, 500ms, [&] { return link.server.viewers() != sent.viewers; });
+            }
+            if (stop.stop_requested()) return;
             if (const auto now = link.server.stats(); now != sent) {
                 sent = now;
                 Message m(FromNetwork::Stats);
@@ -73,7 +87,8 @@ struct Network final : Events {
             }
             // A listener for one address stops working when that address goes
             // away, for instance with a VPN. Start over once it is back.
-            if (tick % 50) continue;
+            if (Clock::now() < checkAddress) continue;
+            checkAddress = Clock::now() + 5s;
             const bool here = assigned(address);
             if (here && lost) {
                 log("The address is back. Starting the server again.");

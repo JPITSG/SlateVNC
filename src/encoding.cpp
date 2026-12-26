@@ -1,5 +1,8 @@
 #include "encoding.hpp"
+#include <bit>
+#include <bitset>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <semaphore>
@@ -151,8 +154,45 @@ struct Writer {
     void put(Packet& p, const Pixel* row, int count) const {
         auto start = p.size();
         p.resize(start + bytes * count);
-        Byte* dst = p.data() + start;
-        if (rgb && bytes == 4) {
+        write(p.data() + start, row, count);
+    }
+    void put(Packet& p, const Frame& frame, Rect r) const {
+        auto start = p.size();
+        p.resize(start + bytes * r.w * r.h);
+        frame.rows(r, [&](int offset, const Pixel* row, int count) {
+            write(p.data() + start + offset * bytes, row, count);
+        });
+    }
+    void putTile(Packet& p, const Pixel* tile, int w, int h, int pitch) const {
+        if (w == pitch) return put(p, tile, w * h);
+        auto start = p.size();
+        p.resize(start + bytes * w * h);
+        for (int y = 0; y < h; ++y) {
+            auto* out = p.data() + start + y * w * bytes;
+            if (w == 16) // Common Hextile width.
+                write(out, tile + y * pitch, 16);
+            else
+                write(out, tile + y * pitch, w);
+        }
+    }
+    bool tryPalette(int area) const { return area >= 256 && f.color && (bytes == 3 || bytes == 2); }
+    void write(Byte* dst, const Pixel* row, int count) const {
+        if (f.color && f.bits == 16 && f.red == 31 && f.green == 63 && f.blue == 31 && f.rs == 11 &&
+            f.gs == 5 && f.bs == 0) {
+            // RGB565 is common on low-bandwidth links. Keep the usual
+            // rounding and pack whole words so the loop can vectorize.
+            for (int i = 0; i < count; ++i) {
+                unsigned v = row[i];
+                unsigned r = (((v >> 16) & 255) * 31 + 127) / 255;
+                unsigned g = (((v >> 8) & 255) * 63 + 127) / 255;
+                unsigned b = ((v & 255) * 31 + 127) / 255;
+                auto code = std::uint16_t((r << 11) | (g << 5) | b);
+                std::memcpy(dst + 2 * i, &code, 2);
+            }
+            if (f.big != (std::endian::native == std::endian::big))
+                for (int i = 0; i < count; ++i)
+                    std::swap(dst[2 * i], dst[2 * i + 1]);
+        } else if (rgb && bytes == 4) {
             // Browser canvases commonly request RGBX. Swap red and blue
             // without per-channel scaling and always clear the padding.
             for (int i = 0; i < count; ++i) {
@@ -183,49 +223,319 @@ struct Writer {
                 dst[1] = Byte(v >> 8);
                 dst[b] = Byte(v);
             }
-        } else
+        } else if (bytes == 1 && !f.color) {
+            for (int i = 0; i < count; ++i)
+                dst[i] = index(row[i]);
+        } else if (bytes == 1 && count >= 1024) {
+            // In a long run the viewer's 8-bit channel tables pay for
+            // themselves. Smaller rectangles use the same conversion below.
+            Byte red[256], green[256], blue[256];
+            for (unsigned i = 0; i < 256; ++i) {
+                red[i] = Byte(color(i << 16));
+                green[i] = Byte(color(i << 8));
+                blue[i] = Byte(color(i));
+            }
             for (int i = 0; i < count; ++i) {
-                unsigned r = (row[i] >> 16) & 255, g = (row[i] >> 8) & 255, b = row[i] & 255;
-                unsigned v = f.color ? (((r * f.red + 127) / 255) << f.rs) |
-                                           (((g * f.green + 127) / 255) << f.gs) |
-                                           (((b * f.blue + 127) / 255) << f.bs)
-                                     : (r & 224) | ((g >> 3) & 28) | (b >> 6);
-                v >>= offset;
+                auto p = row[i];
+                dst[i] = red[(p >> 16) & 255] | green[(p >> 8) & 255] | blue[p & 255];
+            }
+        } else {
+            for (int i = 0; i < count; ++i) {
+                unsigned v = (f.color ? color(row[i]) : index(row[i])) >> offset;
                 for (int j = 0; j < bytes; ++j)
                     *dst++ = Byte(v >> (8 * (f.big ? bytes - 1 - j : j)));
             }
+        }
+    }
+    static Byte index(Pixel v) { return Byte(((v >> 16) & 224) | ((v >> 11) & 28) | ((v >> 6) & 3)); }
+    unsigned color(Pixel v) const {
+        unsigned r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+        return (((r * f.red + 127) / 255) << f.rs) | (((g * f.green + 127) / 255) << f.gs) |
+               (((b * f.blue + 127) / 255) << f.bs);
     }
 };
-bool solid(const Pixel* src, int w, int h, int pitch) {
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x)
-            if ((src[y * pitch + x] ^ *src) & 0xffffff) return false;
+
+// Tight and ZRLE can both send a small palette once, then compress
+// indices. Use only exact RGB matches. A collision or a seventeenth
+// color just means using the ordinary pixels instead.
+struct Palette {
+    Pixel colors[16];
+    int count = 0;
+    bool index(const Pixel* src, int w, int h, int pitch, Byte* out, const Writer& writer) {
+        // Each entry holds the RGB value and a one-based index in the high byte.
+        Pixel slots[256]{};
+        for (int y = 0; y < h; ++y) {
+            const auto* row = src + y * pitch;
+            if (y && !std::memcmp(row, row - pitch, w * sizeof(Pixel))) {
+                std::memcpy(out, out - w, w);
+                out += w;
+                continue;
+            }
+            for (int x = 0; x < w; ++x) {
+                Pixel color = row[x] & 0xffffff;
+                auto& slot = slots[(color * 2654435761u) >> 24];
+                if (!slot || (slot & 0xffffff) != color) {
+                    if (slot || count == 16) return false;
+                    colors[count++] = color;
+                    slot = color | (unsigned(count) << 24);
+                }
+                *out++ = Byte((slot >> 24) - 1);
+            }
+        }
+        // Narrow channels can map two distinct source colors to the same
+        // value. Use ordinary pixels if the palette would have duplicates.
+        if (writer.f.red < 255 || writer.f.green < 255 || writer.f.blue < 255) {
+            unsigned codes[16];
+            for (int i = 0; i < count; ++i) {
+                unsigned value = writer.color(colors[i]);
+                if (std::find(codes, codes + i, value) != codes + i) return false;
+                codes[i] = value;
+            }
+        }
+        return count >= 2;
+    }
+};
+
+// Indices start at the high bit of each byte. Pad the end of each
+// row separately. Tight packs two-color data in place.
+template <int bits> int packIndices(Byte* dst, const Byte* src, int w, int h) {
+    constexpr int perByte = 8 / bits;
+    Byte* first = dst;
+    for (int y = 0; y < h; ++y, src += w) {
+        int x = 0;
+        for (; x <= w - perByte; x += perByte) {
+            unsigned byte = 0;
+            for (int i = 0; i < perByte; ++i)
+                byte = (byte << bits) | src[x + i];
+            *dst++ = Byte(byte);
+        }
+        if (x != w) {
+            unsigned byte = 0;
+            for (int shift = 8 - bits; x < w; ++x, shift -= bits)
+                byte |= src[x] << shift;
+            *dst++ = Byte(byte);
+        }
+    }
+    return int(dst - first);
+}
+
+bool indexedTile(Packet& dst, const Pixel* tile, int w, int h, int pitch, const Writer& writer) {
+    Palette palette;
+    Byte indices[tileSize * tileSize];
+    if (!palette.index(tile, w, h, pitch, indices, writer)) return false;
+    dst.u8(palette.count);
+    writer.put(dst, palette.colors, palette.count);
+    const int bits = palette.count == 2 ? 1 : palette.count <= 4 ? 2 : 4;
+    auto start = dst.size();
+    dst.resize(start + ((w * bits + 7) / 8) * h);
+    auto* out = dst.data() + start;
+    if (bits == 1)
+        packIndices<1>(out, indices, w, h);
+    else if (bits == 2)
+        packIndices<2>(out, indices, w, h);
+    else
+        packIndices<4>(out, indices, w, h);
     return true;
 }
+
+bool solid(const Pixel* src, int w, int h, int pitch) {
+    // Reject busy tiles cheaply, then check whole rows without a branch
+    // per pixel. The high byte is not part of the desktop color.
+    Pixel ref = *src;
+    if (((src[w - 1] ^ ref) | (src[w / 2] ^ ref)) & 0xffffff) return false;
+    for (int y = 0; y < h; ++y) {
+        Pixel changes = 0;
+        for (int x = 0; x < w; ++x)
+            changes |= src[y * pitch + x] ^ ref;
+        if (changes & 0xffffff) return false;
+    }
+    return true;
+}
+
+// One bit per non-background pixel. Skip gaps in text without a branch
+// at each pixel. SSE2 handles a full Hextile row in four comparisons.
+unsigned foregroundMask(const Pixel* row, int width, Pixel bg) {
+    unsigned mask = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (width == 16) {
+        for (int x = 0; x < 16; x += 4) {
+            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x));
+            const auto rgb = _mm_and_si128(pixels, _mm_set1_epi32(0xffffff));
+            const auto same = _mm_cmpeq_epi32(rgb, _mm_set1_epi32(int(bg)));
+            mask |= unsigned(_mm_movemask_ps(_mm_castsi128_ps(same))) << x;
+        }
+        return mask ^ 0xffff;
+    }
+#endif
+    for (int x = 0; x < width; ++x)
+        mask |= unsigned((row[x] & 0xffffff) != bg) << x;
+    return mask;
+}
+
+struct TileColors {
+    std::optional<Pixel> background, foreground;
+};
+// Hextile colors carry over within one rectangle, never past a raw
+// tile. Use the top-left color and describe the remaining horizontal runs.
+// Equal adjacent rows can share their subrectangles.
+bool hextile(Packet& dst, const Pixel* tile, int w, int h, int pitch, const Writer& writer,
+             TileColors& previous) {
+    const Pixel bg = *tile & 0xffffff;
+    const bool reuse = previous.background == bg;
+    struct Run {
+        Pixel color;
+        Byte position, size;
+    };
+    Run runs[64];
+    int count = 0;
+    bool single = true, sendForeground = false;
+    if (!solid(tile, w, h, pitch)) {
+        // Three different corners usually indicate a photo or gradient.
+        Pixel right = tile[w - 1] & 0xffffff, bottom = tile[(h - 1) * pitch] & 0xffffff;
+        if (w * h < 16 || (bg != right && bg != bottom && right != bottom)) return false;
+        for (int y = 0; y < h;) {
+            const auto* row = tile + y * pitch;
+            int next = y + 1;
+            while (next < h && !std::memcmp(row, tile + next * pitch, w * sizeof(Pixel)))
+                ++next;
+            unsigned used = foregroundMask(row, w, bg);
+            while (used) {
+                int start = std::countr_zero(used);
+                int x = start + 1;
+                Pixel color = row[start] & 0xffffff;
+                if (count == 64) return false;
+                if (count && color != runs[0].color) single = false;
+                while (x < w && (row[x] & 0xffffff) == color)
+                    ++x;
+                used &= ~0u << x;
+                runs[count++] = {color, Byte((start << 4) | y),
+                                 Byte(((x - start - 1) << 4) | (next - y - 1))};
+            }
+            y = next;
+        }
+        // Background, foreground color(s), count and two bytes per run.
+        sendForeground = count && single && previous.foreground != runs[0].color;
+        int colors = int(!reuse) + (single ? int(sendForeground) : count);
+        if (writer.bytes * colors + 1 + 2 * count >= writer.bytes * w * h) return false;
+    }
+    previous.background = bg;
+    unsigned flags = reuse ? 0 : 2;
+    if (count) flags |= 8;
+    if (sendForeground) flags |= 4;
+    if (!single) {
+        flags |= 16;
+        previous.foreground.reset(); // Colored runs leave no reusable foreground.
+    }
+    dst.u8(flags);
+    if (!reuse) writer.put(dst, &bg, 1);
+    if (!count) return true;
+    if (sendForeground) {
+        previous.foreground = runs[0].color;
+        writer.put(dst, &runs[0].color, 1);
+    }
+    dst.u8(count);
+    for (int i = 0; i < count; ++i) {
+        if (!single) writer.put(dst, &runs[i].color, 1);
+        dst.u8(runs[i].position);
+        dst.u8(runs[i].size);
+    }
+    return true;
+}
+
+// With aligned ZRLE tiles the original frame is already in tile order.
+// Otherwise src is the contiguous image, including any software cursor.
+void writeTiles(Packet& dst, const Frame& frame, const Pixel* src, Rect r, const Writer& writer, bool hex,
+                Method method) {
+    const int side = hex ? 16 : tileSize;
+    TileColors previous;
+    for (int y = 0; y < r.h; y += side)
+        for (int x = 0; x < r.w; x += side) {
+            int w = std::min(side, r.w - x), h = std::min(side, r.h - y);
+            int tx = r.x + x, ty = r.y + y;
+            const auto* tile =
+                !src ? frame.tiles[(ty / tileSize) * frame.columns + tx / tileSize]->data : src + y * r.w + x;
+            int pitch = src ? r.w : tileSize;
+            if (hex) {
+                if (hextile(dst, tile, w, h, pitch, writer, previous)) continue;
+                previous = {};
+            } else if (solid(tile, w, h, pitch)) {
+                dst.u8(1);
+                writer.put(dst, tile, 1);
+                continue;
+            } else if (writer.tryPalette(w * h) && method == Method::Match &&
+                       indexedTile(dst, tile, w, h, pitch, writer)) {
+                continue;
+            }
+            dst.u8(hex ? 1 : 0);
+            writer.putTile(dst, tile, w, h, pitch);
+        }
+}
+
+// A repeated string must also repeat adjacent byte pairs. In n random
+// bytes we expect about n*n/(2*65536) pairs of matching positions.
+// Allow 10% variation. Above that, try actual compression as usual.
+bool looksRandom(View sample) {
+    constexpr size_t pairs = 1 << 16;
+    std::bitset<pairs> seen;
+    const auto expected = sample.size() * sample.size() / (2 * pairs);
+    const auto limit = expected + expected / 10;
+    size_t repeats = 0;
+    for (size_t i = 1; i < sample.size(); ++i) {
+        const unsigned pair = (sample[i - 1] << 8) | sample[i];
+        if (seen.test(pair) && ++repeats >= limit) return false;
+        seen.set(pair);
+    }
+    return true;
+}
+
+// Sample the output words, since depth reduction can create runs
+// even when the full-color source appears noisy.
+Method wordMethod(View data) {
+    if (data.size() < 32768) return Method::Match;
+    constexpr int pieces = 16, length = 256;
+    Byte sample[pieces * length];
+    for (int i = 0; i < pieces; ++i) {
+        auto* src = data.data() + i * (data.size() - length) / (pieces - 1);
+        if (!std::memcmp(src, src + 2, 16)) return Method::Match;
+        std::memcpy(sample + i * length, src, length);
+    }
+    if (looksRandom(sample)) return Method::Store;
+    Bytes trial;
+    return Deflater{}.compress(sample, trial).size() >= sizeof(sample) ? Method::Store : Method::Match;
+}
+
 // A detailed photo can cost several milliseconds to compress without
 // saving bytes. Try excerpts from paired scanlines before spending that
 // time. Flat UI and text usually reject the fast path on the first row.
-Method sampleMethod(const Pixel* src, Rect r) {
-    if (r.w < 128 || r.h < 16 || r.w * r.h < 16384) return Method::Match;
-    constexpr int pairs = 8, span = 128;
-    Byte sample[pairs * 2 * span * 3];
+Method sampleMethod(const Pixel* src, Rect r, const Frame& frame) {
+    if (r.w < 32 || r.h < 2 || r.w * r.h < 16384) return Method::Match;
+    // A wide panel can end in a thin strip. Trade sample width for more
+    // pairs of rows there, keeping the same total at every width.
+    constexpr int samples = 1024;
+    const int span = r.w >= 128 ? 128 : r.w >= 64 ? 64 : 32;
+    const int pairs = samples / span;
+    const int pitch = src ? r.w : span;
+    Byte sample[samples * 2 * 3];
     for (int i = 0; i < pairs; ++i) {
         const int x = (r.w - span) * ((i * 3) % pairs) / (pairs - 1);
         const int y = i * (r.h - 2) / (pairs - 1);
-        auto* line = src + y * r.w + x;
-        if (!std::memcmp(line, line + r.w, 8 * sizeof(Pixel)) ||
+        Pixel local[2 * 128];
+        if (!src) frame.read({r.x + x, r.y + y, span, 2}, local, false);
+        const auto* line = src ? src + y * r.w + x : local;
+        if (!std::memcmp(line, line + pitch, 8 * sizeof(Pixel)) ||
             !std::memcmp(line, line + 1, 7 * sizeof(Pixel)))
             return Method::Match;
         for (int j = 0; j < 2; ++j) {
             auto* p = sample + (i * 2 + j) * span * 3;
             for (int k = 0; k < span; ++k) {
-                auto v = line[j * r.w + k];
+                auto v = line[j * pitch + k];
                 *p++ = Byte(v >> 16);
                 *p++ = Byte(v >> 8);
                 *p++ = Byte(v);
             }
         }
     }
+    if (looksRandom(sample)) return Method::Store;
     Deflater matched, entropy;
     Bytes trial;
     auto size = matched.compress(sample, trial, Method::Match).size();
@@ -305,9 +615,24 @@ void compact(Packet& p, unsigned size) {
 
 void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& fmt, bool software, Mode mode,
                         int stream) {
-    pixels.resize(r.w * r.h);
-    frame.read(r, pixels.data(), software);
-    const auto* src = pixels.data();
+    const int size = r.w * r.h;
+    // For Raw, convert rows directly into the outgoing packet. Keep
+    // the scratch image when blending a cursor or using 8-bit tables.
+    const bool blend = software && frame.cursor.shape && !intersect(r, frame.cursor.bounds()).empty();
+    if (encoding == Raw && fmt.bits != 8 && !blend) {
+        packet.rect(r, Raw);
+        Writer(fmt, Raw).put(packet, frame, r);
+        return;
+    }
+    // Aligned tiles already have the order a ZRLE viewer needs.
+    const bool tiled =
+        mode == Mode::Default && encoding == Zrle && !(r.x % tileSize || r.y % tileSize) && !blend;
+    const Pixel* src = nullptr;
+    if (!tiled) {
+        if (pixels.size() < std::size_t(size)) pixels.resize(size);
+        frame.read(r, pixels.data(), software);
+        src = pixels.data();
+    }
     // RGBX viewers can inflate Zlib directly into display order. Skip
     // compression and tile decoding for tiny changes and noisy panels.
     auto method = Method::Match;
@@ -315,14 +640,14 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
         // The first Zlib block on a connection carries the stream header.
         // In a parallel batch it has to come from the sender's codec.
         const bool header = stream == 0 && !zlibStream.stream.state;
-        if (!header && mode == Mode::RGBXWithFill && pixels.size() > 2 && solid(src, r.w, r.h, r.w)) {
+        if (!header && mode == Mode::RGBXWithFill && size > 2 && solid(src, r.w, r.h, r.w)) {
             packet.rect(r, Rre);
             packet.u32(0); // Background only, no subrectangles.
             Writer(fmt, Rre).put(packet, src, 1);
             return;
         }
-        method = sampleMethod(src, r);
-        encoding = !header && (pixels.size() <= 16 || method == Method::Store) ? Raw : Zlib;
+        method = sampleMethod(src, r, frame);
+        encoding = !header && (size <= 16 || method == Method::Store) ? Raw : Zlib;
     }
     packet.rect(r, encoding);
     Writer writer(fmt, encoding);
@@ -331,6 +656,10 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
         return;
     }
     data.clear();
+    auto compress = [&](Deflater& codec, bool indexed = false) {
+        if (writer.bytes == 2 && !indexed) method = wordMethod(data);
+        return codec.compress(data, packed, method, encoding == Tight || stream <= 0);
+    };
     View compressed;
     if (encoding == Tight) {
         if (solid(src, r.w, r.h, r.w)) {
@@ -338,41 +667,44 @@ void Encoder::rectangle(const Frame& frame, Rect r, int encoding, const Format& 
             writer.put(packet, src, 1);
             return;
         }
-        packet.u8(std::max(stream, 0) << 4); // Basic, copy filter
-        writer.put(data, src, r.w * r.h);
+        const int control = std::max(stream, 0) << 4;
+        Palette palette;
+        bool indexed = false;
+        if (writer.tryPalette(size)) {
+            data.resize(size);
+            indexed = palette.index(src, r.w, r.h, r.w, data.data(), writer);
+        }
+        if (indexed) {
+            packet.u8(control | 0x40); // Basic with an explicit filter.
+            packet.u8(1);              // Palette filter.
+            packet.u8(palette.count - 1);
+            writer.put(packet, palette.colors, palette.count);
+            if (palette.count == 2) data.resize(packIndices<1>(data.data(), data.data(), r.w, r.h));
+        } else {
+            packet.u8(control); // Copy filter.
+            data.clear();
+            writer.put(data, src, r.w * r.h);
+        }
         if (data.size() < 12) {
             packet.append(data);
             return;
         }
-        if (writer.rgb) method = sampleMethod(src, r);
-        compressed = tightStream.compress(data, packed, method);
+        if (!indexed && writer.rgb) method = sampleMethod(src, r, frame);
+        compressed = compress(tightStream, indexed);
         compact(packet, unsigned(compressed.size()));
     } else {
-        if (mode == Mode::Default && encoding != Hextile && writer.bytes >= 3) method = sampleMethod(src, r);
+        if (mode == Mode::Default && encoding != Hextile && writer.bytes >= 3)
+            method = sampleMethod(src, r, frame);
         // Padding still compresses when the color channels do not.
         if (method == Method::Store && writer.bytes == 4) method = Method::Entropy;
         if (encoding == Zlib) {
             writer.put(data, src, r.w * r.h);
-            compressed = zlibStream.compress(data, packed, method, stream <= 0);
+            compressed = compress(zlibStream);
         } else {
             const bool hex = encoding == Hextile;
-            Packet& dst = hex ? packet : data;
-            int side = hex ? 16 : 64;
-            for (int y = 0; y < r.h; y += side)
-                for (int x = 0; x < r.w; x += side) {
-                    int w = std::min(side, r.w - x), h = std::min(side, r.h - y);
-                    const auto* tile = src + y * r.w + x;
-                    if (solid(tile, w, h, r.w)) {
-                        dst.u8(hex ? 2 : 1);
-                        writer.put(dst, tile, 1);
-                    } else {
-                        dst.u8(hex ? 1 : 0);
-                        for (int j = 0; j < h; ++j)
-                            writer.put(dst, tile + j * r.w, w);
-                    }
-                }
+            writeTiles(hex ? packet : data, frame, src, r, writer, hex, method);
             if (hex) return;
-            compressed = zrleStream.compress(data, packed, method, stream <= 0);
+            compressed = compress(zrleStream);
         }
         packet.u32(unsigned(compressed.size()));
     }
@@ -503,7 +835,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
             rectangle(f, r, encoding, fmt, software, mode, 0);
         sending.swap(packet);
         if (!remaining.empty()) submit(0);
-        send(sending);
+        send(sending, !pending);
         while (pending) {
             auto index = finish();
             Worker& w = *workers[index];
@@ -512,7 +844,7 @@ void Encoder::parallel(const Frame& f, const std::vector<Rect>& chunks, int enco
             // outstanding job per stream, all reading the same snapshot.
             sending.swap(w.codec.packet);
             if (!remaining.empty()) submit(index);
-            send(sending);
+            send(sending, !pending);
         }
         forget();
     } catch (...) {
@@ -540,8 +872,10 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         const bool fine = (encoding == Zlib || encoding == Zrle) && area > 131072;
         int width = adaptive ? 8192 : fine ? 1024 : 2048, budget = fine ? 65536 : 131072;
         if (encoding == Tight && (r.h >= 128 || area >= 65536)) {
-            int strips = (r.w + 511) / 512;
-            width = (r.w + strips - 1) / strips;
+            // Balance strips in 32-pixel blocks. This leaves only the
+            // last strip with a possible tail in the 24-bit packer.
+            const int strips = (r.w + 511) / 512, blocks = (r.w + 31) / 32;
+            width = (blocks + strips - 1) / strips * 32;
             // Share a medium rectangle (e.g. 256 x 256) across streams.
             // Keep the larger strips for full desktops.
             if (area >= 65536 && area <= 262144) budget = 16384;
@@ -571,7 +905,9 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         auto& r = chunks.front();
         lead = r;
         if (r.w * r.h > 16384) {
-            lead.h = 8192 / r.w;
+            // Even a noisy panel should yield a decodable rectangle after
+            // just a few kilobytes. Always include at least one full row.
+            lead.h = std::max(1, 1024 / r.w);
             r.y += lead.h;
             r.h -= lead.h;
         } else
@@ -591,7 +927,7 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
     if (position) packet.rect({frame.cursor.x, frame.cursor.y, 0, 0}, PointerPos);
     if (!lead.empty()) {
         rectangle(frame, lead, encoding, fmt, !localCursor, mode);
-        send(packet);
+        send(packet, false);
         packet.clear();
     }
     if (encoding != Raw && encoding != Hextile && chunks.size() >= 2) {
@@ -601,13 +937,13 @@ void Encoder::update(const Frame& frame, const std::vector<Rect>& areas, int enc
         if (total >= (encoding == Tight ? 49152 : 131072))
             return parallel(frame, chunks, encoding, fmt, !localCursor, mode, send);
     }
-    for (auto r : chunks) {
-        rectangle(frame, r, encoding, fmt, !localCursor, mode);
-        if (packet.size() >= 16384) {
-            send(packet);
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        rectangle(frame, chunks[i], encoding, fmt, !localCursor, mode);
+        if (packet.size() >= 16384 && i + 1 < chunks.size()) {
+            send(packet, false);
             packet.clear();
         }
     }
-    if (!packet.empty()) send(packet);
+    send(packet, true);
 }
 } // namespace slate

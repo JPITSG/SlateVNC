@@ -174,43 +174,121 @@ def compact(s):
     return n
 
 
-def tight_rgb(s, streams, w, h):
+def indices(data, w, h, bits):
+    stride = (w*bits + 7) // 8
+    for y in range(h):
+        for x in range(w):
+            byte = data[y*stride + x*bits//8]
+            yield (byte >> (8 - bits - x*bits % 8)) & ((1 << bits) - 1)
+
+
+def tight_rgb(s, streams, w, h, pixel_bytes=3):
     control = read(s, 1)[0]
     if control == 0x80:
-        return read(s, 3) * (w*h)
-    assert control in (0, 16, 32, 48)
-    if w*h < 4:
-        return read(s, w*h*3)
-    data = streams[control >> 4].decompress(read(s, compact(s)))
-    assert len(data) == w*h*3
+        return read(s, pixel_bytes) * (w*h)
+    assert not control & 0x8f
+    palette = None
+    size = w*h*pixel_bytes
+    if control & 0x40:
+        assert read(s, 1) == bytes([1])
+        colors = read(s, 1)[0] + 1
+        assert colors >= 2
+        palette = [read(s, pixel_bytes) for _ in range(colors)]
+        assert len(set(palette)) == colors
+        size = ((w + 7)//8)*h if colors == 2 else w*h
+    if size < 12:
+        data = read(s, size)
+    else:
+        data = streams[(control >> 4) & 3].decompress(read(s, compact(s)))
+    assert len(data) == size
+    if palette:
+        codes = indices(data, w, h, 1) if len(palette) == 2 else data
+        return b"".join(palette[i] for i in codes)
     return data
 
 
-def decode(s, encoding, stream, w, h):
+def hextile(s, w, h, stride):
+    result = bytearray(w*h*stride)
+    background = foreground = None
+
+    def fill(x, y, width, height, color):
+        row = color * width
+        for line in range(y, y+height):
+            pos = (line*w + x)*stride
+            result[pos:pos+len(row)] = row
+
+    for y in range(0, h, 16):
+        for x in range(0, w, 16):
+            tw, th = min(16, w-x), min(16, h-y)
+            flags = read(s, 1)[0]
+            if flags == 1:
+                background = foreground = None
+                for line in range(y, y+th):
+                    pos = (line*w + x)*stride
+                    result[pos:pos+tw*stride] = read(s, tw*stride)
+                continue
+            assert flags in (0, 2, 8, 10, 12, 14, 24, 26)
+            if flags & 2:
+                background = read(s, stride)
+            assert background is not None
+            fill(x, y, tw, th, background)
+            if flags & 8:
+                if flags & 4:
+                    foreground = read(s, stride)
+                if flags & 16:
+                    foreground = None
+                else:
+                    assert foreground is not None
+                count = read(s, 1)[0]
+                assert count > 0
+                for _ in range(count):
+                    color = foreground or read(s, stride)
+                    xy, size = read(s, 2)
+                    left, top = xy >> 4, xy & 15
+                    width, height = (size >> 4) + 1, (size & 15) + 1
+                    assert left+width <= tw and top+height <= th
+                    fill(x+left, y+top, width, height, color)
+    return result
+
+
+def decode(s, encoding, stream, w, h, rgb565=False):
+    stride = 2 if rgb565 else 4
+    compact_bytes = 2 if rgb565 else 3
     if encoding == 0:
-        return read(s, w*h*4)
+        return read(s, w*h*stride)
     if encoding == 6:
         return stream.decompress(read(s, number(s)))
     if encoding == 7:
-        rgb = tight_rgb(s, stream, w, h)
+        rgb = tight_rgb(s, stream, w, h, compact_bytes)
+        if rgb565:
+            return rgb
         return b"".join(rgb[i:i+3][::-1]+b"\0" for i in range(0, len(rgb), 3))
-    if encoding == 16:
-        buf = io.BytesIO(stream.decompress(read(s, number(s))))
-        take, side, size = buf.read, 64, 3
-    else:
-        take, side, size = lambda n: read(s, n), 16, 4
-    result = bytearray(w*h*4)
-    for y in range(0, h, side):
-        for x in range(0, w, side):
+    if encoding == 5:
+        return hextile(s, w, h, stride)
+    assert encoding == 16
+    take = io.BytesIO(stream.decompress(read(s, number(s)))).read
+    result = bytearray(w*h*stride)
+    for y in range(0, h, 64):
+        for x in range(0, w, 64):
+            tw, th = min(64, w-x), min(64, h-y)
             mode = take(1)[0]
-            flat = mode == (1 if encoding == 16 else 2)
-            assert flat or mode == int(encoding == 5)
-            if flat:
-                color = take(size)
-            for row in range(y, min(y+side, h)):
-                for col in range(x, min(x+side, w)):
-                    i = (row*w+col)*4
-                    result[i:i+size] = color if flat else take(size)
+            if mode == 0:
+                colors = (take(compact_bytes) for _ in range(tw*th))
+            else:
+                assert 1 <= mode <= 16
+                palette = [take(compact_bytes) for _ in range(mode)]
+                assert len(set(palette)) == mode
+                if mode == 1:
+                    colors = (palette[0] for _ in range(tw*th))
+                else:
+                    bits = 1 if mode == 2 else 2 if mode <= 4 else 4
+                    data = take(((tw*bits + 7)//8)*th)
+                    colors = (palette[i] for i in indices(data, tw, th, bits))
+            for row in range(y, y+th):
+                for col in range(x, x+tw):
+                    i = (row*w+col)*stride
+                    result[i:i+compact_bytes] = next(colors)
+    assert not take(1)
     return result
 
 
@@ -222,12 +300,13 @@ def test_probe():
     with fixture("view-only") as (port, signal, _):
         # A static desktop times out only the optional second request. The
         # probe must still measure the first frame and reconnect cleanly.
-        args = SimpleNamespace(host="127.0.0.1", port=port, encoding="tight", samples=2, observe=0.05)
+        args = SimpleNamespace(host="127.0.0.1", port=port, encoding="tight",
+                               samples=2, observe=0.05, rgb565=False)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             startup(args, KEY)
         assert "complete first frame: n=2" in output.getvalue()
         assert "0/2 connections" in output.getvalue()
-        with probe_connection(SimpleNamespace(host="127.0.0.1", port=port)) as probe:
+        with probe_connection(args) as probe:
             assert probe.login(KEY) == (131, 75)
             assert probe.pin == signal.pin
             first, total, size = probe.update(131, 75, encoding="tight")
@@ -239,8 +318,61 @@ def test_probe():
                 assert probe.echo() >= 0
                 first, total, size = probe.update(131, 75)
                 assert 0 <= first <= total and size > 16
+            # Check a single pixel independently of the order of the encodings.
+            probe.set_encoding("raw")
             signal("change")
             assert probe.update(131, 75, True)[2] == 20
+        args.rgb565 = True
+        with probe_connection(args) as probe:
+            assert probe.login(KEY) == (131, 75)
+            for name in ENCODINGS:
+                _, _, size = probe.update(131, 75, encoding=name)
+                if name == "raw":
+                    assert size == 16 + 131 * 75 * 2
+            # A small area uses Tight's two-byte fill or an uncompressed copy.
+            assert probe.update(1, 1, encoding="tight")[2] == 19
+            assert probe.update(2, 1)[2] == 21
+
+
+def format565(big):
+    return pack(">I4B3H3Bxxx", 0, 16, 16, big, 1, 31, 63, 31, 11, 5, 0)
+
+
+def rgb565(b, g, r):
+    return ((r*31 + 127)//255) << 11 | ((g*63 + 127)//255) << 5 | (b*31 + 127)//255
+
+
+def test_palettes():
+    def expected(x, y, big):
+        colors = 2 if y < 48 else 4 if y < 60 else 16
+        index = x+y if y < 48 else x//4 + y//4
+        p = pack("<I", 0x100000 + index % colors * 0x050703)
+        if big is None:
+            return p
+        return pack(">H" if big else "<H", rgb565(*p[:3]))
+
+    with fixture("view-only") as (port, signal, _):
+        signal("colors")
+        with connect(port) as s:
+            streams = {kind: decoder(kind) for kind in (5, 7, 16)}
+            for big in (None, 0, 1):
+                if big is not None:
+                    s.sendall(format565(big))
+                for top, height in ((0, 47), (48, 12), (60, 15), (0, 75)):
+                    pixels = b"".join(expected(x, y, big)
+                                      for y in range(top, top+height) for x in range(131))
+                    for kind, stream in streams.items():
+                        s.sendall(enc(kind) + request(0, 0, top, 131, height))
+                        assert header(s) == (0, top, 131, height, kind)
+                        assert decode(s, kind, stream, 131, height, big is not None) == pixels
+        with probe_connection(SimpleNamespace(host="127.0.0.1", port=port, rgb565=False)) as probe:
+            assert probe.login(KEY) == (131, 75)
+            for name in ("tight", "hextile"):
+                for height in (15, 75, 15):
+                    probe.update(131, height, encoding=name)
+            probe.set_encoding("tight")
+            probe.enable_fence()
+            assert probe.echo() >= 0
 
 
 def test_probe_writes():
@@ -339,6 +471,25 @@ def test_handoff():
 
 
 def test_startup():
+    if not SPLIT:
+        # A local start reserves the port before saving the settings. A fast
+        # viewer must wait for the new selection, even if an old one was valid.
+        with fixture("view-only") as (port, signal, _):
+            signal("prepare")
+            signal("prepare")  # Stop before a layout arrives.
+            with dial(port) as s:
+                assert not select.select([s], [], [], 0.05)[0]
+                signal("resize")
+                authenticate(s)
+                s.sendall(b"\x01" + request(0, 0, 0, 1, 1))
+                server_init(s, 90, 65)
+                assert header(s) == (0, 0, 1, 1, 0)
+                assert read(s, 4) == pixel(0, 0) + b"\0"
+            signal("prepare")
+            with dial(port) as s:
+                signal("suspend")
+                assert s.recv(1) == b""
+
     with fixture("trace") as (port, signal, events):
         with dial(port) as s:
             previous = authenticate(s, wrong=True)
@@ -574,6 +725,30 @@ def test_rgbx_viewer():
         assert check() == [0]
 
 
+def test_initial_input():
+    # React to the last byte of a small first image as soon as it arrives.
+    # The clipboard marker also makes a dropped first event fail promptly.
+    key = pack(">BBxxI", 4, 1, 65)
+    click = pack(">BBHH", 5, 1, 4, 5) + pack(">BBHH", 5, 0, 4, 5)
+    marker = pack(">BxxxI", 6, 4) + b"done"
+    with fixture() as (port, _, events):
+        for i in range(8):
+            with connect(port) as sock:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if i == 0:
+                    # A reply with no pixels must not enable input.
+                    sock.sendall(request(0, 150, 0, 1, 1))
+                    assert read(sock, 4) == bytes(4)
+                sock.sendall(key + click + marker)
+                assert events.readline().strip() == "paste done"
+                sock.sendall(request(0, 0, 0, 1, 1))
+                assert header(sock) == (0, 0, 1, 1, 0)
+                assert read(sock, 4) == pixel(0, 0) + b"\0"
+                sock.sendall(key + click + marker)
+                for expected in ("key 1 65", "mouse 1 -46 25", "mouse 0 -46 25", "paste done"):
+                    assert events.readline().strip() == expected
+
+
 def test_initial_refresh():
     # Queue a duplicate full request while the first update is still
     # blocked on the socket. A fence distinguishes it from later refreshes.
@@ -588,12 +763,18 @@ def test_initial_refresh():
             assert read(sock, 9) == fence(0x80000001)
             assert read(sock, 2) == bytes(2)
             count = unpack(">H", read(sock, 2))[0]
-            sock.sendall(full + fence(0x80000001) + pack(">BxxxI", 6, 4) + b"sent")
+            # Input is still blocked while part of the image is outstanding.
+            key = pack(">BBxxI", 4, 1, 65)
+            marker = pack(">BxxxI", 6, 4) + b"sent"
+            sock.sendall(full + fence(0x80000001) + key + marker)
             assert events.readline().strip() == "paste sent"
             for _ in range(count):
                 _, _, w, h, kind = unpack(">HHHHi", read(sock, 12))
                 assert kind == 0
                 read(sock, 4*w*h)
+            sock.sendall(key + marker)
+            assert events.readline().strip() == "key 1 65"
+            assert events.readline().strip() == "paste sent"
             assert read(sock, 9) == fence(1)
             sock.sendall(full)
             assert read(sock, 2) == bytes(2) and unpack(">H", read(sock, 2))[0] > 0
@@ -629,7 +810,7 @@ def test_initial_strips():
                         assert (x, w, kind) == (ax, width, encoding)
                         assert ay <= y < y+h <= ay+height
                         if not iteration and not i:
-                            assert y == ay and 0 < w*h <= 16384
+                            assert y == ay and 0 < w*h <= 1024
                         rows = range(y, y+h)
                         assert seen.isdisjoint(rows)
                         seen.update(rows)
@@ -760,14 +941,13 @@ def test_handover():
     def lines(count):
         return [events.readline().strip() for _ in range(count)]
 
-    def enter():
-        viewer = dial(port)
+    def enter(viewer):
         authenticate(viewer)
         viewer.sendall(b"\x01")
         return viewer
 
     with fixture() as (port, signal, events), connect(port) as sock:
-        for _ in range(3):
+        for overlap in (False, True, False):
             sock.sendall(request())
             assert header(sock) == (0, 0, 131, 75, 0)
             read(sock, 131*75*4)
@@ -775,13 +955,18 @@ def test_handover():
             assert lines(3) == clicked
             signal("handover", wait=False)
             assert lines(1) == ["gone"]
-            # New viewers wait for something to show. Those who give up make
-            # room for others, because only six may connect.
-            for _ in range(5):
-                enter().close()
-            time.sleep(0.6)
+            # Fill the five remaining slots while there is no desktop.
+            # A replacement may connect just before the old viewers leave.
+            # Nobody should have to wait for the next desktop check.
             with contextlib.ExitStack() as stack:
-                waiting = [stack.enter_context(enter()) for _ in range(5)]
+                with contextlib.ExitStack() as leaving:
+                    group = [enter(leaving.enter_context(dial(port))) for _ in range(5)]
+                    assert not select.select(group, [], [], 0.05)[0]
+                    if overlap:
+                        early = stack.enter_context(dial(port))
+                        assert not select.select([early], [], [], 0.01)[0]
+                waiting = [enter(early)] if overlap else []
+                waiting.extend(enter(stack.enter_context(dial(port))) for _ in range(5 - len(waiting)))
                 sock.sendall(request(1) + click + marker)
                 assert lines(1) == ["paste done"]
                 assert not select.select([sock, *waiting], [], [], 0.3)[0], "there was nothing to show"
@@ -867,12 +1052,39 @@ class Records:
         return self.departing.read()
 
 
+def test_slow_log():
+    # A busy status channel can take longer than the wait for a free slot.
+    # The next viewer should be admitted while the old logs are pending.
+    with fixture("slow-log") as (port, _, _):
+        with contextlib.ExitStack() as held:
+            for _ in range(6):
+                held.enter_context(connect(port))
+        with connect(port) as viewer:
+            viewer.sendall(request(0, 0, 0, 1, 1))
+            assert header(viewer) == (0, 0, 1, 1, 0)
+            assert read(viewer, 4) == pixel(0, 0) + b"\0"
+
+
 def test_restart():
     # A viewer that never closes its side must not keep the port busy after Stop.
     with contextlib.ExitStack() as held:
-        with fixture() as (port, _, _):
+        with fixture() as (port, signal, _):
+            # Reuse the same listener object after both an idle stop and a
+            # busy one. Every new connection must receive the greeting.
+            for count, disconnect in ((0, False), (3, False), (3, True)):
+                clients = [held.enter_context(connect(port)) for _ in range(count)]
+                if disconnect:
+                    # Even a previous Disconnect all must release the port
+                    # while the old viewers leave their sockets open.
+                    signal("disconnect")
+                    for client in clients:
+                        assert client.recv(1) == b""
+                signal("restart")
             for _ in range(3):
-                held.enter_context(connect(port))
+                client = held.enter_context(connect(port))
+                client.sendall(enc(0) + request(0, 0, 0, 1, 1))
+                assert header(client) == (0, 0, 1, 1, 0)
+                assert read(client, 4) == pixel(0, 0) + b"\0"
         with socket.socket() as following:
             if exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None):
                 following.setsockopt(socket.SOL_SOCKET, exclusive, 1)
@@ -954,9 +1166,12 @@ def test_encryption():
             s.sendall(records.seal(request(0, 0, 0, 1, 1)))
             assert records.run(records.tls.read, 64)[16:] == pixel(0, 0) + b"\0"
             # Several messages in one record, then one message across records.
-            s.sendall(records.seal(key * 2) + records.seal(key[:3]) + records.seal(key[3:]))
+            marker = pack(">BxxxI", 6, 4) + b"done"
+            s.sendall(records.seal(key * 2) + records.seal(key[:3]) + records.seal(key[3:]) +
+                      records.seal(marker))
             for _ in range(3):
                 assert events.readline().strip() == "key 1 65"
+            assert events.readline().strip() == "paste done"
             # A changed byte ends the session before the event can take effect.
             damaged = bytearray(records.seal(key))
             damaged[-1] ^= 1
@@ -1015,6 +1230,67 @@ def test_encrypted_duplex():
                 assert arrived.get(timeout=4).strip() == f"key 1 {i+1}"
 
 
+def test_word_streams():
+    # Keep one decoder per encoding. The same rectangle switches between
+    # a scrolling page and noise, so compressed and stored blocks mix.
+    with fixture("view-only") as (port, signal, _):
+        signal("page")
+        with dial(port) as s:
+            authenticate(s)
+            s.sendall(b"\x01")
+            server_init(s, 1024, 768)
+            streams = {kind: decoder(kind) for kind in (7, 16, 6)}
+            box = (320, 128, 256, 128)
+
+            def receive(kind):
+                s.sendall(enc(kind) + request(0, *box))
+                assert header(s) == (*box, kind)
+                return decode(s, kind, streams.get(kind), *box[2:], rgb565=True)
+
+            for big in (0, 1):
+                s.sendall(format565(big))
+                for action in ("down", "detail", "up"):
+                    signal(action)
+                    reference = receive(0)
+                    for kind in (5, *streams):
+                        assert receive(kind) == reference
+
+
+def check_reduced_color(s):
+    # Cover all 256 intensities in every channel, including an odd tail.
+    for big in (0, 1):
+        s.sendall(format565(big) + enc(0))
+        for w, h in ((257, 1), (1, 257)):
+            s.sendall(request(0, 64, 64, w, h))
+            assert header(s) == (64, 64, w, h, 0)
+            values = [rgb565(*pixel(64+x, 64+y)) for y in range(h) for x in range(w)]
+            assert read(s, 514) == pack(">257H" if big else "<257H", *values)
+
+    # Short rows and large rectangles take different paths. Check the
+    # viewer's chosen channel order and the server's own color map.
+    for shifts in ((5, 2, 0), (0, 3, 6), None):
+        if shifts:
+            s.sendall(pack(">I4B3H3Bxxx", 0, 8, 8, 0, 1, 7, 7, 3, *shifts))
+        else:
+            s.sendall(pack(">I4B12x", 0, 8, 8, 0, 0))
+            assert read(s, 6) == bytes([1, 0, 0, 0, 1, 0])
+            read(s, 1536)
+        for w, h in ((257, 1), (5, 257)):
+            s.sendall(request(0, 64, 64, w, h))
+            assert header(s) == (64, 64, w, h, 0)
+            values = bytearray()
+            for y in range(h):
+                for x in range(w):
+                    b, g, r = pixel(64+x, 64+y)
+                    if shifts:
+                        value = sum(((v*m + 127)//255) << shift
+                                    for v, m, shift in zip((r, g, b), (7, 7, 3), shifts))
+                    else:
+                        value = (r & 224) | ((g >> 3) & 28) | (b >> 6)
+                    values.append(value)
+            assert read(s, w*h) == values
+
+
 def test_protocol():
     with fixture() as (port, signal, events):
         for minor in (7, 8) if ENCRYPTED else (3, 7, 8):
@@ -1035,7 +1311,7 @@ def test_protocol():
                     assert decode(s, encoding, stream, 131, 75) == expected
         with connect(port) as s:
             for big in (0, 1):
-                s.sendall(pack(">I4B3H3Bxxx", 0, 16, 16, big, 1, 31, 63, 31, 11, 5, 0) +
+                s.sendall(format565(big) +
                           request(0, 2, 3, 1, 1))
                 assert header(s) == (2, 3, 1, 1, 0)
                 assert read(s, 2) == pack(">H" if big else "<H", 0x11aa)
@@ -1113,6 +1389,7 @@ def test_protocol():
                         assert data[p:p+3] == expected
                     seen += w*h
                 assert seen == 3840*2160
+            check_reduced_color(s)
     with fixture() as (port, signal, _):
         with connect(port) as s:
             s.sendall(enc(0, -223)+request())
@@ -1156,10 +1433,13 @@ if __name__ == "__main__":
         test_encrypted_duplex()
     else:
         test_probe_writes()
+    test_palettes()
+    test_word_streams()
     test_setup_delivery()
     test_pointer_boundaries()
     test_startup()
     test_handoff()
+    test_initial_input()
     test_initial_strips()
     test_tight_streams()
     test_tight_batches()
@@ -1170,5 +1450,6 @@ if __name__ == "__main__":
         test_interrupted_frame()
         test_handover()
     test_held_connections()
+    test_slow_log()
     test_restart()
     test_protocol()

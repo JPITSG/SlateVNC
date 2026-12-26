@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include "handle.hpp"
 #include "profile.hpp"
 #include <map>
 #include <condition_variable>
@@ -81,6 +82,8 @@ class Capture {
     std::mutex idle;
     std::condition_variable_any arrival;
     Rect quiet; // Desktop coordinates, guarded by "idle".
+    Handle inputEvent{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    std::atomic<bool> listening{};
     std::jthread worker;
     void loop(std::stop_token, Layout, std::uint64_t, bool, int);
 
@@ -90,6 +93,7 @@ class Capture {
         : server(server), events(events), follow(follow) {}
     ~Capture();
     void wake();
+    void afterInput();
     void pause();
     // Slate VNC flashes its tray icon while viewers are connected. Leave that
     // out of their updates, where it would look like activity on the desktop.

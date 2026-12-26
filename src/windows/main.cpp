@@ -227,9 +227,14 @@ struct App final : Events, update::Host {
     void log(std::string text) override { queue(false, std::move(text)); }
     void paste(std::string text) override { queue(true, std::move(text)); }
     bool pointer(ClientId id, Byte b, int x, int y, const Display& target) override {
-        return input.pointer(id, b, x, y, target);
+        if (!input.pointer(id, b, x, y, target)) return false;
+        capture.afterInput();
+        return true;
     }
-    void key(ClientId id, bool down, std::uint32_t sym) override { input.key(id, down, sym); }
+    void key(ClientId id, bool down, std::uint32_t sym) override {
+        input.key(id, down, sym);
+        if (down) capture.afterInput();
+    }
     void release(ClientId id) override { input.release(id); }
     void record(const Text& message) {
         SYSTEMTIME now{};
@@ -692,7 +697,7 @@ struct App final : Events, update::Host {
                 return applied(next);
             }
             try {
-                server.start(s);
+                server.start(s, Server::Start::AfterLayout);
             } catch (const BindError&) {
                 // Windows can need a moment to release a port that was just in use.
                 if (!resume || retries >= 26 || !SetTimer(hwnd, 3, retries < 2 ? 1000 : 5000, nullptr)) throw;

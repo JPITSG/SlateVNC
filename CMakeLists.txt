@@ -129,7 +129,9 @@ if(BUILD_TESTING)
       add_test(NAME wire_${mode} COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py
                $<TARGET_FILE:slate_fixture> ${mode})
     endforeach()
-    set_tests_properties(wire wire_encrypted wire_split PROPERTIES TIMEOUT 45)
+    add_test(NAME wire_split_encrypted COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py
+             $<TARGET_FILE:slate_fixture> split encrypted)
+    set_tests_properties(wire wire_encrypted wire_split wire_split_encrypted PROPERTIES TIMEOUT 45)
   endif()
   if(WIN32)
     # The service test changes this PC, so only GitHub's temporary ones run it by default.

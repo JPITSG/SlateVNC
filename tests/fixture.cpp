@@ -7,13 +7,16 @@ using namespace std::chrono_literals;
 
 struct Observer : Events {
     std::mutex guard;
-    bool trace = false;
+    bool trace = false, slowLog = false;
     std::shared_ptr<PairedChannel> input; // Pasted text takes a shorter way than input does.
     void print(std::string s) {
         std::lock_guard lock(guard);
         std::cout << s << std::endl;
     }
-    void log(std::string s) override { std::cerr << s << std::endl; }
+    void log(std::string s) override {
+        if (slowLog && s.starts_with("Disconnected from ")) std::this_thread::sleep_for(325ms);
+        std::cerr << s << std::endl;
+    }
     void connected() override {
         if (trace) print("authenticated");
     }
@@ -60,6 +63,7 @@ int main(int argc, char** argv) {
     const bool encrypted = last("tls"), split = last("split");
     Observer events;
     events.trace = argc > 2 && std::string(argv[2]) == "trace";
+    events.slowLog = argc > 2 && std::string(argv[2]) == "slow-log";
     Server local(events);
     DesktopLink remote(events);
     auto desktop = split ? std::make_unique<Desktop>(remote, events) : nullptr;
@@ -101,6 +105,15 @@ int main(int argc, char** argv) {
     for (std::string cmd; std::getline(std::cin, cmd);) {
         if (cmd == "quit") break;
         if (split) desktop->ends.second->settle();
+        if (cmd == "prepare") {
+            listener.stop();
+            listener.start(s, Server::Start::AfterLayout);
+        }
+        if (cmd == "restart") {
+            listener.stop();
+            listener.start(s);
+            create(131, 75);
+        }
         if (cmd == "resize") create(90, 65);
         if (cmd == "split") {
             // Same outer bounds as the initial desktop. The middle monitor
@@ -197,6 +210,18 @@ int main(int argc, char** argv) {
         if (cmd == "suspend") server().layout({}, ++epoch);
         if (cmd == "copy") listener.copy("outbound");
         if (cmd == "disconnect") server().disconnect();
+        if (cmd == "colors") {
+            std::vector<Pixel> colors(131 * 75);
+            for (int y = 0; y < 75; ++y) {
+                int count = y < 48 ? 2 : y < 60 ? 4 : 16;
+                for (int x = 0; x < 131; ++x) {
+                    int i = y < 48 ? x + y : x / 4 + y / 4;
+                    colors[y * 131 + x] = 0x100000 + i % count * 0x050703;
+                }
+            }
+            image->blit({0, 0, 131, 75}, colors.data(), 131 * 4);
+            if (auto frame = image->publish()) server().publish(std::move(frame));
+        }
         if (cmd == "padding") {
             // Repaint the top-left tile with identical RGB but a different high byte.
             std::vector<Pixel> tile(64 * 64, 0xff123456);

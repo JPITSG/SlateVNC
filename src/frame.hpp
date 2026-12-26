@@ -69,6 +69,28 @@ struct Frame {
     int columns{};
     std::vector<std::shared_ptr<const Tile>> tiles;
     Cursor cursor;
+    // Visit unblended pixels in tile order. The offset is relative to
+    // the requested rectangle, in pixels. Finish each tile before moving on.
+    void rows(Rect r, const auto& copy) const {
+        for (int y = r.y, h; y < r.bottom(); y += h) {
+            h = std::min(tileSize - y % tileSize, r.bottom() - y);
+            for (int x = r.x, w; x < r.right(); x += w) {
+                w = std::min(tileSize - x % tileSize, r.right() - x);
+                const Pixel* src = tiles[(y / tileSize) * columns + x / tileSize]->data +
+                                   (y % tileSize) * tileSize + x % tileSize;
+                int offset = (y - r.y) * r.w + (x - r.x);
+                if (r.w == tileSize && w == tileSize) {
+                    copy(offset, src, tileSize * h);
+                    continue;
+                }
+                for (int row = 0; row < h; ++row)
+                    if (w == tileSize) // A constant width allows vectorized copies.
+                        copy(offset + row * r.w, src + row * tileSize, tileSize);
+                    else
+                        copy(offset + row * r.w, src + row * tileSize, w);
+            }
+        }
+    }
     void read(Rect r, Pixel* out, bool paintCursor) const;
 };
 
@@ -93,10 +115,13 @@ class Composer {
     std::vector<Pending> staging;
     std::uint64_t serial{};
     Rect quiet;
+    const bool compare;
     bool first = true, pending = false;
 
   public:
-    Composer(const Layout&, std::uint64_t epoch, std::size_t blankBytes = 0);
+    // The service link sends changes already compared on the capture side.
+    enum class Input { Capture, Changes };
+    Composer(const Layout&, std::uint64_t epoch, std::size_t blankBytes = 0, Input input = Input::Capture);
     Composer(const Composer&) = delete;
     Composer& operator=(const Composer&) = delete;
     void blit(Rect target, const void* src, int pitch);

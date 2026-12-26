@@ -5,7 +5,7 @@
 #include <zlib.h>
 
 namespace slate {
-using Send = std::function<void(View)>;
+using Send = std::function<void(View, bool last)>;
 struct Packet : Bytes {
     void u8(unsigned v) { push_back(Byte(v)); }
     void u16(unsigned v) {

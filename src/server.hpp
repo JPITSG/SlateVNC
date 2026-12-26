@@ -62,7 +62,10 @@ class Server final : public Screen {
     // the password. Its owner decides when to give up. Others refuse them.
     explicit Server(Events&, bool patient = false);
     ~Server() override;
-    void start(const Settings&);
+    // The local app reserves the port before saving its profile. Queue
+    // connections until layout() confirms the selection for this start.
+    enum class Start { Immediate, AfterLayout };
+    void start(const Settings&, Start = Start::Immediate);
     void stop();
     Stats stats() const;
     void copy(std::string latin1);

@@ -18,8 +18,9 @@ from Crypto.Cipher import DES
 from Crypto.PublicKey import ECC
 
 VERSION = b"RFB 003.008\n"
-ENCODINGS = {"tight": 7, "zrle": 16, "zlib": 6, "raw": 0}
+ENCODINGS = {"tight": 7, "zrle": 16, "zlib": 6, "hextile": 5, "raw": 0}
 PIXEL_FORMAT = pack(">4B3H3Bxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+RGB565 = pack(">4B3H3Bxxx", 16, 16, 0, 1, 31, 63, 31, 11, 5, 0)
 FENCE = -312
 VENCRYPT, X509_VNC = 19, 261
 REQUEST = 0x80000000
@@ -43,12 +44,15 @@ def fence(flags):
 
 
 class Probe:
-    def __init__(self, sock, stream):
+    def __init__(self, sock, stream, rgb565=False):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = sock
         self.stream = stream
         self.pin = None
         self.count = 0
+        self.format = RGB565 if rgb565 else PIXEL_FORMAT
+        self.raw_bytes = 2 if rgb565 else 4
+        self.tight_bytes = 2 if rgb565 else 3
 
     def read(self, size):
         data = self.stream.read(size)
@@ -107,7 +111,7 @@ class Probe:
         self.width, self.height = unpack(">HH", self.read(4))
         # Ignore the three padding bytes. Most servers already use this format.
         offered = self.read(16)
-        self.format_request = b"" if offered[:13] == PIXEL_FORMAT[:13] else bytes(4) + PIXEL_FORMAT
+        self.format_request = b"" if offered[:13] == self.format[:13] else bytes(4) + self.format
         check(self.word() == 9 and self.read(9) == b"Slate VNC", "Expected Slate VNC")
         check(0 < self.width * self.height <= 40000000)
         return self.width, self.height
@@ -144,9 +148,27 @@ class Probe:
                 length = (length & 16383) | (self.byte() << 14)
         return length
 
-    def payload(self, kind, pixels):
+    def payload(self, kind, w, h):
+        pixels = w * h
         if kind == 0:
-            return 4 * pixels
+            return self.raw_bytes * pixels
+        if kind == 5:
+            # Hextile has no overall length field.
+            # Consume the tile headers and skip their pixels as we go.
+            for y in range(0, h, 16):
+                for x in range(0, w, 16):
+                    flags = self.byte()
+                    if flags & 1:
+                        self.skip(self.raw_bytes * min(16, w - x) * min(16, h - y))
+                        continue
+                    check(flags < 32 and not (flags & 4 and flags & 16), "Invalid Hextile flags")
+                    if flags & 2:
+                        self.skip(self.raw_bytes)
+                    if flags & 4:
+                        self.skip(self.raw_bytes)
+                    if flags & 8:
+                        self.skip(self.byte() * (2 + (self.raw_bytes if flags & 16 else 0)))
+            return 0
         if kind in (6, 16):
             size = self.word()
             check(size < 200000000)
@@ -154,9 +176,16 @@ class Probe:
         check(kind == 7)
         mode = self.byte() >> 4
         if mode == 8:
-            return 3
-        check(mode <= 3, "Unsupported Tight filter")
-        return pixels * 3 if pixels < 4 else self.compact()
+            return self.tight_bytes
+        check(mode < 8, "Unsupported Tight compression")
+        length = pixels * self.tight_bytes
+        if mode & 4:
+            check(self.byte() == 1, "Unsupported Tight filter")
+            colors = self.byte() + 1
+            check(colors >= 2, "Invalid Tight palette")
+            self.skip(colors * self.tight_bytes)
+            length = ((w + 7) // 8) * h if colors == 2 else pixels
+        return length if length < 12 else self.compact()
 
     def update(self, width, height, incremental=False, *, encoding=None):
         x, y = (self.width - width) // 2, (self.height - height) // 2
@@ -178,7 +207,7 @@ class Probe:
             w, h, kind = unpack(">4xHHi", self.read(12))
             area += w * h
             check(area <= self.width * self.height)
-            self.skip(self.payload(kind, w * h))
+            self.skip(self.payload(kind, w, h))
         end = now()
         check(incremental or area == width * height, "Incomplete refresh")
         return (first - start) * 1000, (end - start) * 1000, self.count - size
@@ -210,7 +239,7 @@ def first_frame(probe, key, encoding, started):
 
 def connect(args):
     sock = socket.create_connection((args.host, args.port), timeout=10)
-    return contextlib.closing(Probe(sock, sock.makefile("rb", buffering=65536)))
+    return contextlib.closing(Probe(sock, sock.makefile("rb", buffering=65536), args.rgb565))
 
 
 def startup(args, key):
@@ -272,6 +301,7 @@ def main():
     parser.add_argument("host")
     parser.add_argument("--port", type=int, default=5900)
     parser.add_argument("--encoding", choices=ENCODINGS, default="tight")
+    parser.add_argument("--rgb565", action="store_true", help="request 16-bit RGB565 pixels")
     parser.add_argument("--startup", action="store_true", help="measure fresh connections only")
     parser.add_argument("--samples", type=int, default=10, help="requests per region or connections with --startup")
     parser.add_argument("--observe", type=float, default=0,
@@ -282,6 +312,8 @@ def main():
     check(len(password) == 8 and password.isascii(), "Expected an eight-character ASCII password")
     key = bytes(int(f"{c:08b}"[::-1], 2) for c in password.encode("ascii"))
     del password
+    if args.rgb565:
+        print("Requesting 16-bit RGB565 pixels")
     if args.startup:
         return startup(args, key)
     started = now()

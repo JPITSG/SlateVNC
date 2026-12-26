@@ -12,23 +12,27 @@ cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release --output-on-failure
 ```
 
-Check that CTest runs **unit**, **distribution**, **wire**, **wire_encrypted** and **wire_split**. A Windows build also runs **updates** and uses the native Winsock, random-number and AES-GCM paths. The [service test](#service-test) is separate because it changes the PC. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
+Check that CTest runs **unit**, **distribution**, **wire**, **wire_encrypted**, **wire_split** and **wire_split_encrypted**. A Windows build also runs **updates** and uses the native Winsock, random-number and AES-GCM paths. The [service test](#service-test) is separate because it changes the PC. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 GitHub runs all of them on Windows and Linux for every push. The page of each run lists the results and the last output of every failed test.
 
-- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
-- The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
+- Unit tests cover a VNC challenge test vector, monitor identity, duplicates, disconnection, negative origins, black gaps, padded capture rows, overlapping writes, damage and snapshot isolation, cursor blending and invalid formats. They simulate late timer wakeups and the time available for a repaint after input at all five frame rates and compare both the captured desktop and a reconstructed viewer against reference pixels over 500 randomized steps including skipped frames, partial requests and joined changes.
+- The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Hextile, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
+- Palette tests alternate 2 to 16 colors with ordinary pixels on the same connection. They check odd widths, row padding, channel order, cursor blending and the decoded colors. The loopback client also compares Hextile, Tight, Zlib and ZRLE against Raw in both byte orders of RGB565, checks all 256 intensities of each channel and exercises indexed and true-color 8-bit output.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - **wire_encrypted** runs the wire tests again over TLS, with OpenSSL as the viewer. It also checks that a viewer asking for an open connection, RFB 3.3, another VeNCrypt version or subtype, TLS 1.1 or a cipher without AES-GCM never reaches the password. It compares the certificate's key with the one the server reports, delivers a handshake one byte at a time and splits messages across records. A changed byte must end the session without its input taking effect. Another test sends 4,320 key events while three 4K updates arrive, then checks every pixel and the order of every event.
 - Encryption key tests save and reload a key, reject damaged and mismatched ones and confirm that the server refuses to start encrypted without one.
 - The held connection test fills all six slots with viewers that never close their side. Some are idle, some stop reading during a 4K update and some never finish signing in. **Disconnect all** must free every slot within two seconds, and the server must stop while a second set of six is still open. Version 1.0.26 fails this test under Wine.
-- The restart test stops the server while three viewers keep their side open. The port must be free for the next server right away. Without this, switching between the account and the service could leave it occupied.
-- **wire_split** runs the wire tests again with the desktop and the server connected only by the link that the Windows service uses between its processes. It also replaces the desktop while viewers are connected. They must stay, receive nothing until the new desktop has delivered a complete image, and then match every pixel. Viewers that connect in the meantime must wait for the same image, and those that give up must make room for others. A separate check stops a repaint after the first rows have arrived, sends input and replaces the layout. No viewer may see the incomplete repaint.
+- The slow log test closes six viewers together and delays each departure report by 325 ms. A new viewer must be able to connect and request pixels while the reports are pending.
+- The restart test reuses a server after an idle stop, with three unresponsive viewers and after **Disconnect all** with the connections still open on the viewer side. It verifies the first pixel for three new viewers and checks that another listener can bind the same port after stopping.
+- **wire_split** runs the wire tests again with the desktop and the server connected only by the link that the Windows service uses between its processes. It also replaces the desktop while viewers are connected. They must stay, receive nothing until the new desktop has delivered a complete image, and then match every pixel. Viewers that connect in the meantime must wait for the same image, and those that give up must make room for five immediate replacements. A separate check stops a repaint after the first rows have arrived, sends input and replaces the layout. No viewer may see the incomplete repaint.
+- **wire_split_encrypted** exercises the same service link with TLS, including input sent immediately after the first pixels arrive.
 - Link tests check the messages between those processes. Input for an earlier layout or outside the shared displays must have no effect, an answer to an old question must not count, and nothing may wait for a process that has gone. Each end must survive 1,500 rounds of damaged messages.
 - The paused capture test lets a viewer stop requesting updates, pauses capture and checks that the next request wakes it. The viewer must receive nothing until a fresh image is confirmed, then the current pixels. The test also covers a second viewer connecting during a pause, a viewer leaving and a new layout.
 - Canvas viewer tests join neighboring changes in 200 random sets and check that no changed pixel is lost and that both ends of a pointer move stay separate. A flashing icon on the simulated desktop must send nothing by itself and appear once its area is no longer ignored.
-- Startup tests on loopback hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They decode strips in arrival order, check each row arrives exactly once and compare every pixel of the initial and second refresh for all five encodings.
+- Startup tests connect before the local app confirms the display selection. The viewer must wait for the new layout and receive nothing if the selection is unavailable. Other tests hold back ClientInit to check when capture wakes, change or remove the selected display during initialization and exercise the six-connection limit. They bound the size of the first strip, decode strips in arrival order, check each row arrives exactly once and compare every pixel of the initial and second refresh for all five encodings.
+- The first input test sends keys and clicks before the first image, after an empty update and immediately after receiving a single pixel. Only the last group should arrive. A separate 4K test checks that input stays blocked during a stalled first update and arrives after its last strip.
 - Viewer startup tests count the probe's socket writes with both matching and different pixel formats. Loopback tests send a combined setup, separate messages and fragments across message boundaries. They also withhold the last byte of a message while waiting for the preceding palette or extension reply.
 - Capture tests cover pointer-only DXGI events before and after the first desktop image, changes to pixel padding and a real transition to black. A Tight viewer on loopback requests an incremental update while the fixture repaints a tile with identical RGB and changes one pixel elsewhere. Only that pixel should arrive.
 - The fragmented update test makes 128 separate changes and compares every pixel received by a Tight viewer with a second viewer using Raw. It alternates incremental updates with forced partial refreshes to check that the server remembers the unchanged parts of each tile.
@@ -117,7 +121,9 @@ do
 done
 ```
 
-The client verifies every pixel. Type `large` in the fixture terminal and repeat the loop to check a 3840 × 2160 desktop, which large Tight, ZRLE and Zlib updates compress on several threads. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
+The client verifies every pixel. Add `rgb565` after the encoding name to request 16-bit pixels. On the initial 131 × 75 desktop, type `colors` in the fixture terminal for a pattern with 2, 4 and 16 colors. Add `colors` to the client command to verify this pattern, for example `build/clientcheck 15999 zrle colors rgb565`.
+
+Type `large` in the fixture terminal and repeat the original loop to check a 3840 × 2160 desktop, which large Tight, ZRLE and Zlib updates compress on several threads. Alternatively, open the fixture using a viewer at `127.0.0.1::15999` with the test-only string `Test123!`. Type `change`, `cursor`, `resize` or `large` in the fixture terminal to modify the synthetic screen. Use `quit` to exit.
 
 To test encryption, run `build/test/slate_fixture 15999 view-only tls`. The second line of output is the `pin-sha256` value that a viewer should show. TigerVNC 1.7.0 and 1.16.2 on Linux connected to this fixture, and 1.16.2 displayed the same value. Version 1.16.2 asked twice on the first connection and not at all on the second. Version 1.7.0 asks about the host name every time.
 
@@ -132,10 +138,10 @@ python -m pip install pycryptodome
 python tools/latency.py 127.0.0.1 --port 5900 --encoding tight --samples 10 --observe 5
 ```
 
-The probe connects as a shared viewer. It sends no input or clipboard data. It discards pixel payloads and incoming clipboard messages. Full refreshes can use significant bandwidth, particularly with `--encoding raw`. The other choices are `tight`, `zlib` and `zrle`.
+The probe connects as a shared viewer. It sends no input or clipboard data. It discards pixel payloads and incoming clipboard messages. Full refreshes can use significant bandwidth, particularly with `--encoding raw`. The other choices are `tight`, `zlib`, `zrle` and `hextile`. Hextile needs a separate header check for each 16 × 16 tile, which can add noticeable time to the Python measurements. Add `--rgb565` to measure a viewer requesting 16-bit color. This changes only the probe connection.
 
 - **From connection start** reports elapsed time to the successful authentication result, the first byte of the framebuffer update and the complete first frame. This includes address resolution, TCP setup, RFB negotiation and client processing. To measure capture startup, disconnect other viewers and let capture go idle first.
-- **First refresh** starts when the probe sends its first request and encoding selection in one write immediately after ServerInit. This write also requests 32-bit true color if the server offered a different format. Capture may already be underway. The probe negotiates Fence afterwards so its round trip is separate from startup.
+- **First refresh** starts when the probe sends its first request and encoding selection in one write immediately after ServerInit. This write also requests the selected pixel format if the server offered a different one. The default is 32-bit true color. Capture may already be underway. The probe negotiates Fence afterwards so its round trip is separate from startup.
 - Forced requests cover a centered 64 × 64 square, a 512 × 512 square and the full desktop. Each size gets two warmups. The timer measures the request through receipt of the complete update, including protocol parsing. A forced refresh can reuse an existing snapshot.
 - Optional observation sends incremental requests until the time limit. Intervals include waiting for the desktop to change. A static desktop may return no updates. The first-to-last-byte interval measures only the part after delivery begins.
 - These figures exclude viewer decoding, rendering and display scanout. They cannot establish input-to-display latency.
@@ -147,6 +153,68 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Responsiveness in 1.0.39
+
+The Windows x64 builds ran under Wine 5.0.2 on a shared host. All comparisons below use 1.0.38 as the baseline. The timings are in milliseconds. Use the [latency probe](#measuring-a-running-server) for a particular PC and viewer connection.
+
+### Input after connecting
+
+A loopback viewer sent a key and a click immediately after receiving its first pixel. A clipboard message marked the end of the sequence. Each test also sent input before the first image, which the server must ignore. The test covered Linux and Windows under Wine, with and without TLS, both directly and through the service link. In 1.0.38, 264 of 2,400 sequences were incomplete. All 4,800 sequences arrived in order in 1.0.39.
+
+A separate test ran the release executables with GDI on a 1280 × 720 virtual display. After a quiet interval, a key press or click triggered a repaint with a delay of 0 to 20 ms. The timer ran from sending input to receiving the changed pixel on loopback without TLS. Each build had 512 trials at each frame rate. The measurements include the artificial repaint delay and exclude physical display latency.
+
+| Frame limit | Median 1.0.38 | Median 1.0.39 | 95th percentile 1.0.38 | 95th percentile 1.0.39 |
+| --- | ---: | ---: | ---: | ---: |
+| 30 fps | 30.53 | 24.86 | 50.58 | 51.63 |
+| 60 fps | 22.15 | 21.71 | 38.33 | 37.19 |
+
+Only the 30 fps GDI path checks for an earlier repaint. The median improved there, though the 95th percentile rose by about 1 ms. The default 60 fps result changed little. The viewer also tried to connect as soon as the port opened. Four of eight launches needed a retry in 1.0.38. All eight connected on the first attempt in 1.0.39.
+
+### Service and reconnects
+
+A test process ran the Windows network and desktop workers on separate threads with their usual pipes on a 1280 × 720 virtual display. Each version had 40 trials per case. The median time for the service to report a viewer joining fell from 357 to 1.0 ms. For a viewer leaving it fell from 430 to 0.7 ms. These timings end at receipt of the status message, before the tray repaints.
+
+For a viewer waiting for a display, the median time from selecting it to receiving a pixel fell from 34.8 to 9.0 ms. With the display already selected, connection through first pixel took 6.0 and 6.5 ms respectively.
+
+During simulated desktop switches, one viewer stayed connected while groups of five left and reconnected. The 1.0.39 fixtures accepted 9,600 replacements on Windows under Wine and 27,200 on Linux. Half used TLS. The fixtures checked initialization of the last group after the desktop returned.
+
+A separate 27-minute run put up to six encrypted viewers on a changing 1024 × 768 desktop. They switched encodings and pixel formats, skipped frames and reconnected. All 11,921 decoded updates matched the Raw reference at the requested color precision, including 17,705 CopyRect rectangles.
+
+Across 47 trials per case, median time to stop an idle listener fell from 54.18 to 0.66 ms. With six viewers holding their sockets open, it fell from 246.31 to 102.64 ms. On Wine, an immediate restart after **Disconnect all** succeeded with viewers that left their sockets open. When a viewer answered a server-initiated close immediately, the port could still be busy on both versions. The listener keeps exclusive use of its port. Native Windows service transitions, GPU capture and physical monitor changes still need separate testing.
+
+### First frame and refresh
+
+The Python probe connected over TCP loopback without TLS to the mixed 3840 × 1200 `wide` fixture. The image was ready before connection. First frame includes connection setup and authentication through receipt of the complete image. Refresh measures a full request on an established connection. Both exclude viewer decoding and display. The builds alternated order. Each median covers 48 connections or 96 refreshes after warmups.
+
+| Encoding | First frame 1.0.38 | First frame 1.0.39 | Refresh 1.0.38 | Refresh 1.0.39 |
+| --- | ---: | ---: | ---: | ---: |
+| Tight | 14.35 | 13.94 | 11.28 | 9.68 |
+| ZRLE | 21.13 | 12.17 | 16.67 | 10.67 |
+| Zlib | 30.74 | 26.39 | 26.47 | 24.69 |
+| Raw | 12.49 | 13.45 | 10.23 | 10.92 |
+| Tight RGB565 | 36.97 | 11.65 | 34.74 | 11.63 |
+| ZRLE RGB565 | 39.10 | 12.47 | 35.08 | 8.43 |
+| Zlib RGB565 | 39.16 | 13.46 | 36.50 | 10.78 |
+| Raw RGB565 | 29.05 | 8.35 | 29.77 | 7.46 |
+
+Load varied across runs. Full-color Raw sent the same number of bytes and was slightly slower in this comparison. The largest gains came from converting to 16-bit color when requested. The default remains full color.
+
+An independent LibVNCClient 0.9.15 test included decoding and compared the first and last images against Raw. Over 21 measured refreshes after three warmups, median Hextile delivery on the wide desktop fell from 16.66 to 12.24 ms and traffic from 18.45 to 4.94 MB. On a synthetic editor window, Hextile traffic fell from 5.92 to 0.35 MB while median time rose from 8.01 to 8.56 ms.
+
+### Limited bandwidth
+
+A separate loopback relay paced traffic at 25 Mbit/s with 15 ms added each way. Both versions used the service link, TLS and full color. Each median covers eight connections after one warmup, from the start of RFB negotiation through the complete first image. The TCP connection was already open.
+
+| Synthetic desktop | Tight 1.0.38 | Tight 1.0.39 | ZRLE 1.0.38 | ZRLE 1.0.39 |
+| --- | ---: | ---: | ---: | ---: |
+| Wide | 1,552 | 1,504 | 1,495 | 1,440 |
+| Editor | 384 | 329 | 385 | 329 |
+| Grid | 399 | 340 | 347 | 306 |
+
+Smaller transfers accounted for most of the difference. Authentication took about 240 ms on both versions. A key event followed by a one-pixel reply took about 31 to 33 ms.
+
+At 5 Mbit/s with 40 ms added each way, six measured connections per case showed a larger saving. The first Tight image of the editor fell from 1,211 to 917 ms. On the wide desktop, Tight fell from 7,021 to 6,766 ms and ZRLE from 6,752 to 6,445 ms. A key event with a one-pixel reply still took about 82 ms.
 
 ## Service and viewer latency in 1.0.38
 
@@ -388,12 +456,13 @@ The Windows app was exercised on an isolated Wine desktop. Checks included setti
 cmake --build build/test --config Release --target slate_bench
 build/test/slate_bench
 build/test/slate_bench --wide
+build/test/slate_bench --wide --rgb565
 build/test/slate_bench --photo
 build/test/slate_bench --patches
 build/test/slate_bench --link
 ```
 
-With a multi-configuration generator, run the executable from the Release subdirectory. The `--link` option measures the [service handoff](#service-handoff). The default run measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. It generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
+With a multi-configuration generator, run the executable from the Release subdirectory. The `--link` option measures the [service handoff](#service-handoff). The default run measures repeated encoding of a patterned 1920 × 1080 desktop, a 512 × 512 update and a 64 × 64 update. The **canvas** rows use the RGBX negotiation described above. The optional `--wide` run measures the compressed encodings on the mixed desktop described above, and `--photo` measures them on a smooth 1920 × 1080 image with grain in each channel. The `--patches` run measures 128 separate changes per update. Add `--rgb565` to any encoder run to request 16-bit pixels. This omits the canvas row, which requires RGBX. The benchmark generates each image and finds the changed regions before starting the timer. The output callback counts bytes and records the first write. Each case has two warmups and 30 measured samples.
 
 One run of the original 1.0.0 Windows x64 benchmark under Wine gave the following medians. These timings depend on CPU load and image content. They exclude capture, desktop change detection, network, viewer decode and display latency.
 

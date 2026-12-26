@@ -69,12 +69,55 @@ struct Viewer {
                     for (int x = part.x; x < part.right(); ++x, p += flat ? 0 : bytes)
                         image[y * screen.w + x] = color(p, rgb);
             };
+            auto indexed = [&](Rect part, const Byte* palette, int colors, int bits, const Byte* p,
+                               bool rgb) {
+                int stride = (part.w * bits + 7) / 8;
+                int mask = (1 << bits) - 1;
+                for (int y = part.y; y < part.bottom(); ++y, p += stride) {
+                    for (int x = 0; x < part.w; ++x) {
+                        int bit = x * bits;
+                        int index = (p[bit / 8] >> (8 - bits - bit % 8)) & mask;
+                        CHECK(index < colors);
+                        image[y * screen.w + part.x + x] = color(palette + 3 * index, rgb);
+                    }
+                    int padding = stride * 8 - part.w * bits;
+                    CHECK(!(p[stride - 1] & ((1 << padding) - 1)));
+                }
+            };
             const bool rgbx = format.rgbx();
             if (kind == Raw)
                 paint(r, take(size * 4), 4, rgbx);
             else if (kind == Rre) {
                 CHECK(number(4) == 0);
                 paint(r, take(4), 4, rgbx, true);
+            } else if (kind == Hextile) {
+                const Byte *background = nullptr, *foreground = nullptr;
+                for (int y = r.y; y < r.bottom(); y += 16)
+                    for (int x = r.x; x < r.right(); x += 16) {
+                        Rect tile = intersect(r, {x, y, 16, 16});
+                        unsigned flags = number(1);
+                        if (flags == 1) {
+                            paint(tile, take(tile.w * tile.h * 4), 4, rgbx);
+                            background = foreground = nullptr;
+                            continue;
+                        }
+                        if (flags & 2) background = take(4);
+                        CHECK(background);
+                        paint(tile, background, 4, rgbx, true);
+                        flags &= ~2u;
+                        if (!flags) continue;
+                        CHECK(flags == 8 || flags == 12 || flags == 24);
+                        if (flags == 12) foreground = take(4);
+                        if (flags == 24) foreground = nullptr;
+                        CHECK(foreground || flags == 24);
+                        for (unsigned n = number(1); n; --n) {
+                            const Byte* pixel = foreground ? foreground : take(4);
+                            int xy = number(1), wh = number(1);
+                            Rect part{x + (xy >> 4), y + (xy & 15), (wh >> 4) + 1, (wh & 15) + 1};
+                            CHECK(intersect(part, tile) == part);
+                            paint(part, pixel, 4, rgbx, true);
+                        }
+                    }
             } else if (kind == Zlib) {
                 auto* data = expand(streams[4], number(4), size * 4);
                 CHECK(plain.size() == size_t(size) * 4);
@@ -85,8 +128,17 @@ struct Viewer {
                 for (int y = r.y; y < r.bottom(); y += 64)
                     for (int x = r.x; x < r.right(); x += 64) {
                         Rect tile = intersect(r, {x, y, 64, 64});
-                        CHECK(data < end && *data <= 1);
-                        const bool flat = *data++ == 1;
+                        CHECK(data < end && *data <= 16);
+                        int mode = *data++;
+                        if (mode >= 2) {
+                            int bits = mode == 2 ? 1 : mode <= 4 ? 2 : 4;
+                            int bytes = mode * 3 + ((tile.w * bits + 7) / 8) * tile.h;
+                            CHECK(end - data >= bytes);
+                            indexed(tile, data, mode, bits, data + mode * 3, rgbx);
+                            data += bytes;
+                            continue;
+                        }
+                        const bool flat = mode == 1;
                         const int length = flat ? 3 : tile.w * tile.h * 3;
                         CHECK(end - data >= length);
                         paint(tile, data, 3, rgbx, flat);
@@ -100,25 +152,88 @@ struct Viewer {
                     paint(r, take(3), 3, true, true);
                     continue;
                 }
-                CHECK(!(control & 0xcf));
-                if (size * 3 < 12) {
-                    paint(r, take(size * 3), 3, true);
-                    continue;
+                CHECK(!(control & 0x8f));
+                const Byte* palette = nullptr;
+                int colors = 0, bits = 24;
+                if (control & 0x40) {
+                    CHECK(number(1) == 1);
+                    colors = int(number(1)) + 1;
+                    CHECK(colors >= 2);
+                    palette = take(3 * colors);
+                    bits = colors == 2 ? 1 : 8;
                 }
-                unsigned length = 0;
-                for (int shift = 0; shift < 21; shift += 7) {
-                    unsigned v = number(1);
-                    length |= (shift < 14 ? v & 127 : v) << shift;
-                    if (!(v & 128)) break;
+                size_t bytes = ((r.w * bits + 7) / 8) * r.h;
+                const Byte* data;
+                if (bytes < 12)
+                    data = take(bytes);
+                else {
+                    unsigned length = 0;
+                    for (int shift = 0; shift < 21; shift += 7) {
+                        unsigned v = number(1);
+                        length |= (shift < 14 ? v & 127 : v) << shift;
+                        if (!(v & 128)) break;
+                    }
+                    data = expand(streams[(control >> 4) & 3], length, bytes);
+                    CHECK(plain.size() == bytes);
                 }
-                auto* data = expand(streams[control >> 4], length, size * 3);
-                CHECK(plain.size() == size_t(size) * 3);
-                paint(r, data, 3, true);
+                if (palette)
+                    indexed(r, palette, colors, bits, data, true);
+                else
+                    paint(r, data, 3, true);
             }
         }
         CHECK(pos == wire.size());
     }
 };
+
+void testPalettes() {
+    // An odd width leaves padding bits in every packed format. Alternate
+    // palette and ordinary pixels on the same connection in both byte orders
+    // of the color channels, with the pointer on the server or the viewer.
+    const Rect screen{0, 0, 63, 35};
+    Composer source(selectDisplays({{L"d", L"monitor", L"display", screen}}, {L"d"}), 1);
+    std::vector<Pixel> pixels(screen.w * screen.h), expected(pixels.size());
+    auto pointer = std::make_shared<CursorShape>(CursorShape{3, 2, 0, 0, std::vector<Pixel>(6, 0x80ffa023)});
+    Encoder encoder;
+    Viewer viewer(screen);
+    for (int colors : {2, 3, 4, 17, 5, 8, 16, 2}) {
+        for (int y = 0; y < screen.h; ++y)
+            for (int x = 0; x < screen.w; ++x) {
+                unsigned i = (x + y / 2) % colors;
+                pixels[y * screen.w + x] = (Pixel(x + y / 2) << 24) | (0x100000 + i * 0x050703);
+            }
+        source.blit(screen, pixels.data(), screen.w * 4);
+        auto frame = source.publish({61, 32, pointer});
+        CHECK(frame);
+        for (bool local : {true, false}) {
+            frame->read(screen, expected.data(), !local);
+            for (auto& pixel : expected)
+                pixel &= 0xffffff;
+            for (bool rgb : {false, true}) {
+                Format format;
+                if (rgb) std::swap(format.rs, format.bs);
+                for (int kind : {Tight, Zrle, Hextile}) {
+                    viewer.wire.clear();
+                    encoder.update(*frame, {screen}, kind, format, local, false, false,
+                                   [&](View bytes, bool last) {
+                                       CHECK(last);
+                                       viewer.wire.insert(viewer.wire.end(), bytes.begin(), bytes.end());
+                                   });
+                    viewer.apply(format);
+                    CHECK(viewer.image == expected);
+                    if (local && kind == Hextile && colors == 2) {
+                        // The checkerboard uses both colors again on tile two.
+                        CHECK(viewer.wire.at(16) == 14);
+                        unsigned runs = viewer.wire.at(16 + 1 + 8);
+                        CHECK(viewer.wire.at(16 + 1 + 8 + 1 + 2 * runs) == 8);
+                    }
+                    if (local && kind == Tight) CHECK(bool(viewer.wire.at(16) & 0x40) == (colors <= 16));
+                    if (local && kind == Zrle) CHECK(viewer.plain.at(0) == (colors <= 16 ? colors : 0));
+                }
+            }
+        }
+    }
+}
 
 void testStreams() {
     const Rect screen{0, 0, 1100, 700};
@@ -163,7 +278,7 @@ void testStreams() {
         if (auto next = source.publish()) frame = std::move(next);
         Format format;
         UpdateExtras extras;
-        int encoding = std::array{Raw, Tight, Zlib, Zrle, Zrle, Zrle}[upTo(6)];
+        int encoding = std::array{Raw, Hextile, Tight, Zlib, Zrle, Zrle, Zrle}[upTo(7)];
         if (connect) encoding = Zrle;
         if (connect || upTo(2)) {
             format.rs = 0;
@@ -172,10 +287,16 @@ void testStreams() {
             extras.rre = upTo(2) != 0;
         }
         viewer->wire.clear();
+        bool complete = false;
         encoder->update(
             *frame, damage.take(*frame, screen, upTo(4) == 0, false), encoding, format, true, false, false,
-            [&](View packet) { viewer->wire.insert(viewer->wire.end(), packet.begin(), packet.end()); },
+            [&](View packet, bool last) {
+                CHECK(!complete && !packet.empty());
+                viewer->wire.insert(viewer->wire.end(), packet.begin(), packet.end());
+                complete = last;
+            },
             extras);
+        CHECK(complete);
         viewer->apply(format);
         frame->read(screen, expected.data(), false);
         for (auto& p : expected)
@@ -264,6 +385,7 @@ void testCoalesce() {
 }
 
 int main() {
+    testPalettes();
     testStreams();
     testCoalesce();
     testMessages();
@@ -272,6 +394,12 @@ int main() {
     using namespace std::chrono_literals;
     auto start = std::chrono::steady_clock::time_point{};
     for (int fps : {30, 60, 90, 120, 144}) {
+        Cadence check(fps, start);
+        auto normal = check.next(start, false);
+        CHECK(check.afterInput(start, 2ms) == (fps == 30 ? start + 9ms : normal));
+        CHECK(check.afterInput(normal - 6ms, 1ms) == normal);
+        CHECK(check.afterInput(start, 25ms) == normal);
+        CHECK(check.next(normal, false) == normal + (normal - start));
         Cadence cadence(fps, start);
         auto deadline = start;
         for (int i = 0; i < fps; ++i)
@@ -405,6 +533,9 @@ int main() {
                 for (int y = 0; y < box.h; ++y)
                     for (int x = 0; x < box.w; ++x)
                         pixels[y * box.w + x] = pad | (unsigned(y + offset) << 10) | unsigned(x);
+                // Break one match at the end of a tile row. A copy must
+                // avoid the changed pixel even if its neighbors match.
+                if (offset == 41) pixels[63 * box.w + 63] ^= 1;
                 scroll.blit(box, pixels.data(), box.w * 4);
             }
             return scroll.publish();
@@ -419,6 +550,11 @@ int main() {
             Rect dst = copy.destination;
             Rect src{dst.x, copy.sourceY, dst.w, dst.h};
             CHECK(src.y == dst.y + 41);
+            std::vector<Pixel> original(src.w * src.h), moved(original.size());
+            base->read(src, original.data(), false);
+            now->read(dst, moved.data(), false);
+            for (size_t i = 0; i < original.size(); ++i)
+                CHECK(!((original[i] ^ moved[i]) & 0xffffff));
             CHECK(std::any_of(layout.displays.begin(), layout.displays.end(), [&](const Display& display) {
                 Rect r = layout.local(display.bounds);
                 return intersect(src, r) == src && intersect(dst, r) == dst;

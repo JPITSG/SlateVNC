@@ -7,8 +7,10 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -74,6 +76,13 @@ struct Wire {
     std::optional<TlsSession> tls{};
     std::mutex tlsLock{};
     Bytes sealed{};
+    using Epoch = std::optional<std::uint64_t>;
+    std::mutex delivery{};
+    Epoch shown{};
+    Epoch displayed() {
+        std::lock_guard guard(delivery);
+        return shown;
+    }
     // Share one writer wakeup across SetPixelFormat, SetEncodings and
     // FramebufferUpdateRequest. Never wait for another byte to complete a batch.
     bool setupFollows(int type) const {
@@ -184,35 +193,42 @@ struct Wire {
         const auto n = recv(socket, &next, 1, MSG_PEEK);
         if (!n || (n < 0 && !wouldBlock())) throw Closed{};
     }
-    void write(View v) {
-        if (!tls) return transmit(v);
+    void write(View v, Epoch image = {}) {
+        if (!tls) return transmit(v, image);
         while (!v.empty()) {
             auto part = v.first(std::min(v.size(), sealBatch));
             {
                 std::lock_guard guard(tlsLock);
                 if (!tls->write(part, sealed)) throw Closed{};
             }
-            transmit(sealed);
+            transmit(sealed, part.size() == v.size() ? image : std::nullopt);
             sealed.clear();
             v = v.subspan(part.size());
         }
     }
-    void transmit(View v) {
+    void transmit(View v, Epoch image = {}) {
         while (!v.empty()) {
 #ifdef _WIN32
             int flags = 0;
 #else
             int flags = MSG_NOSIGNAL;
 #endif
+            // A viewer can react to the last byte before send() returns.
+            // Serialize the first image of a new layout with input only
+            // across that nonblocking call, never while waiting for space.
+            std::unique_lock guard(delivery, std::defer_lock);
+            if (image && image != shown && v.size() <= sendBuffer) guard.lock();
             // Bound the system memory used to buffer each call.
             int n = send(socket, reinterpret_cast<const char*>(v.data()),
                          int(std::min<size_t>(v.size(), sendBuffer)), flags);
             if (n < 0 && wouldBlock()) {
+                if (guard.owns_lock()) guard.unlock();
                 // Drop a viewer that accepts nothing for this long.
                 wait(true, Clock::now() + 8s);
                 continue;
             }
             if (n <= 0) throw Closed{};
+            if (guard.owns_lock() && size_t(n) == v.size()) shown = image;
             sent.fetch_add(n, std::memory_order_relaxed);
             v = v.subspan(n);
         }
@@ -277,12 +293,17 @@ struct Server::Impl {
     Settings config;
     std::unique_ptr<TlsServer> secure; // Every connection must use it when present.
     Socket listener = invalid;
+#ifdef _WIN32
+    WSAEVENT incoming = WSA_INVALID_EVENT;
+#endif
     std::thread acceptor;
     std::atomic<bool> closing{true};
+    std::atomic<bool> awaitingLayout{};
+    std::atomic<bool> awaitingSlot{};
     std::atomic<unsigned> viewers{};
     std::atomic<std::uint64_t> bytes{}, updates{};
     std::mutex state, peersLock;
-    std::condition_variable wake;
+    std::condition_variable wake, vacancy;
     Layout layout;
     std::uint64_t epoch{}, clipSerial{};
     std::shared_ptr<const Frame> frame;
@@ -295,21 +316,54 @@ struct Server::Impl {
         ClientId id;
         std::string name;
         std::atomic<bool> cancel{};
-        std::atomic<std::uint64_t> shown{};
+        Clock::time_point releaseAfter{};
         Byte blockedButtons{};
         std::deque<Command> queue;
         Peer(Socket s, ClientId id, const char* host) : socket(s), id(id), name(host) {}
-        void end() {
-            if (!cancel.exchange(true)) shutdown(socket, 2);
+        void end(bool byServer = false) {
+            if (cancel.exchange(true)) return;
+            if (byServer) {
+                releaseAfter = Clock::now() + 100ms;
+                shutdown(socket, 1); // No further output. Let the viewer acknowledge the close.
+            } else
+                shutdown(socket, 2);
+        }
+        // On an exclusive Windows listener an old connection can keep the port
+        // busy. Finish a server-initiated close as soon as the viewer replies.
+        void release() {
+            char discard[4096];
+            for (int drained = 0; drained < 64 * 1024;) {
+                auto left =
+                    std::chrono::duration_cast<std::chrono::microseconds>(releaseAfter - Clock::now());
+                if (left.count() <= 0) break;
+                int n = recv(socket, discard, sizeof(discard), 0);
+                if (!n) return;
+                if (n > 0) {
+                    drained += n;
+                    continue;
+                }
+                if (!wouldBlock()) break;
+                fd_set set;
+                FD_ZERO(&set);
+                FD_SET(socket, &set);
+                timeval limit{0, long(left.count())};
+                if (select(int(socket) + 1, &set, nullptr, nullptr, &limit) <= 0) break;
+            }
+            // A stalled viewer must not hold up the next start.
+            const linger reset{1, 0};
+            setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
         }
         ~Peer() { closeSocket(socket); }
     };
-    // Keep a reader ready for the first greeting. Grow only for concurrent
-    // connections and give each session a fresh socket, queue and input state.
+    // Keep the first reader and writer ready. Grow only for concurrent
+    // connections. Every session has its own Wire, encoder and input state.
     struct Slot {
-        std::thread reader;
+        std::thread reader, writer;
         std::condition_variable ready;
         std::optional<Peer> peer;
+        std::binary_semaphore begin{0}, finished{0};
+        Wire* wire{};
+        Rect screen;
     };
     ClientId next = 0;
     std::array<Slot, 6> slots;
@@ -326,15 +380,41 @@ struct Server::Impl {
         WSACleanup();
 #endif
     }
-    void drop(Peer* except = nullptr) {
-        std::lock_guard lock(peersLock);
-        for (auto& slot : slots)
-            if (slot.peer && &*slot.peer != except) slot.peer->end();
+    void notifyCancelled() {
+        // The socket loops also read cancel without this lock. Pair the
+        // wakeup with the lock so it cannot slip between a sender's last
+        // check of cancel and its wait for work.
+        std::lock_guard lock(state);
         wake.notify_all();
     }
+    void drop(Peer* except = nullptr) {
+        {
+            std::lock_guard lock(peersLock);
+            for (auto& slot : slots)
+                if (slot.peer && &*slot.peer != except) slot.peer->end(true);
+        }
+        notifyCancelled();
+    }
+    void configured() {
+        if (awaitingLayout.exchange(false)) awaitingLayout.notify_one();
+    }
     void stop() {
-        closing = true;
-        if (acceptor.joinable()) acceptor.join();
+        {
+            std::lock_guard lock(peersLock);
+            closing = true;
+        }
+        configured(); // Startup may have failed before the first layout.
+        if (acceptor.joinable()) {
+            // Stop also runs on the window thread. Wake an idle listener
+            // before joining so the controls can respond immediately.
+            vacancy.notify_one();
+#ifdef _WIN32
+            if (incoming) WSASetEvent(incoming);
+#elif defined(__linux__)
+            shutdown(listener, SHUT_RDWR);
+#endif
+            acceptor.join();
+        }
         if (listener != invalid) {
             closeSocket(listener);
             listener = invalid;
@@ -343,14 +423,21 @@ struct Server::Impl {
         for (auto& slot : slots) {
             slot.ready.notify_one();
             if (slot.reader.joinable()) slot.reader.join();
+            if (slot.writer.joinable()) {
+                slot.begin.release(); // No reader remains to supply another Wire.
+                slot.writer.join();
+            }
         }
+#ifdef _WIN32
+        if (incoming) WSACloseEvent(std::exchange(incoming, WSA_INVALID_EVENT));
+#endif
         config = Settings{};
         secure.reset();
         std::lock_guard lock(state);
         frame.reset();
         clip.clear();
     }
-    void start(const Settings& s) {
+    void start(const Settings& s, Start when) {
         if (!closing) throw std::runtime_error("Server already running");
         if (!s.password.valid()) throw std::runtime_error("Set an eight-character VNC password");
         if (s.port < 1 || s.port > 65535) throw std::runtime_error("Port must be 1 to 65535");
@@ -384,18 +471,39 @@ struct Server::Impl {
             stop();
             throw BindError("Address or port unavailable. Check your adapter or retry shortly.");
         }
+#ifdef _WIN32
+        incoming = WSACreateEvent();
+        if (incoming && WSAEventSelect(listener, incoming, FD_ACCEPT))
+            WSACloseEvent(std::exchange(incoming, WSA_INVALID_EVENT));
+#endif
         bytes = 0;
         updates = 0;
+        awaitingLayout = when == Start::AfterLayout;
         closing = false;
         try {
-            startReader(slots.front());
+            startSlot(slots.front());
             acceptor = std::thread([this] { acceptLoop(); });
         } catch (...) {
             stop();
             throw;
         }
     }
-    void startReader(Slot& slot) {
+    void startSlot(Slot& slot) {
+        if (!slot.writer.joinable())
+            slot.writer = std::thread([this, &slot] {
+                for (;;) {
+                    slot.begin.acquire();
+                    if (!slot.wire) return;
+                    try {
+                        writeLoop(*slot.peer, *slot.wire, slot.screen);
+                    } catch (const Closed&) {
+                    } catch (const std::exception&) {
+                        events.log("Could not encode the desktop");
+                    }
+                    slot.peer->end();
+                    slot.finished.release();
+                }
+            });
         slot.reader = std::thread([this, &slot] {
             std::unique_lock lock(peersLock);
             for (;;) {
@@ -405,40 +513,95 @@ struct Server::Impl {
                     return;
                 }
                 lock.unlock();
-                session(*slot.peer);
-                if (closing) release(slot.peer->socket);
+                auto message = session(slot);
+                // The writer is done. Synchronize with drop() too before
+                // reading the shutdown time, then let all peers drain together.
                 lock.lock();
+                if (slot.peer->releaseAfter != Clock::time_point{}) {
+                    lock.unlock();
+                    slot.peer->release();
+                    lock.lock();
+                }
                 slot.peer.reset();
+                vacancy.notify_one();
+                // A slow activity log must not keep a finished connection
+                // in the six-viewer limit. A new socket may wait here
+                // until the report has been delivered.
+                if (!message.empty()) {
+                    lock.unlock();
+                    events.log(std::move(message));
+                    lock.lock();
+                }
             }
         });
     }
-    // Windows keeps a port busy until every viewer has closed its side. Give
-    // them a moment to notice the end, then make way for the next start.
-    static void release(Socket s) {
-        std::this_thread::sleep_for(100ms);
-        const linger reset{1, 0};
-        setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
+    bool connectionReady() {
+#ifdef _WIN32
+        if (incoming) {
+            auto result = WSAWaitForMultipleEvents(1, &incoming, FALSE, 1000, FALSE);
+            if (result == WSA_WAIT_TIMEOUT || closing) return false;
+            WSANETWORKEVENTS events{};
+            if (result == WSA_WAIT_EVENT_0 && !WSAEnumNetworkEvents(listener, incoming, &events))
+                return (events.lNetworkEvents & FD_ACCEPT) != 0;
+        }
+#endif
+        // Also works if a socket provider cannot signal an event.
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(listener, &set);
+        timeval timeoutVal{0, 100000};
+        return select(int(listener) + 1, &set, nullptr, nullptr, &timeoutVal) > 0;
     }
     void acceptLoop() {
+        // The socket backlog holds early connections. Do not send a
+        // greeting or admit a viewer against the previous selection.
+        awaitingLayout.wait(true);
         while (!closing) {
-            fd_set set;
-            FD_ZERO(&set);
-            FD_SET(listener, &set);
-            timeval timeoutVal{0, 100000};
-            int ready = select(int(listener) + 1, &set, nullptr, nullptr, &timeoutVal);
-            if (ready <= 0) continue;
-            std::lock_guard lock(peersLock);
+            if (!connectionReady()) continue;
+            std::unique_lock lock(peersLock);
+            auto vacant = [&] {
+                return std::find_if(slots.begin(), slots.end(), [](auto& slot) { return !slot.peer; });
+            };
+            auto slot = vacant();
+            if (slot == slots.end() && !closing) {
+                // A replacement can connect just before the old viewer
+                // leaves. Without a desktop there may be no other activity
+                // to wake the readers, even after the socket has closed.
+                const auto started = Clock::now();
+                if (patient) {
+                    std::lock_guard guard(state);
+                    if (!layout.valid()) {
+                        awaitingSlot = true;
+                        wake.notify_all();
+                    }
+                }
+                auto available = [&] {
+                    slot = vacant();
+                    return closing || slot != slots.end();
+                };
+                const auto limit = started + (awaitingSlot ? 120ms : 50ms);
+                // Check for a departure *after* waiting. A reader can
+                // still be releasing input or finishing a socket shutdown.
+                if (!vacancy.wait_until(lock, limit, available) &&
+                    std::any_of(slots.begin(), slots.end(),
+                                [](auto& slot) { return slot.peer->cancel.load(); }))
+                    vacancy.wait_until(lock, started + 250ms, available);
+                awaitingSlot = false;
+            }
             if (closing) return;
             sockaddr_storage addr{};
             Len len = sizeof(addr);
             Socket s = accept(listener, reinterpret_cast<sockaddr*>(&addr), &len);
             if (s == invalid) continue;
+#ifdef _WIN32
+            // A new socket inherits the listener's event association.
+            if (incoming) WSAEventSelect(s, nullptr, 0);
+#endif
             char host[INET6_ADDRSTRLEN]{};
             const void* ip = addr.ss_family == AF_INET
                                  ? (void*)&reinterpret_cast<sockaddr_in*>(&addr)->sin_addr
                                  : (void*)&reinterpret_cast<sockaddr_in6*>(&addr)->sin6_addr;
             inet_ntop(addr.ss_family, ip, host, sizeof(host));
-            auto slot = std::find_if(slots.begin(), slots.end(), [](auto& s) { return !s.peer; });
             bool allow = slot != slots.end();
             {
                 std::lock_guard guard(state);
@@ -465,7 +628,7 @@ struct Server::Impl {
             option(s, SOL_SOCKET, SO_KEEPALIVE, 1);
             option(s, SOL_SOCKET, SO_SNDBUF, sendBuffer);
             try {
-                if (!slot->reader.joinable()) startReader(*slot);
+                if (!slot->reader.joinable()) startSlot(*slot);
                 slot->peer.emplace(s, ++next, host);
                 slot->ready.notify_one();
             } catch (...) {
@@ -566,8 +729,8 @@ struct Server::Impl {
             attempts.erase(peer.name);
             while (!layout.valid()) {
                 if (!patient || peer.cancel) throw Closed{};
-                wake.wait_for(guard, 250ms);
                 wire.check();
+                wake.wait_for(guard, awaitingSlot ? 5ms : 250ms);
             }
             screen = layout.screen();
         }
@@ -596,9 +759,9 @@ struct Server::Impl {
         return screen;
     }
 
-    void session(Peer& peer) {
+    std::string session(Slot& slot) {
+        Peer& peer = *slot.peer;
         Wire wire{peer.socket, peer.cancel, Clock::now() + 12s, bytes};
-        std::thread writer;
         bool authenticated = false;
         try {
             authenticate(peer, wire);
@@ -613,17 +776,9 @@ struct Server::Impl {
             events.connected();
             events.log("Connected from " + peer.name + (config.viewOnly ? " (view only" : " (interactive") +
                        (secure ? ", encrypted)" : ")"));
-            Rect screen = initialize(peer, wire);
-            writer = std::thread([&, screen] {
-                try {
-                    writeLoop(peer, wire, screen);
-                } catch (const Closed&) {
-                } catch (const std::exception&) {
-                    events.log("Could not encode the desktop");
-                }
-                peer.end();
-                wake.notify_all();
-            });
+            slot.screen = initialize(peer, wire);
+            slot.wire = &wire;
+            slot.begin.release();
             while (!peer.cancel)
                 receive(peer, wire);
         } catch (const Closed&) {
@@ -631,14 +786,17 @@ struct Server::Impl {
             events.log(e.what());
         }
         peer.end();
-        wake.notify_all();
+        if (slot.wire) notifyCancelled();
         if (authenticated) events.release(peer.id);
-        if (writer.joinable()) writer.join();
-        if (authenticated) {
-            --viewers;
-            events.disconnected();
-            events.log("Disconnected from " + peer.name);
+        if (slot.wire) {
+            // End all writes before destroying this session or reusing its slot.
+            slot.finished.acquire();
+            slot.wire = nullptr;
         }
+        if (!authenticated) return {};
+        --viewers;
+        events.disconnected();
+        return "Disconnected from " + peer.name;
     }
 
     void receive(Peer& peer, Wire& w) {
@@ -684,8 +842,9 @@ struct Server::Impl {
             w.skip(2);
             auto sym = w.u32();
             if (!config.viewOnly && !peer.cancel) {
+                const auto shown = w.displayed();
                 std::lock_guard guard(state);
-                if (peer.shown == epoch && layout.valid()) events.key(peer.id, pressed, sym);
+                if (shown == epoch && layout.valid()) events.key(peer.id, pressed, sym);
             }
             return;
         }
@@ -693,10 +852,11 @@ struct Server::Impl {
             auto buttons = w.u8();
             int x = int(w.u16()), y = int(w.u16());
             if (!config.viewOnly && !peer.cancel) {
+                const auto shown = w.displayed();
                 std::lock_guard guard(state);
                 x += layout.bounds.x;
                 y += layout.bounds.y;
-                auto* target = peer.shown == epoch && layout.valid() ? layout.displayAt(x, y) : nullptr;
+                auto* target = shown == epoch && layout.valid() ? layout.displayAt(x, y) : nullptr;
                 peer.blockedButtons &= buttons;
                 if (!target ||
                     !events.pointer(peer.id, Byte(buttons & ~peer.blockedButtons), x, y, *target)) {
@@ -918,7 +1078,7 @@ struct Server::Impl {
                 continue;
             encoder.update(
                 *f, parts, options.encoding, format, options.cursor, shape, position,
-                [&](View packet) {
+                [&](View packet, bool lastPacket) {
                     if (peer.cancel) throw Closed{};
                     // A viewer may ask for the first image both on
                     // connect and on its first screenshot. Only fold
@@ -932,11 +1092,13 @@ struct Server::Impl {
                             peer.queue.pop_front();
                         }
                     }
-                    wire.write(packet);
+                    if (lastPacket && !parts.empty())
+                        wire.write(packet, f->epoch);
+                    else
+                        wire.write(packet);
                 },
                 extras);
             ++updates;
-            peer.shown = f->epoch;
             last = f->cursor;
             refreshCursor = false;
             requested = false;
@@ -948,8 +1110,8 @@ struct Server::Impl {
 
 Server::Server(Events& e, bool patient) : impl(std::make_unique<Impl>(e, patient)) {}
 Server::~Server() = default;
-void Server::start(const Settings& s) {
-    impl->start(s);
+void Server::start(const Settings& s, Start when) {
+    impl->start(s, when);
 }
 void Server::stop() {
     impl->stop();
@@ -976,6 +1138,7 @@ void Server::layout(Layout l, std::uint64_t epoch, bool transient) {
         impl->paused = false;
     }
     if (unavailable && !transient) impl->drop();
+    impl->configured();
     impl->wake.notify_all();
 }
 void Server::publish(std::shared_ptr<const Frame> frame) {

@@ -21,6 +21,7 @@ struct Desktop final : Events {
     Pipe channel;
     ServerLink server{channel, *this};
     Input input;
+    Handle refresh{CreateEventW(nullptr, FALSE, FALSE, nullptr)}; // Coalesce changes until show() runs.
     Capture capture{server, *this, true};
     std::atomic<bool> ending{};
     std::atomic<unsigned> generation{}; // Counts the desktops shown so far.
@@ -48,17 +49,31 @@ struct Desktop final : Events {
         std::lock_guard lock(guard);
         return !choice.viewOnly;
     }
-    void connected() override { capture.wake(); }
+    void refreshView() {
+        if (refresh) SetEvent(refresh.value);
+    }
+    void connected() override {
+        capture.wake();
+        refreshView();
+    }
+    void disconnected() override {
+        capture.wake();
+        refreshView();
+    }
     void wanted() override { capture.wake(); }
     void key(ClientId id, bool down, std::uint32_t symbol) override {
         if (!interactive() || !reachable()) return;
         if (down && input.attention(id, symbol))
             control.send(Message(FromDesktop::Attention));
-        else
+        else {
             input.key(id, down, symbol, attached->secure() || locked);
+            if (down) capture.afterInput();
+        }
     }
     bool pointer(ClientId id, Byte buttons, int x, int y, const Display& target) override {
-        return interactive() && reachable() && input.pointer(id, buttons, x, y, target);
+        if (!interactive() || !reachable() || !input.pointer(id, buttons, x, y, target)) return false;
+        capture.afterInput();
+        return true;
     }
     void release(ClientId id) override {
         InputDesktop desktop;
@@ -68,6 +83,7 @@ struct Desktop final : Events {
     void log(std::string) override { finish(); }
     void finish() {
         ending = true;
+        refreshView();
         channel.close();
         control.close();
     }
@@ -81,7 +97,7 @@ struct Desktop final : Events {
             move.mi.dx = step;
             move.mi.dwFlags = MOUSEEVENTF_MOVE;
             SendInput(1, &move, sizeof(move));
-            std::this_thread::sleep_for(40ms);
+            if (step == 1) std::this_thread::sleep_for(40ms);
         }
     }
     static LRESULT CALLBACK window(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -106,15 +122,24 @@ struct Desktop final : Events {
         View view;
         bool applied = false;
         Clock::time_point rescan{}, nextStir{};
-        while (!ending && desktop.current()) {
-            const bool viewers = server.viewers() != 0, guarded = desktop.secure() || locked;
-            // Inspect a newly attached desktop immediately. Still drain display
-            // changes below before deciding whether it is safe to configure.
+        while (!ending) {
+            // Viewer and setting changes wake this thread alongside Windows
+            // messages. Keep polling for switches of the input desktop.
             if (rescan != Clock::time_point{})
-                MsgWaitForMultipleObjects(0, nullptr, FALSE, viewers ? 50 : 200, QS_ALLINPUT);
+                MsgWaitForMultipleObjects(refresh ? 1 : 0, &refresh.value, FALSE, server.viewers() ? 50 : 200,
+                                          QS_ALLINPUT);
+            if (ending || !desktop.current()) break;
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
                 DispatchMessageW(&msg);
+            if (changed) {
+                // Share nothing until Windows has settled on the new layout.
+                changed = applied = false;
+                capture.pause();
+                input.clear();
+                rescan = Clock::now() + 220ms;
+            }
+            const bool viewers = server.viewers() != 0, guarded = desktop.secure() || locked;
             // With nobody at the PC, Windows soon turns off its displays, and
             // some disappear until they are on again. Viewers need them.
             if (!viewers || !(guarded || (applied && !view.available)))
@@ -122,13 +147,6 @@ struct Desktop final : Events {
             else if (Clock::now() >= nextStir) {
                 stir();
                 nextStir = Clock::now() + 25s;
-            }
-            if (changed) {
-                // Share nothing until Windows has settled on the new layout.
-                changed = applied = false;
-                capture.pause();
-                input.clear();
-                rescan = Clock::now() + 220ms;
             }
             Choice next;
             {
@@ -183,7 +201,7 @@ struct Desktop final : Events {
                         finish();
                     }
                 }).join();
-                std::this_thread::sleep_for(20ms); // Windows may still be switching.
+                if (!ending) std::this_thread::sleep_for(20ms); // Windows may still be switching.
             }
             std::thread([this] {
                 InputDesktop desktop;
@@ -211,9 +229,12 @@ struct Desktop final : Events {
         next.viewOnly = m.flag();
         next.hold = m.flag();
         const Rect area = m.area();
-        std::lock_guard lock(guard);
-        choice = std::move(next);
-        quiet = area;
+        {
+            std::lock_guard lock(guard);
+            choice = std::move(next);
+            quiet = area;
+        }
+        refreshView();
     }
 };
 } // namespace
