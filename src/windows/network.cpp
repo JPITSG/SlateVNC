@@ -73,6 +73,7 @@ struct Network final : Events {
                 sent = now;
                 Message m(FromNetwork::Stats);
                 m.u32(now.viewers);
+                m.u32(now.webViewers);
                 m.u64(now.bytes);
                 m.u64(now.updates);
                 control.send(m);

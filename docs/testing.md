@@ -2,7 +2,7 @@
 
 ## Automated tests
 
-Install Python 3 and PyCryptodome in the environment CMake will discover. The Python harness implements an independent client on loopback. It uses a fixed synthetic password and desktop. No real user settings, monitor data or clipboard are read by the fixture.
+Install Node.js 22 with npm for the viewer build. Install Python 3 and PyCryptodome in the environment CMake will discover. The Python harness implements an independent client on loopback. It uses a fixed synthetic password and desktop. No real user settings, monitor data or clipboard are read by the fixture.
 
 ```sh
 python -m pip install pycryptodome pefile
@@ -12,7 +12,7 @@ cmake --build build/test --config Release --parallel
 ctest --test-dir build/test -C Release --output-on-failure
 ```
 
-Check that CTest runs **unit**, **distribution**, **wire**, **wire_encrypted**, **wire_split** and **wire_split_encrypted**. A Windows build also runs **updates** and uses the native Winsock, random-number and AES-GCM paths. The [service test](#service-test) is separate because it changes the PC. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
+Check that CTest runs **unit**, **distribution**, **browser**, **browser_encrypted**, **wire**, **wire_encrypted**, **wire_split** and **wire_split_encrypted**. A Windows build also runs **updates** and uses the native Winsock, random-number and AES-GCM paths. The [service test](#service-test) is separate because it changes the PC. Linux builds the same server and encoders with POSIX sockets. It does not build the Windows GUI.
 
 GitHub runs all of them on Windows and Linux for every push. The page of each run lists the results and the last output of every failed test.
 
@@ -20,6 +20,7 @@ GitHub runs all of them on Windows and Linux for every push. The page of each ru
 - The stream test decodes 144 random updates over 12 simulated connections. It switches between Raw, Hextile, Tight, Zlib, ZRLE and the canvas viewer path, mixing flat, text-like, grainy and random content in large areas and scattered patches. Each viewer keeps the same decompressors for its whole connection and must match every pixel after every update. Connections start on a flat or random desktop to check that a stream's header arrives with its first compressed block.
 - Palette tests alternate 2 to 16 colors with ordinary pixels on the same connection. Tight tests also cover 17, 255, 256 and 257 colors, including a return to ordinary pixels and colors that coincide after conversion to RGB565. They check odd widths, row padding, channel order, cursor blending and the decoded colors. The loopback client also compares Hextile, Tight, Zlib and ZRLE against Raw in both byte orders of RGB565, checks all 256 intensities of each channel and exercises indexed and true-color 8-bit output.
 - Profile tests round-trip the enabled and stopped states with saved settings and selected monitor IDs. They check that older profiles load stopped and reject malformed flags and truncated passwords.
+- **browser** and **browser_encrypted** use an independent HTTP and WebSocket client. They check static assets, origin rejection, masking, fragmentation, ping, password failures, shared throttling, mixed viewer counts, pixel values, input, clipboard, host view-only enforcement, resize, suspension, disconnect and restart with a stalled browser. The encrypted case uses the split service fixture and rejects clear HTTP.
 - Wire tests exercise 3.3, 3.7 and 3.8, good and bad passwords, rejection of unauthenticated access, throttling, all five encodings, repeated compressed streams, endian conversion, indexed color, regions and cursor updates. They also cover input, clipboard, view-only restrictions, malformed messages, resize, exclusive and shared connections, suspension, continuous updates, fences, two 4K updates and a stalled reader.
 - **wire_encrypted** runs the wire tests again over TLS, with OpenSSL as the viewer. It also checks that a viewer asking for an open connection, RFB 3.3, another VeNCrypt version or subtype, TLS 1.1 or a cipher without AES-GCM never reaches the password. It compares the certificate's key with the one the server reports, delivers a handshake one byte at a time and splits messages across records. A changed byte must end the session without its input taking effect. Another test sends 4,320 key events while three 4K updates arrive, then checks every pixel and the order of every event.
 - Encryption key tests save and reload a key, reject damaged and mismatched ones and confirm that the server refuses to start encrypted without one.
@@ -89,6 +90,14 @@ Use an isolated Windows account and a loopback address. Run the following checks
 6. With a viewer connected, click the main window's **X**. Verify that its taskbar button disappears, the tray icon continues flashing and the same connection receives another frame. Reopen from the tray and repeat with **Esc** and **Alt+F4**. Check that the **–** button still minimizes to the taskbar.
 7. Simulate an unavailable tray and click **X**. Check that the window stays accessible on the taskbar and hides once the icon returns. Repeat, restoring the window before the tray recovers, and verify it stays open. Use the tray's **Exit** command to confirm the listener closes.
 
+## Browser and tray checks
+
+1. Start with **Browser** off. Check that the VNC port works and there is no browser listener. Try using the same port twice, then an occupied browser port. Check that neither listener stays up after a failed start.
+2. Enable **Browser** on loopback. Open **Copy link** in a browser with and without **Encryption**. Verify the SHA-256 fingerprint against Activity before trusting HTTPS. The plain HTTP URL must fail on the encrypted server.
+3. Open the login page and enter an incorrect password. Check for no viewer or tray activity. Sign in correctly. Confirm orange flashing, then add a native viewer and confirm alternating red and orange. Disconnect the browser and check for red flashing. Use **Disconnect all** and verify that both sessions end.
+4. Test desktop and phone layouts, theme switching, fit, actual size, full screen and screenshot saving. Exercise keys and bidirectional clipboard text with control enabled. Check the browser’s local view-only switch and the host’s enforced view-only mode separately. Remove the last shared monitor and verify that the viewer clears the screen.
+5. Repeat with the service installed on a disposable Windows machine. Check that the browser port, encryption choice and tray colors survive desktop handoff.
+
 ## Publishing updates
 
 Use the signed build only on the release machine. The signing key lives outside the repository in `~/.config/slatevnc/release-signing.pem` with owner-only permissions. Keep a private backup. Existing installations trust the matching [public key](../updater/public_key.hpp).
@@ -131,7 +140,7 @@ For a scrolling test, type `page` before connecting. Then use `down`, `up` and `
 
 ## Measuring a running server
 
-Install Python 3 and PyCryptodome on the measuring computer. Run the following in a terminal, replacing the loopback address and port with those of a Slate VNC server you have permission to test. Enter the password at the hidden prompt. Use a trusted network or tunnel. If the server requires encryption, the probe uses it and prints the key's `pin-sha256` for you to compare. It does not check the key itself.
+Install Node.js 22 with npm for the viewer build. Install Python 3 and PyCryptodome on the measuring computer. Run the following in a terminal, replacing the loopback address and port with those of a Slate VNC server you have permission to test. Enter the password at the hidden prompt. Use a trusted network or tunnel. If the server requires encryption, the probe uses it and prints the key's `pin-sha256` for you to compare. It does not check the key itself.
 
 ```sh
 python -m pip install pycryptodome
@@ -153,6 +162,12 @@ python tools/latency.py 127.0.0.1 --startup --samples 10 --observe 1
 ```
 
 In this mode each sample opens a new shared connection, with a half-second pause between connections. The probe skips forced refreshes and Fence. With `--observe` it requests one incremental update immediately after the first frame, using the specified socket timeout in seconds. The probe reports how many updates completed and the time from request to first byte for those samples. This includes the wait for a screen change. Omit `--observe` to stop each sample after the first frame.
+
+## Browser viewer in 1.0.41
+
+The eight CTest checks passed twice on Linux. The Windows x64 loopback fixture passed both browser tests under Wine 5.0.2. A Chromium browser connected to the Windows executable on a virtual desktop through HTTP and HTTPS. Checks included view-only enforcement, full screen, scaling, saving a PNG and **Disconnect all**. The browser also exchanged clipboard text and followed a resize against the synthetic desktop.
+
+On the Wine taskbar, the login page left the icon idle. HTTP and HTTPS viewers flashed orange. With a native viewer present too, the icon alternated between orange and red, then returned to flashing red when the browser disconnected. In a separate restart check, Wine held the browser port after a page request. The app automatically resumed listening after 62 seconds. These results do not cover a native Windows taskbar, service installation or a physical mobile device.
 
 ## Responsiveness in 1.0.40
 

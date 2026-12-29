@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Slate VNC · Web viewer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./viewer.css">
+  <script type="module" src="./viewer.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="logo" viewBox="0 0 32 32">
+      <path d="M13 21H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h20a2 2 0 0 1 2 2v7M10 26h4M9 15l5-5m-4 0h4v4"/>
+      <path d="m18 17 11 3.5-4.5 2 3.5 3.6-2 2-3.5-3.6-1.6 4z" fill="#ff985b" stroke="#ff985b"/>
+    </symbol>
+    <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="hidden" viewBox="0 0 24 24"><path d="M3 3l18 18M6 6Q3 8 2 12q5 9 14 7m-6-14q7-2 12 7l-2 3M10 10a3 3 0 0 0 4 4"/></symbol>
+    <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></symbol>
+    <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2c-2 1-2 1-2 2m0 3v.2"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 15v2"/></symbol>
+    <symbol id="unlock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8-1M12 15v2"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="fit" viewBox="0 0 24 24"><rect x="6" y="8" width="12" height="8" rx="1"/><path d="M2 8V4h4m12 0h4v4M2 16v4h4m12 0h4v-4"/></symbol>
+    <symbol id="full" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M9 3v6H3m18 0h-6V3M9 21v-6H3m18 0h-6v6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+    <symbol id="keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><path d="M8 5H5v16h14V5h-3M9 12h6m-6 4h4"/><rect x="8" y="3" width="8" height="4" rx="1"/></symbol>
+    <symbol id="camera" viewBox="0 0 24 24"><path d="M3 7h5l2-3h4l2 3h5v13H3Z"/><circle cx="12" cy="13" r="4"/></symbol>
+    <symbol id="power" viewBox="0 0 24 24"><path d="M12 3v9M7 6a8.5 8.5 0 1 0 10 0"/></symbol>
+  </svg>
+
+  <div id="welcome">
+    <header>
+      <div class="brand"><svg><use href="#logo"/></svg>Slate VNC</div>
+      <span class="division"></span><span class="subtitle">Web viewer</span>
+      <div class="spacer"></div>
+      <button id="theme" title="Switch to light mode" aria-label="Switch to light mode"><svg><use href="#sun"/></svg></button>
+      <button id="helpButton" aria-label="Connection help"><svg><use href="#help"/></svg>Help</button>
+    </header>
+    <main>
+      <section class="card">
+        <svg class="landscape" viewBox="0 0 480 156" aria-hidden="true" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="sky" x2="0" y2="1">
+              <stop stop-color="#494576"/><stop offset=".37" stop-color="#ae6889"/>
+              <stop offset=".63" stop-color="#ff995f"/><stop offset=".84" stop-color="#ffcc7b"/>
+            </linearGradient>
+            <radialGradient id="halo">
+              <stop stop-color="#ffe4a0"/><stop offset=".36" stop-color="#ff994c" stop-opacity=".85"/>
+              <stop offset="1" stop-color="#ff7a62" stop-opacity="0"/>
+            </radialGradient>
+            <linearGradient id="water" x2="0" y2="1">
+              <stop stop-color="#ffaf7c"/><stop offset="1" stop-color="#6e5794"/>
+            </linearGradient>
+            <path id="pine" d="M0 0l-2 9h1l-3 6h2l-4 9h5v4h2v-4h5l-4-9h2L1 9h1z"/>
+            <g id="trees">
+              <use href="#pine" transform="translate(0 6) scale(.8)"/>
+              <use href="#pine" x="6"/><use href="#pine" transform="translate(13 10) scale(.7)"/>
+              <use href="#pine" transform="translate(18 6) scale(.9)"/>
+            </g>
+          </defs>
+          <rect width="480" height="156" fill="url(#sky)"/>
+          <ellipse cx="288" cy="90" rx="205" ry="136" fill="url(#halo)"/>
+          <path fill="#fff" opacity=".8" d="M42 25h1v1h-1zm181-10h1v1h-1zm-68 20h1v1h-1zm213-12h1v1h-1zm44 15h1v1h-1zM91 13h1v1h-1zM186 9h1v1h-1z"/>
+          <circle cx="287" cy="85" r="32" fill="#ffecab"/>
+          <path fill="#ffbf9b" opacity=".55" d="M55 50l63-2 27 3-68 1zm226 24 77-3 50 4zm-100-8 44-1 13 2zM332 41l56-3 30 3z"/>
+          <path fill="#c06d7e" d="M0 56l75 22 46-13 25 4 28 13 25-6 26 9 10-1 34 14 27-3 40-17 32 8 45-22 67 19v41H0"/>
+          <path fill="#84577e" d="M0 63l51-6 34 14 37 2 14 6 49 17 36-4 47 12 28-4 75-28 42-1 67-28v73H0"/>
+          <path fill="#534371" d="M0 40l41 19 35 6 45 24 33 11 38-1 31 12 39 5H0m480-51-35 7-34 20-30-4-49 14-16 7-36 7h200"/>
+          <path fill="url(#water)" d="M0 112h480v44H0z"/>
+          <path fill="#ffcf91" d="M255 113h54l-14 3h21l-31 2 18 2h-43l18-3-30-1zm16 10h38l-27 2zm-15 6h44l-21 2zm25 8h19l-15 1z"/>
+          <path fill="#302c50" d="M0 70l82 21 16 11 71 8 64 6-80 2 57 9L0 149m480-77-50 13-38 23-63 7 56 1-27 6h122"/>
+          <g fill="#302c50">
+            <use href="#trees" transform="translate(89 90) scale(.6)"/><use href="#trees" transform="translate(104 92) scale(.55)"/>
+            <use href="#trees" transform="translate(408 84) scale(.6)"/><use href="#trees" transform="translate(422 80) scale(.65)"/>
+          </g>
+          <g fill="#191c35">
+            <path d="M0 97l91 19 31 13 56 6 46 21H0m480-54-43 4-23 13-23 4-70 33h159"/>
+            <use href="#trees" transform="translate(4 46) scale(2.6)"/><use href="#trees" transform="translate(46 77) scale(1.7)"/>
+            <use href="#trees" transform="translate(78 103) scale(1.1)"/><use href="#trees" transform="translate(107 107) scale(1)"/>
+            <use href="#trees" transform="translate(127 118) scale(.75)"/><use href="#trees" transform="translate(380 112) scale(.8)"/>
+            <use href="#trees" transform="translate(400 93) scale(1.3)"/><use href="#trees" transform="translate(432 67) scale(1.9)"/>
+            <use href="#pine" transform="translate(465 39) scale(3.2)"/>
+          </g>
+          <path d="M167 47q5 0 7 4 2-5 8-6m7-8q3 0 5 3 2-4 6-4m-5 19q3 0 5 3 1-4 5-4" fill="none" stroke="#453356" stroke-linecap="round" stroke-width="1.6"/>
+        </svg>
+        <form id="login" method="dialog" autocomplete="off">
+          <h1>Connect to desktop</h1>
+          <div class="endpoint">
+            <svg><use href="#monitor"/></svg><span id="host"></span>
+            <span class="badge" id="protocol"><svg><use href="#lock"/></svg><span></span></span>
+          </div>
+          <label for="password">VNC password</label>
+          <div class="entry">
+            <input id="password" type="password" autocomplete="off" placeholder="Enter 8 characters" required maxlength="8" minlength="8" spellcheck="false" autocapitalize="off">
+            <button type="button" id="reveal" aria-label="Show password" title="Show password"><svg><use href="#eye"/></svg></button>
+          </div>
+          <div class="options">
+            <label><input id="watch" type="checkbox">View only</label>
+            <label><input id="scale" type="checkbox" checked>Fit to window</label>
+          </div>
+          <div id="message" role="status"></div>
+          <button class="primary" id="connect" disabled><span>Connect</span><svg><use href="#arrow"/></svg></button>
+          <div id="notice"></div>
+          <noscript>Enable JavaScript to connect.</noscript>
+        </form>
+      </section>
+    </main>
+    <footer><span>Slate VNC &nbsp;·&nbsp; @VERSION@</span><a href="./notices.txt" target="_blank" rel="noopener">Open source notices</a></footer>
+  </div>
+
+  <div id="session" hidden>
+    <nav aria-label="Session controls">
+      <div class="brand"><svg><use href="#logo"/></svg></div>
+      <div class="summary"><strong id="remote"></strong><small><span id="size"></span> · <span id="timer"></span></small></div>
+      <div class="spacer"></div>
+      <button id="control"><svg><use href="#eye"/></svg><span>View only</span></button>
+      <span class="division"></span>
+      <button id="keys" title="Send keys" aria-label="Send keys"><svg><use href="#keyboard"/></svg></button>
+      <button id="clipboard" title="Text clipboard" aria-label="Text clipboard"><svg><use href="#clip"/></svg></button>
+      <button id="snapshot" title="Save screenshot" aria-label="Save screenshot"><svg><use href="#camera"/></svg></button>
+      <button id="resize" title="Fit to window" aria-label="Fit to window"><svg><use href="#fit"/></svg></button>
+      <button id="fullscreen" title="Full screen" aria-label="Full screen"><svg><use href="#full"/></svg></button>
+      <span class="division"></span>
+      <button id="disconnect" title="Disconnect" aria-label="Disconnect"><svg><use href="#power"/></svg><span>Disconnect</span></button>
+    </nav>
+    <div id="screen"></div>
+  </div>
+
+  <dialog id="helpDialog">
+    <h2>Connection help</h2>
+    <p>Use the eight-character VNC password set on the sharing PC. Ask the person sharing to check the browser link in Activity.</p>
+    <p>For HTTPS, compare the certificate’s SHA-256 fingerprint with Activity on the PC before you trust it. Use a private network or VPN.</p>
+    <p>View only blocks input from this tab. The sharing PC decides whether control and text clipboard are available.</p>
+    <button class="primary" data-close>Got it</button>
+  </dialog>
+  <dialog id="keysDialog">
+    <h2>Send keys</h2>
+    <div class="keypad">
+      <button data-keys="secure">Ctrl + Alt + Del</button><button data-keys="switch">Alt + Tab</button>
+      <button data-keys="windows">Windows</button><button data-keys="escape">Esc</button>
+      <button data-keys="tab">Tab</button><button data-keys="enter">Enter</button>
+    </div>
+    <label for="typing">Type on the remote PC</label>
+    <input id="typing" placeholder="Tap to open your keyboard" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button class="primary" data-close>Done</button>
+  </dialog>
+  <dialog id="clipDialog">
+    <h2>Text clipboard</h2>
+    <label for="received">Latest text from the PC</label>
+    <textarea id="received" readonly placeholder="Waiting for new text…"></textarea>
+    <button id="copy">Copy to this device</button>
+    <label for="outgoing">Send to the PC</label>
+    <textarea id="outgoing" maxlength="1048576" placeholder="Paste text here"></textarea>
+    <div id="clipMessage" role="status"></div>
+    <div class="row"><button data-close>Close</button><button class="primary" id="send">Send text</button></div>
+  </dialog>
+</body>
+</html>

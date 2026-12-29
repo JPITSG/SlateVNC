@@ -11,6 +11,7 @@ struct Identity {
 Identity createIdentity();
 // SHA-256 of the public key in Base64, the form that viewers show as "pin-sha256".
 std::string keyPin(const Identity&);
+std::string certificateHash(const Identity&); // SHA-256 in hexadecimal for the browser certificate dialog.
 
 // Settings shared by every encrypted connection. Nothing in it changes after construction.
 class TlsServer {

@@ -33,9 +33,12 @@ enum Action {
     Address,
     Port,
     Pass,
+    WebPort,
     RevealPassword,
     Addresses,
     Encryption,
+    Browser,
+    CopyUrl,
     ViewOnly,
     Clipboard,
     GPU,
@@ -161,9 +164,9 @@ using service::Phase;
 struct App final : Events, update::Host {
     Launch launch;
     explicit App(Launch l) : launch(l) {}
-    HWND hwnd{}, edits[3]{};
+    HWND hwnd{}, edits[4]{};
     HBRUSH fieldBrush{};
-    HICON normal{}, live{};
+    HICON normal{}, live{}, orange{};
     Fonts fonts;
     Input input;
     Server server{*this};
@@ -196,6 +199,7 @@ struct App final : Events, update::Host {
     UINT taskbarCreated{};
     unsigned ticks{}, retries{};
     Stats stats{}, previous{};
+    ULONGLONG browserStopped{};
     ULONGLONG sampled{}, measured{}; // When these two were current.
     Text hint, rate;
     const Theme& palette() const { return night ? dark : light; }
@@ -315,9 +319,11 @@ struct App final : Events, update::Host {
         n.uID = 1;
         n.uCallbackMessage = trayEvent;
         n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-        n.hIcon = blink && stats.viewers ? live : normal;
+        const auto color = trayColor(stats, blink);
+        n.hIcon = color == TrayColor::Orange && orange ? orange : color != TrayColor::Normal ? live : normal;
         auto tip = L"Slate VNC · " + status() + (running() ? L" · " + endpoint() : L"") +
                    (running() && prefs.settings.encrypted ? L" · Encrypted" : L"");
+        if (stats.webViewers) tip += L" · Browser " + std::to_wstring(stats.webViewers);
         lstrcpynW(n.szTip, tip.c_str(), 128);
         if (remove) {
             Shell_NotifyIconW(NIM_DELETE, &n);
@@ -351,7 +357,7 @@ struct App final : Events, update::Host {
         if (!managed) sampled = GetTickCount64();
         auto now = managed ? remote.stats : server.stats();
         if (now.viewers) maskPassword();
-        if (stats.viewers != now.viewers) {
+        if (stats.viewers != now.viewers || stats.webViewers != now.webViewers) {
             stats = now;
             blink = stats.viewers != 0;
             notification();
@@ -519,17 +525,19 @@ struct App final : Events, update::Host {
             record(L"Display list refreshed");
     }
     void init() {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             DWORD style = WS_VISIBLE | WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | (i == 2 ? ES_PASSWORD : 0) |
-                          (i == 1 ? ES_NUMBER : 0);
+                          (i == 1 || i == 3 ? ES_NUMBER : 0);
             edits[i] = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 1, 1, hwnd,
                                        (HMENU)(INT_PTR)(Address + i), GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(edits[i], EM_SETLIMITTEXT, i == 0 ? 45 : i == 1 ? 5 : 64, 0);
+            SendMessageW(edits[i], EM_SETLIMITTEXT, i == 0 ? 45 : i == 2 ? 64 : 5, 0);
         }
         normal = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0,
                                    LR_DEFAULTSIZE);
         live = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(102), IMAGE_ICON, 0, 0,
                                  LR_DEFAULTSIZE);
+        orange = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(103), IMAGE_ICON, 0, 0,
+                                   LR_DEFAULTSIZE);
         taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)normal);
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)normal);
@@ -562,6 +570,9 @@ struct App final : Events, update::Host {
                 if (d.primary && !d.id.empty()) prefs.selected.insert(d.id);
         SetWindowTextW(edits[0], widen(prefs.settings.address).c_str());
         SetWindowTextW(edits[1], std::to_wstring(prefs.settings.port).c_str());
+        SetWindowTextW(edits[3],
+                       std::to_wstring(prefs.settings.webPort ? prefs.settings.webPort : 5800).c_str());
+        EnableWindow(edits[3], prefs.settings.webPort != 0);
         theme();
         activateLayout();
         record(L"Slate VNC " SLATE_VERSION L"  ·  " + std::to_wstring(active.size()) +
@@ -623,6 +634,7 @@ struct App final : Events, update::Host {
         notification(true);
         if (normal) DestroyIcon(normal);
         if (live) DestroyIcon(live);
+        if (orange) DestroyIcon(orange);
         if (fieldBrush) DeleteObject(fieldBrush);
     }
 
@@ -642,6 +654,13 @@ struct App final : Events, update::Host {
         s.port = _wtoi(port.c_str());
         if (port.empty() || s.port < 1 || s.port > 65535)
             return message(L"Enter a port between 1 and 65535.", true);
+        if (s.webPort) {
+            const auto browserPort = field(edits[3]);
+            s.webPort = _wtoi(browserPort.c_str());
+            if (browserPort.find_first_not_of(L"0123456789") != Text::npos || s.webPort < 1 ||
+                s.webPort > 65535 || s.webPort == s.port)
+                return message(L"Choose a separate browser port between 1 and 65535.", true);
+        }
         if (GetWindowTextLengthW(edits[2])) {
             wchar_t value[65]{};
             bool ok = GetWindowTextW(edits[2], value, 65) == 8;
@@ -665,13 +684,13 @@ struct App final : Events, update::Host {
         }
         if (!loopback(s) && !resume && (changes || !prefs.settings.password.valid())) {
             const Text warning =
-                s.encrypted ? L"Encryption protects the connection, but anyone who can reach this port can "
+                s.encrypted ? L"Encryption protects the connection, but anyone who can reach the server can "
                               L"still try to guess the eight-character VNC password."
                             : L"Encryption is off. Others on the network could read screen, keyboard and "
-                              L"clipboard data.";
+                              L"clipboard data or tamper with an HTTP viewer.";
             if (MessageBoxW(hwnd,
                             (warning +
-                             L"\n\nUse a trusted private network or VPN. Never forward this port to the "
+                             L"\n\nUse a trusted private network or VPN. Never forward these ports to the "
                              L"internet.\n\nStart listening on the selected address?")
                                 .c_str(),
                             L"Network access", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
@@ -700,10 +719,14 @@ struct App final : Events, update::Host {
                 server.start(s, Server::Start::AfterLayout);
             } catch (const BindError&) {
                 // Windows can need a moment to release a port that was just in use.
-                if (!resume || retries >= 26 || !SetTimer(hwnd, 3, retries < 2 ? 1000 : 5000, nullptr)) throw;
+                const bool recent = browserStopped && GetTickCount64() - browserStopped < 120000 &&
+                                    s.webPort && s.webPort == prefs.settings.webPort &&
+                                    s.address == prefs.settings.address && s.port == prefs.settings.port;
+                if ((!resume && !recent) || retries >= 26 ||
+                    !SetTimer(hwnd, 3, retries < 2 ? 1000 : 5000, nullptr))
+                    throw;
                 if (++retries == 1) editState();
-                if (retries == 3)
-                    message(L"Waiting for the saved address and port. Retrying for two minutes.");
+                if (retries == 3) message(L"Waiting for the address and ports. Retrying for two minutes.");
                 notification();
                 return;
             }
@@ -758,6 +781,7 @@ struct App final : Events, update::Host {
         quiet();
     }
     void stop() {
+        if (server.running() && prefs.settings.webPort) browserStopped = GetTickCount64();
         silence();
         prefs.serverEnabled = starting = false;
         const bool stored = store(prefs);
@@ -834,6 +858,9 @@ struct App final : Events, update::Host {
         settingFields = true;
         SetWindowTextW(edits[0], widen(prefs.settings.address).c_str());
         SetWindowTextW(edits[1], std::to_wstring(prefs.settings.port).c_str());
+        SetWindowTextW(edits[3],
+                       std::to_wstring(prefs.settings.webPort ? prefs.settings.webPort : 5800).c_str());
+        EnableWindow(edits[3], prefs.settings.webPort != 0);
         SetWindowTextW(edits[2], L"");
         settingFields = false;
         changes = false;
@@ -1054,7 +1081,7 @@ struct App final : Events, update::Host {
             }
             return;
         }
-        if (id >= Address && id <= Pass) {
+        if (id >= Address && id <= WebPort) {
             SetFocus(edits[id - Address]);
             return;
         }
@@ -1094,9 +1121,10 @@ struct App final : Events, update::Host {
                 L"Use a VPN or SSH tunnel on untrusted networks.\n\n"
                 L"Encryption protects the connection with TLS and admits only viewers that support it, such "
                 L"as TigerVNC. The first time, compare the key your viewer shows with the one in "
-                L"Activity.\n\n"
+                L"Activity. Browser adds a separate port. Turn on Encryption for HTTPS and compare "
+                L"the certificate SHA-256 in your browser with Activity. Click Copy link after starting.\n\n"
                 L"Click X to hide Slate VNC in the system tray. Click the icon to reopen it. A flashing red "
-                L"icon means a viewer is connected. Right-click to stop sharing or exit. "
+                L"icon means VNC, orange means browser, and both colors mean both. Right-click to exit. "
                 L"Start server and Stop server also set the state for the next launch.\n\n"
                 L"Turn off View only to allow remote input. Text clipboard shares new text with viewers. "
                 L"Start at sign-in opens the app in the tray when you sign in to Windows.\n\n"
@@ -1130,6 +1158,22 @@ struct App final : Events, update::Host {
         case Addresses:
         case Fps:
             if (editable()) popup(id);
+            break;
+        case Browser:
+            if (editable()) {
+                auto& port = prefs.settings.webPort;
+                port = port ? 0 : 5800;
+                EnableWindow(edits[3], port != 0);
+                changed();
+            }
+            break;
+        case CopyUrl:
+            if (running() && prefs.settings.webPort) {
+                if (setText(hwnd, browserUrl(prefs.settings)))
+                    message(L"Copied " + browserUrl(prefs.settings));
+                else
+                    message(L"Could not copy the browser link.", true);
+            }
             break;
         case Encryption:
             if (editable()) {
@@ -1217,14 +1261,15 @@ struct App final : Events, update::Host {
         int mid = width * 54 / 100, port = mid - 275, y = 100 + 68 * displayRows() + 60 + 69;
         return index == 0   ? Rect{37, y, port - 47, 33}
                : index == 1 ? Rect{port, y, 80, 33}
+               : index == 3 ? Rect{mid - 203, y + 46, 70, 31}
                             : Rect{mid - 185, y, 161, 33};
     }
     // Follow the window size and the number of displays. The caller repaints.
     bool placeFields() {
         bool moved = false;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             Rect r = fieldArea(i);
-            int x = px(r.x + 10), y = px(r.y + 8), w = px(r.w - (i == 1 ? 19 : 45)), h = px(19);
+            int x = px(r.x + 10), y = px(r.y + 8), w = px(r.w - (i == 1 || i == 3 ? 19 : 45)), h = px(19);
             RECT now{};
             GetWindowRect(edits[i], &now);
             MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&now), 2);
@@ -1346,10 +1391,11 @@ struct App final : Events, update::Host {
         button(Identify, {w - 372, 6, 104, 32}, Monitor, L"Identify", false, false,
                !active.empty() && (!managed || atConsole()));
         g.dot(rhs - g.width(s, Small) - 12, 22,
-              stats.viewers ? t.red
-              : !running()  ? t.muted
-              : sharing()   ? t.green
-                            : t.amber);
+              stats.webViewers && stats.webViewers == stats.viewers ? RGB(244, 125, 25)
+              : stats.viewers                                       ? t.red
+              : !running()                                          ? t.muted
+              : sharing()                                           ? t.green
+                                                                    : t.amber);
         g.label({rhs - 130, 0, 130, 44}, s, Small, t.subtle, DT_RIGHT);
         button(RefreshButton, {w - 252, 6, 32, 32}, Refresh);
         button(HelpButton, {w - 218, 6, 32, 32}, Help);
@@ -1449,9 +1495,9 @@ struct App final : Events, update::Host {
         auto edit = [&](int index, const Text& title) {
             HWND e = edits[index];
             Rect r = fieldArea(index);
-            g.label({r.x, y + 44, r.w, 20}, title, Small, t.subtle);
+            if (index != 3) g.label({r.x, y + 44, r.w, 20}, title, Small, t.subtle);
             g.box(r, 7, t.base, GetFocus() == e ? t.focus : t.edge);
-            if (editable()) hit(r, Address + index);
+            if (editable() && IsWindowEnabled(e)) hit(r, Address + index);
             if (index == 0)
                 button(Addresses, {r.right() - 32, r.y + 2, 29, 29}, Chevron, L"", false, false, editable());
             if (index == 2) {
@@ -1463,7 +1509,7 @@ struct App final : Events, update::Host {
             }
         };
         edit(0, L"Bind address");
-        edit(1, L"Port");
+        edit(1, L"VNC port");
         edit(2, !prefs.settings.password.valid() ? L"Password  ·  8 characters"
                 : GetWindowTextLengthW(edits[2]) ? L"Password  ·  new"
                                                  : L"Password  ·  saved");
@@ -1471,10 +1517,12 @@ struct App final : Events, update::Host {
         int lock = 37 + 24 + g.width(L"Encryption", Small) + 20;
         check(Encryption, 37, y + 120, lock - 37 - 10, L"Encryption", encrypted, editable());
         g.icon(Lock, lock, y + 124, 15, encrypted ? t.green : t.muted);
-        g.label({lock + 21, y + 116, mid - 28 - lock - 21, 31},
-                encrypted ? L"Viewers need TLS support, as in TigerVNC."
-                          : L"Off. Use a private network or secure tunnel.",
-                Small, t.subtle);
+        const bool web = prefs.settings.webPort != 0;
+        int webX = std::max(lock + 26, mid - 350);
+        check(Browser, webX, y + 120, mid - 207 - webX, encrypted ? L"Browser · HTTPS" : L"Browser · HTTP",
+              web, editable());
+        edit(3, L"");
+        button(CopyUrl, {mid - 125, y + 115, 101, 31}, Copy, L"Copy link", false, false, web && running());
         int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
         g.label({rx, y + 9, 70, 28}, L"Session", Strong, t.text);
         g.label({rx + 70, y + 9, w - 161 - rx - 70, 28},
@@ -1529,6 +1577,11 @@ struct App final : Events, update::Host {
         }
         g.line(0, h - 62, w, t.line);
         Text note = hint;
+        if (web && running() && (hot == CopyUrl || focus == CopyUrl))
+            note = browserUrl(prefs.settings);
+        else if (editable() && (hot == Browser || focus == Browser || GetFocus() == edits[3]))
+            note = encrypted ? L"HTTPS uses its own port and the same VNC password."
+                             : L"HTTP is unencrypted. Turn on Encryption to use HTTPS.";
         if (note.empty()) {
             if (managed && !client.connected())
                 note = stopped ? L"The Slate VNC service is not running. Click Start server to repair it."
@@ -1536,7 +1589,7 @@ struct App final : Events, update::Host {
             else if (phase() == Phase::Starting)
                 note = L"Starting the server";
             else if (phase() == Phase::Waiting)
-                note = L"Waiting for the saved address and port.";
+                note = L"Waiting for the address and ports.";
             else if (running())
                 note = locked && !managed ? L"Session locked"
                        : !sharing()
@@ -1628,14 +1681,14 @@ struct App final : Events, update::Host {
             if (h.id < MinButton || h.id > CloseButton) order.push_back(h.id);
         if (order.empty()) return;
         int current = focus;
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 4; ++i)
             if (GetFocus() == edits[i]) current = Address + i;
         auto it = std::find(order.begin(), order.end(), current);
         int index = it == order.end() ? (previous ? int(order.size()) - 1 : 0)
                                       : (int(it - order.begin()) + (previous ? -1 : 1) + int(order.size())) %
                                             int(order.size());
         focus = order[index];
-        if (focus >= Address && focus <= Pass)
+        if (focus >= Address && focus <= WebPort)
             action(focus);
         else
             SetFocus(hwnd);

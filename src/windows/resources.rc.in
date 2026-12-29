@@ -2,6 +2,7 @@
 1 RT_MANIFEST "@PROJECT_SOURCE_DIR@/src/windows/app.manifest"
 101 ICON "@PROJECT_SOURCE_DIR@/assets/slate.ico"
 102 ICON "@PROJECT_SOURCE_DIR@/assets/live.ico"
+103 ICON "@PROJECT_SOURCE_DIR@/assets/browser.ico"
 201 RCDATA "@PROJECT_SOURCE_DIR@/assets/fonts/SlateSans-Regular.ttf"
 202 RCDATA "@PROJECT_SOURCE_DIR@/assets/fonts/SlateSans-Medium.ttf"
 203 RCDATA "@PROJECT_SOURCE_DIR@/assets/fonts/SlateSans-SemiBold.ttf"

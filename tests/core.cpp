@@ -472,6 +472,27 @@ int main() {
             CHECK(loaded.fps == 90 && loaded.settings.password.value == password.value);
             CHECK((loaded.selected == Selection{L"a", L"c"}));
         }
+        CHECK(!p.settings.webPort);
+        CHECK(parseProfile(L"2\n::1\n5910\n90\n0111\na\nTest123!", p));
+        CHECK(p.serverEnabled && !p.settings.webPort);
+        p.settings.webPort = 5800;
+        CHECK(browserUrl(p.settings) == L"http://[::1]:5800/");
+        Preferences web;
+        CHECK(parseProfile(profileText(p), web));
+        CHECK(web.settings.webPort == 5800 && web.selected == p.selected && web.serverEnabled);
+        web.settings.encrypted = true;
+        web.settings.address = "0.0.0.0";
+        CHECK(browserUrl(web.settings) == L"https://127.0.0.1:5800/");
+        for (auto invalid : {0, 65536, 5910, -1}) {
+            auto value = L"3\n::1\n5910\n90\n0111\n" + std::to_wstring(invalid) + L"\na\nTest123!";
+            CHECK(!parseProfile(value, web));
+        }
+        CHECK(trayColor({}, true) == TrayColor::Normal);
+        CHECK(trayColor({1, 0}, true) == TrayColor::Red);
+        CHECK(trayColor({1, 1}, true) == TrayColor::Orange);
+        CHECK(trayColor({2, 2}, false) == TrayColor::Normal);
+        CHECK(trayColor({2, 1}, true) == TrayColor::Orange);
+        CHECK(trayColor({2, 1}, false) == TrayColor::Red);
         Preferences empty;
         CHECK(!parseProfile(L"2\n::1\n5910\n90\n011\na\nTest123!", empty));
         CHECK(!parseProfile(L"2\n::1\n5910\n90\n0112\na\nTest123!", empty));

@@ -14,6 +14,7 @@ struct BindError : std::runtime_error {
 struct Settings {
     std::string address = "127.0.0.1";
     int port = 5900;
+    int webPort = 0; // Zero disables the browser listener. Both ports follow encrypted.
     Password password;
     bool viewOnly = true, clipboard = false;
     bool encrypted = false; // Refuse viewers that cannot use TLS.
@@ -33,7 +34,7 @@ struct Events {
     virtual void paste(std::string) {}
 };
 struct Stats {
-    unsigned viewers{};
+    unsigned viewers{}, webViewers{}; // Browser viewers are included in the total.
     std::uint64_t bytes{}, updates{};
     bool operator==(const Stats&) const = default;
 };

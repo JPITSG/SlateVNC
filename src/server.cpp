@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include "encoding.hpp"
 #include "tls.hpp"
+#include "web.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -76,6 +77,8 @@ struct Wire {
     std::optional<TlsSession> tls{};
     std::mutex tlsLock{};
     Bytes sealed{};
+    std::optional<web::WebSocket> browser{};
+    std::mutex webWrite{}; // Serialize ping/close replies with the RFB writer.
     using Epoch = std::optional<std::uint64_t>;
     std::mutex delivery{};
     Epoch shown{};
@@ -116,6 +119,12 @@ struct Wire {
         return got < 0 && !wouldBlock() ? 0 : got;
     }
     size_t receive(char* p, size_t n) {
+        if (!browser) return pull(p, n);
+        size_t got = browser->read(reinterpret_cast<Byte*>(p), n);
+        if (!got) throw Closed{};
+        return got;
+    }
+    size_t pull(void* p, size_t n) {
         for (;;) {
             int got;
             if (tls) {
@@ -193,7 +202,30 @@ struct Wire {
         const auto n = recv(socket, &next, 1, MSG_PEEK);
         if (!n || (n < 0 && !wouldBlock())) throw Closed{};
     }
+    void webFrame(Byte op, View v, Epoch image = {}) {
+        std::lock_guard lock(webWrite);
+        Byte header[]{Byte(128 | op), Byte(v.size() < 126 ? v.size() : 126), Byte(v.size() >> 8),
+                      Byte(v.size())};
+        const size_t size = v.size() < 126 ? 2 : 4;
+        // A short RFB message fits comfortably in one TLS record or TCP write.
+        if (v.size() <= 1024) {
+            Byte packet[1028];
+            std::memcpy(packet, header, size);
+            if (!v.empty()) std::memcpy(packet + size, v.data(), v.size());
+            return sendBytes({packet, size + v.size()}, image);
+        }
+        sendBytes({header, size});
+        sendBytes(v, image);
+    }
     void write(View v, Epoch image = {}) {
+        if (!browser) return sendBytes(v, image);
+        while (!v.empty()) {
+            auto part = v.first(std::min<size_t>(v.size(), 65535));
+            webFrame(2, part, part.size() == v.size() ? image : std::nullopt);
+            v = v.subspan(part.size());
+        }
+    }
+    void sendBytes(View v, Epoch image = {}) {
         if (!tls) return transmit(v, image);
         while (!v.empty()) {
             auto part = v.first(std::min(v.size(), sealBatch));
@@ -292,15 +324,16 @@ struct Server::Impl {
     const bool patient;
     Settings config;
     std::unique_ptr<TlsServer> secure; // Every connection must use it when present.
-    Socket listener = invalid;
+    Socket listener = invalid, webListener = invalid;
 #ifdef _WIN32
-    WSAEVENT incoming = WSA_INVALID_EVENT;
+    WSAEVENT incoming[2]{};
 #endif
     std::thread acceptor;
     std::atomic<bool> closing{true};
     std::atomic<bool> awaitingLayout{};
     std::atomic<bool> awaitingSlot{};
     std::atomic<unsigned> viewers{};
+    unsigned webViewers{}; // Change both counts under state.
     std::atomic<std::uint64_t> bytes{}, updates{};
     std::mutex state, peersLock;
     std::condition_variable wake, vacancy;
@@ -315,11 +348,13 @@ struct Server::Impl {
         Socket socket;
         ClientId id;
         std::string name;
+        const bool browser;
         std::atomic<bool> cancel{};
         Clock::time_point releaseAfter{};
         Byte blockedButtons{};
         std::deque<Command> queue;
-        Peer(Socket s, ClientId id, const char* host) : socket(s), id(id), name(host) {}
+        Peer(Socket s, ClientId id, const char* host, bool web)
+            : socket(s), id(id), name(host), browser(web) {}
         void end(bool byServer = false) {
             if (cancel.exchange(true)) return;
             if (byServer) {
@@ -409,7 +444,7 @@ struct Server::Impl {
             // before joining so the controls can respond immediately.
             vacancy.notify_one();
 #ifdef _WIN32
-            if (incoming) WSASetEvent(incoming);
+            if (incoming[0]) WSASetEvent(incoming[0]);
 #elif defined(__linux__)
             shutdown(listener, SHUT_RDWR);
 #endif
@@ -418,6 +453,10 @@ struct Server::Impl {
         if (listener != invalid) {
             closeSocket(listener);
             listener = invalid;
+        }
+        if (webListener != invalid) {
+            closeSocket(webListener);
+            webListener = invalid;
         }
         drop();
         for (auto& slot : slots) {
@@ -429,7 +468,8 @@ struct Server::Impl {
             }
         }
 #ifdef _WIN32
-        if (incoming) WSACloseEvent(std::exchange(incoming, WSA_INVALID_EVENT));
+        for (auto& event : incoming)
+            if (event) WSACloseEvent(std::exchange(event, WSA_INVALID_EVENT));
 #endif
         config = Settings{};
         secure.reset();
@@ -437,44 +477,56 @@ struct Server::Impl {
         frame.reset();
         clip.clear();
     }
-    void start(const Settings& s, Start when) {
-        if (!closing) throw std::runtime_error("Server already running");
-        if (!s.password.valid()) throw std::runtime_error("Set an eight-character VNC password");
-        if (s.port < 1 || s.port > 65535) throw std::runtime_error("Port must be 1 to 65535");
+    void bindPort(Socket& target, const std::string& address, int port) {
         sockaddr_storage addr{};
-        int family = s.address.find(':') == std::string::npos ? AF_INET : AF_INET6;
+        int family = address.find(':') == std::string::npos ? AF_INET : AF_INET6;
         addr.ss_family = static_cast<unsigned short>(family);
         auto& v4 = reinterpret_cast<sockaddr_in&>(addr);
         auto& v6 = reinterpret_cast<sockaddr_in6&>(addr);
         if (family == AF_INET)
-            v4.sin_port = htons(static_cast<unsigned short>(s.port));
+            v4.sin_port = htons(static_cast<unsigned short>(port));
         else
-            v6.sin6_port = htons(static_cast<unsigned short>(s.port));
-        if (inet_pton(family, s.address.c_str(),
+            v6.sin6_port = htons(static_cast<unsigned short>(port));
+        if (inet_pton(family, address.c_str(),
                       family == AF_INET ? (void*)&v4.sin_addr : (void*)&v6.sin6_addr) != 1)
             throw std::runtime_error("Enter an IPv4 or IPv6 address");
-        if (s.encrypted) secure = std::make_unique<TlsServer>(s.identity);
-        config = s;
-        listener = socket(family, SOCK_STREAM, IPPROTO_TCP);
-        if (listener == invalid) {
-            stop();
-            throw std::runtime_error("Cannot create TCP listener");
-        }
+        target = socket(family, SOCK_STREAM, IPPROTO_TCP);
+        if (target == invalid) throw std::runtime_error("Cannot create TCP listener");
 #ifdef _WIN32
-        option(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+        option(target, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
 #else
-        option(listener, SOL_SOCKET, SO_REUSEADDR, 1);
+        option(target, SOL_SOCKET, SO_REUSEADDR, 1);
 #endif
-        if (family == AF_INET6) option(listener, IPPROTO_IPV6, IPV6_V6ONLY, 1);
-        if (bind(listener, reinterpret_cast<sockaddr*>(&addr), family == AF_INET ? sizeof(v4) : sizeof(v6)) ||
-            listen(listener, 8) || !setNonBlocking(listener)) {
-            stop();
+        if (family == AF_INET6) option(target, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+        if (bind(target, reinterpret_cast<sockaddr*>(&addr), family == AF_INET ? sizeof(v4) : sizeof(v6)) ||
+            listen(target, 8) || !setNonBlocking(target)) {
+            if (target == webListener) throw BindError("Browser port unavailable. Check the port and retry.");
             throw BindError("Address or port unavailable. Check your adapter or retry shortly.");
         }
+    }
+    void start(const Settings& s, Start when) {
+        if (!closing) throw std::runtime_error("Server already running");
+        if (!s.password.valid()) throw std::runtime_error("Set an eight-character VNC password");
+        if (s.port < 1 || s.port > 65535) throw std::runtime_error("Port must be 1 to 65535");
+        if (s.webPort < 0 || s.webPort > 65535 || s.webPort == s.port)
+            throw std::runtime_error("Choose a separate browser port between 1 and 65535");
+        if (s.encrypted) secure = std::make_unique<TlsServer>(s.identity);
+        config = s;
+        try {
+            bindPort(listener, s.address, s.port);
+            if (s.webPort) bindPort(webListener, s.address, s.webPort);
+        } catch (...) {
+            stop();
+            throw;
+        }
 #ifdef _WIN32
-        incoming = WSACreateEvent();
-        if (incoming && WSAEventSelect(listener, incoming, FD_ACCEPT))
-            WSACloseEvent(std::exchange(incoming, WSA_INVALID_EVENT));
+        auto watch = [](Socket socket, WSAEVENT& event) {
+            event = WSACreateEvent();
+            if (event && WSAEventSelect(socket, event, FD_ACCEPT))
+                WSACloseEvent(std::exchange(event, WSA_INVALID_EVENT));
+        };
+        watch(listener, incoming[0]);
+        if (s.webPort) watch(webListener, incoming[1]);
 #endif
         bytes = 0;
         updates = 0;
@@ -535,29 +587,56 @@ struct Server::Impl {
             }
         });
     }
-    bool connectionReady() {
+    Socket connectionReady() {
 #ifdef _WIN32
-        if (incoming) {
-            auto result = WSAWaitForMultipleEvents(1, &incoming, FALSE, 1000, FALSE);
-            if (result == WSA_WAIT_TIMEOUT || closing) return false;
+        if (incoming[0] && (webListener == invalid || incoming[1])) {
+            DWORD count = webListener == invalid ? 1 : 2;
+            auto result = WSAWaitForMultipleEvents(count, incoming, FALSE, 1000, FALSE);
+            if (result == WSA_WAIT_TIMEOUT || closing) return invalid;
+            auto index = result - WSA_WAIT_EVENT_0;
+            Socket socket = index == 0 ? listener : webListener;
             WSANETWORKEVENTS events{};
-            if (result == WSA_WAIT_EVENT_0 && !WSAEnumNetworkEvents(listener, incoming, &events))
-                return (events.lNetworkEvents & FD_ACCEPT) != 0;
+            if (index < count && !WSAEnumNetworkEvents(socket, incoming[index], &events))
+                return (events.lNetworkEvents & FD_ACCEPT) ? socket : invalid;
         }
 #endif
         // Also works if a socket provider cannot signal an event.
         fd_set set;
         FD_ZERO(&set);
         FD_SET(listener, &set);
+        Socket last = listener;
+        if (webListener != invalid) {
+            FD_SET(webListener, &set);
+            last = std::max(last, webListener);
+        }
         timeval timeoutVal{0, 100000};
-        return select(int(listener) + 1, &set, nullptr, nullptr, &timeoutVal) > 0;
+        if (select(int(last) + 1, &set, nullptr, nullptr, &timeoutVal) <= 0) return invalid;
+        return FD_ISSET(listener, &set) ? listener : webListener;
+    }
+    // Count browser attempts only at upgrade. Page and asset requests must
+    // neither consume nor reset the shared VNC password attempt allowance.
+    bool admit(const std::string& host) {
+        std::lock_guard guard(state);
+        if (!patient && !layout.valid()) return false;
+        auto now = Clock::now();
+        std::erase_if(attempts,
+                      [now](auto& it) { return it.second.empty() || it.second.back() + 60s < now; });
+        if (attempts.size() >= 1024 && !attempts.count(host)) return false;
+        auto& q = attempts[host];
+        while (!q.empty() && q.front() + 60s < now)
+            q.pop_front();
+        if (q.size() >= 5) return false;
+        q.push_back(now);
+        return true;
     }
     void acceptLoop() {
         // The socket backlog holds early connections. Do not send a
         // greeting or admit a viewer against the previous selection.
         awaitingLayout.wait(true);
         while (!closing) {
-            if (!connectionReady()) continue;
+            auto source = connectionReady();
+            if (source == invalid) continue;
+            bool browser = source == webListener;
             std::unique_lock lock(peersLock);
             auto vacant = [&] {
                 return std::find_if(slots.begin(), slots.end(), [](auto& slot) { return !slot.peer; });
@@ -591,36 +670,18 @@ struct Server::Impl {
             if (closing) return;
             sockaddr_storage addr{};
             Len len = sizeof(addr);
-            Socket s = accept(listener, reinterpret_cast<sockaddr*>(&addr), &len);
+            Socket s = accept(source, reinterpret_cast<sockaddr*>(&addr), &len);
             if (s == invalid) continue;
 #ifdef _WIN32
             // A new socket inherits the listener's event association.
-            if (incoming) WSAEventSelect(s, nullptr, 0);
+            if (incoming[browser]) WSAEventSelect(s, nullptr, 0);
 #endif
             char host[INET6_ADDRSTRLEN]{};
             const void* ip = addr.ss_family == AF_INET
                                  ? (void*)&reinterpret_cast<sockaddr_in*>(&addr)->sin_addr
                                  : (void*)&reinterpret_cast<sockaddr_in6*>(&addr)->sin6_addr;
             inet_ntop(addr.ss_family, ip, host, sizeof(host));
-            bool allow = slot != slots.end();
-            {
-                std::lock_guard guard(state);
-                auto now = Clock::now();
-                std::erase_if(attempts,
-                              [now](auto& it) { return it.second.empty() || it.second.back() + 60s < now; });
-                allow =
-                    allow && (patient || layout.valid()) && (attempts.size() < 1024 || attempts.count(host));
-                if (allow) {
-                    auto& q = attempts[host];
-                    while (!q.empty() && q.front() + 60s < now)
-                        q.pop_front();
-                    if (q.size() >= 5)
-                        allow = false;
-                    else
-                        q.push_back(now);
-                }
-            }
-            if (!allow || !setNonBlocking(s)) {
+            if (slot == slots.end() || (!browser && !admit(host)) || !setNonBlocking(s)) {
                 closeSocket(s);
                 continue;
             }
@@ -629,7 +690,7 @@ struct Server::Impl {
             option(s, SOL_SOCKET, SO_SNDBUF, sendBuffer);
             try {
                 if (!slot->reader.joinable()) startSlot(*slot);
-                slot->peer.emplace(s, ++next, host);
+                slot->peer.emplace(s, ++next, host, browser);
                 slot->ready.notify_one();
             } catch (...) {
                 closeSocket(s);
@@ -678,6 +739,32 @@ struct Server::Impl {
         // Leave time to check an unknown certificate and enter the password.
         wire.deadline = Clock::now() + 60s;
     }
+    void serveBrowser(Peer& peer, Wire& wire) {
+        if (secure) wire.encrypt(*secure);
+        std::string request;
+        constexpr size_t limit = 16384;
+        while (request.find("\r\n\r\n") == request.npos) {
+            if (request.size() == limit || Clock::now() > wire.deadline) throw Closed{};
+            char buffer[2048];
+            auto n = wire.pull(buffer, std::min(sizeof(buffer), limit - request.size()));
+            request.append(buffer, n);
+        }
+        auto reply = web::respond(request, bool(secure));
+        if (reply.upgrade && !admit(peer.name))
+            reply = {"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"};
+        wire.write({reinterpret_cast<const Byte*>(reply.headers.data()), reply.headers.size()});
+        if (!reply.upgrade) {
+            wire.write(reply.body);
+            throw Closed{};
+        }
+        wire.browser.emplace(
+            [&wire](Byte* p, size_t n) {
+                if (Clock::now() > wire.deadline) throw Closed{};
+                return wire.pull(p, n);
+            },
+            [&wire](Byte opcode, View data) { wire.webFrame(opcode, data); });
+        wire.deadline = Clock::now() + 12s;
+    }
     void authenticate(Peer& peer, Wire& wire) {
         constexpr char version[] = "RFB 003.008\n";
         wire.write({reinterpret_cast<const Byte*>(version), 12});
@@ -693,7 +780,7 @@ struct Server::Impl {
         if (minor < 3) throw Closed{};
         Packet p;
         p.reserve(32);
-        if (secure) {
+        if (secure && !peer.browser) {
             encrypt(peer, wire, minor);
             wire.write(nonce);
         } else if (minor >= 7) {
@@ -740,7 +827,13 @@ struct Server::Impl {
         p.u16(screen.w);
         p.u16(screen.h);
         Format{}.describe(p);
-        p.text("Slate VNC");
+        // Browser controls reflect host policy only after authentication.
+        std::string name = "Slate VNC";
+        if (peer.browser) {
+            if (!config.viewOnly) name += " / control";
+            if (config.clipboard) name += " / clipboard";
+        }
+        p.text(name);
 #if defined(_WIN32) && defined(SIO_TCP_SET_ACK_FREQUENCY)
         // A viewer using Nagle can hold its request until its first setup
         // write is acknowledged. This hint affects only the authenticated
@@ -764,6 +857,7 @@ struct Server::Impl {
         Wire wire{peer.socket, peer.cancel, Clock::now() + 12s, bytes};
         bool authenticated = false;
         try {
+            if (peer.browser) serveBrowser(peer, wire);
             authenticate(peer, wire);
             // Overlap capture with ClientInit. Only a verified viewer is
             // counted, and the writer still waits for initialization.
@@ -771,11 +865,13 @@ struct Server::Impl {
             {
                 std::lock_guard guard(state);
                 lastWaited = Clock::now();
+                ++viewers;
+                if (peer.browser) ++webViewers;
             }
-            ++viewers;
             events.connected();
-            events.log("Connected from " + peer.name + (config.viewOnly ? " (view only" : " (interactive") +
-                       (secure ? ", encrypted)" : ")"));
+            events.log("Connected from " + peer.name +
+                       (peer.browser ? (secure ? " via HTTPS" : " via HTTP") : "") +
+                       (config.viewOnly ? " (view only" : " (interactive") + (secure ? ", encrypted)" : ")"));
             slot.screen = initialize(peer, wire);
             slot.wire = &wire;
             slot.begin.release();
@@ -785,7 +881,8 @@ struct Server::Impl {
         } catch (const std::exception& e) {
             events.log(e.what());
         }
-        peer.end();
+        // Browser responses and WebSocket close frames can still be in flight.
+        peer.end(peer.browser);
         if (slot.wire) notifyCancelled();
         if (authenticated) events.release(peer.id);
         if (slot.wire) {
@@ -794,7 +891,11 @@ struct Server::Impl {
             slot.wire = nullptr;
         }
         if (!authenticated) return {};
-        --viewers;
+        {
+            std::lock_guard guard(state);
+            --viewers;
+            if (peer.browser) --webViewers;
+        }
         events.disconnected();
         return "Disconnected from " + peer.name;
     }
@@ -1130,7 +1231,8 @@ unsigned Server::viewers() const {
     return impl->viewers;
 }
 Stats Server::stats() const {
-    return {impl->viewers.load(), impl->bytes.load(), impl->updates.load()};
+    std::lock_guard guard(impl->state);
+    return {impl->viewers.load(), impl->webViewers, impl->bytes.load(), impl->updates.load()};
 }
 void Server::layout(Layout l, std::uint64_t epoch, bool transient) {
     bool unavailable = !l.valid();

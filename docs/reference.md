@@ -22,11 +22,11 @@ Click the eye again to hide the password. It also hides after 10 seconds, on foc
 
 Slate VNC launches in the system tray. Click the icon or run the executable again to open the window. Click **X**, press **Esc** or use **Alt+F4** to hide the window in the tray. The server keeps its current state and viewers stay connected. The **–** button minimizes to the taskbar.
 
-Windows may place the icon in the tray overflow. The icon alternates between graphite and red every half second while a viewer is connected. Viewers are not sent this flashing by itself, so it does not look like activity on a still desktop. The icon in a viewer can show either color until something next to it changes. If the tray is unavailable at launch, Slate VNC opens its window. If you click **X** while the tray is unavailable, the window minimizes to the taskbar, then hides when the icon returns unless you have already restored the window.
+Windows may place the icon in the tray overflow. Every half second the icon switches between graphite and red for native VNC or graphite and orange for browser viewers. With both types present it alternates red and orange. Only authenticated sessions count, including viewers waiting for the desktop. Viewers are not sent this flashing by itself, so it does not look like activity on a still desktop. The icon in a viewer can show either color until something next to it changes. If the tray is unavailable at launch, Slate VNC opens its window. If you click **X** while the tray is unavailable, the window minimizes to the taskbar, then hides when the icon returns unless you have already restored the window.
 
 Right-click the icon to start or stop the server, disconnect viewers or exit. A successful **Start server** saves the profile and enables sharing on subsequent launches. **Stop server** disables it until the next successful start. **Exit**, signing out and restarting after an update preserve that choice. Without a readable profile and a saved enabled state, the server stays off. Profiles from 1.0.17 and earlier retain their settings and need one manual start to record the enabled state.
 
-**Start at sign-in** registers the current executable in the current user’s Run key. It has no effect while [access at the sign-in screen](#access-at-the-sign-in-screen) is on, because the service then opens the app in the tray for everyone who signs in at the PC. Turning it off removes the entry. Moving the executable requires updating this setting. This option controls when the app launches. The same saved server state applies at sign-in and on manual launches. When resuming, Slate VNC retries an unavailable address or port every few seconds for up to two minutes. **Stop server** cancels those retries.
+**Start at sign-in** registers the current executable in the current user’s Run key. It has no effect while [access at the sign-in screen](#access-at-the-sign-in-screen) is on, because the service then opens the app in the tray for everyone who signs in at the PC. Turning it off removes the entry. Moving the executable requires updating this setting. This option controls when the app launches. The same saved server state applies at sign-in and on manual launches. When resuming, Slate VNC retries an unavailable address or port every few seconds for up to two minutes. In personal mode it also retries a quick restart on the same browser and VNC ports while Windows releases old connections. **Stop server** cancels those retries.
 
 ## Access at the sign-in screen
 
@@ -64,14 +64,22 @@ Turning it off needs no approval from the account that turned it on. Slate VNC r
 
 If the service does not run, the title bar shows **Service stopped**. Click **Start server** to repair it, which needs approval again. When you open another copy of `SlateVNC.exe`, it hands over to the installed one. If the other copy is newer, it offers to update the installed one first.
 
+## Browser viewer
+
+- Turning on **Browser** adds a second TCP listener on the selected bind address. It uses the same server, selected displays, six connection slots, password and per-address limit as native clients. If either bind fails, both listeners close. Port zero in the internal settings means disabled. Old profiles keep browser access off. A profile saved with a browser port needs 1.0.41 or later.
+- **Copy link** copies the browser URL without a password. IPv6 addresses use brackets. With a wildcard bind the link uses the corresponding loopback address. For other devices use the actual address on the private network or VPN.
+- The HTTP/1.1 endpoint serves only the embedded viewer files. These are public to anyone who can reach the port. No files are read from the PC. The server requires a matching Origin and Host for a binary [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) upgrade at `/socket`. The client connects only to the same host and port. The socket carries standard RFB with VNC authentication. The server accepts no screen requests, keyboard, mouse or clipboard data before authentication. Page requests neither consume nor clear the password attempt limit.
+- **Encryption** switches this listener from HTTP and WS to HTTPS and WSS. There is no plaintext fallback or redirect. The certificate is the same one as for native TLS. Compare the browser certificate’s SHA-256 fingerprint with **Certificate SHA-256** in Activity. The separate `pin-sha256` line is for viewers that display the public key hash.
+- The toolbar shows the current size and elapsed time on larger screens. View only in the browser disables local input and text transfer. Send keys includes Ctrl+Alt+Del, which requires the Windows service to reach the secure desktop. Clipboard exchange is manual, uses Latin-1 text and is limited to 1 MiB. No automatic clipboard reads, stored credentials or automatic reconnects are used. Browser canvas limits can restrict very large desktops.
+
 ## Encryption
 
 - **Encryption** is off by default and can be changed while the server is stopped. Slate VNC saves it immediately, without waiting for **Start server**. If it cannot save the change, it keeps the previous setting and tells you.
-- While encryption is on, the server offers only VeNCrypt 0.2 (security type 19) with X509Vnc (subtype 261). TLS starts before the password exchange. A viewer cannot ask for an unencrypted connection, and RFB 3.3 viewers are refused because that version has no way to negotiate it. If the saved setting or key cannot be read, or the key cannot be saved, the server never falls back to an open connection.
+- While encryption is on, the native VNC port offers only VeNCrypt 0.2 (security type 19) with X509Vnc (subtype 261). TLS starts before the password exchange. A viewer cannot ask for an unencrypted connection, and RFB 3.3 viewers are refused because that version has no way to negotiate it. If the saved setting or key cannot be read, or the key cannot be saved, the server never falls back to an open connection.
 - The connection uses TLS 1.2 with an ephemeral P-256 key exchange and AES-GCM with 128-bit or 256-bit keys. Older TLS versions, other ciphers, renegotiation and session resumption are not available.
 - The first encrypted start creates a P-256 key and a self-signed certificate for this Windows account. The certificate names only “Slate VNC” and has fixed dates from 2020 to 2049, so it reveals nothing about the PC and does not expire. **Activity** shows the key's `pin-sha256` each time an encrypted server starts. Viewers that remember a key keep recognizing the PC until that key is deleted or becomes unreadable. A new one is then created and logged.
 - Encryption protects the connection. It does not make the eight-character VNC password stronger. Keep using a private network or VPN, and compare the key before accepting it so that nobody can intercept the first connection.
-- A viewer has 12 seconds to negotiate encryption and then 60 seconds to check the certificate and enter the password.
+- A native viewer has 12 seconds to negotiate encryption and then 60 seconds to check the certificate and enter the password. The browser asks for the password before opening a WebSocket. After upgrade it has 12 seconds to authenticate.
 
 ## Settings storage
 
@@ -147,15 +155,15 @@ If the old updater cannot install the fix, exit from the tray and use the [lates
 
 ## Protocol coverage
 
-The server implements RFB directly over TCP. It accepts up to six concurrent connections including handshakes and throttles repeated unsuccessful connections by source address. If all slots are in use, the listener allows up to 50 ms for a viewer to leave, or 120 ms during a service desktop switch. If a viewer is already leaving, the total wait can extend to 250 ms to finish cleanup. An authenticated viewer requesting exclusive access disconnects other viewers. A viewer has 12 seconds to finish signing in, or longer [with encryption](#encryption). After that, the server drops it if it accepts no data for 8 seconds while an update is waiting.
+The server implements RFB directly over TCP and optionally over WebSocket. It accepts up to six concurrent connections including handshakes and throttles repeated unsuccessful connections by source address. If all slots are in use, the listener allows up to 50 ms for a viewer to leave, or 120 ms during a service desktop switch. If a viewer is already leaving, the total wait can extend to 250 ms to finish cleanup. An authenticated viewer requesting exclusive access disconnects other viewers. A viewer has 12 seconds to finish signing in, or longer [with encryption](#encryption). After that, the server drops it if it accepts no data for 8 seconds while an update is waiting.
 
 | Area | Support |
 | --- | --- |
-| Versions and security | RFB 3.3, 3.7 and 3.8 with VNC Authentication (type 2). With encryption on, only 3.7 and 3.8 with VeNCrypt X509Vnc |
+| Versions and security | RFB 3.3, 3.7 and 3.8 with VNC Authentication (type 2). Encrypted native VNC requires 3.7 or 3.8 with VeNCrypt X509Vnc. The browser uses 3.8 over WS or WSS |
 | Encodings | Raw, Hextile, Zlib, lossless Tight, ZRLE, CopyRect and solid RRE fills |
 | Pixel formats | 8, 16 and 32 bits per pixel, both byte orders, true color and a server-supplied 256-entry palette |
 | Updates | Full and incremental regions, ContinuousUpdates, Fence, RichCursor and PointerPos |
 | Size | DesktopSize and ExtendedDesktopSize with one logical screen. Client resize requests are declined |
 | Input | Standard keysyms, Unicode keysyms, mouse buttons, vertical and horizontal wheel, classic text clipboard |
 
-Maximum canvas size is 40 million pixels including gaps, with each dimension limited to 65,535 pixels. The server implements standard TCP RFB. It does not provide a WebSocket gateway, other VeNCrypt subtypes, proprietary authentication, file transfer or vendor-specific extensions. Compatibility depends on what the viewer requires. See the [RFB protocol specification](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst) and [validation notes](testing.md).
+Maximum canvas size is 40 million pixels including gaps, with each dimension limited to 65,535 pixels. The server does not provide a proxy to other machines, other VeNCrypt subtypes, proprietary authentication, file transfer or vendor-specific extensions. Compatibility depends on what the viewer requires. See the [RFB protocol specification](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst) and [validation notes](testing.md).

@@ -18,6 +18,7 @@ void put(Message& m, const View& view) {
 void put(Message& m, const State& s) {
     m.u8(unsigned(s.phase));
     m.u32(s.stats.viewers);
+    m.u32(s.stats.webViewers);
     m.u64(s.stats.bytes);
     m.u64(s.stats.updates);
     put(m, s.view);
@@ -47,6 +48,7 @@ State readState(Reader& m) {
     State s;
     s.phase = Phase(m.u8());
     s.stats.viewers = m.u32();
+    s.stats.webViewers = m.u32();
     s.stats.bytes = m.u64();
     s.stats.updates = m.u64();
     s.view = readView(m);
@@ -116,9 +118,9 @@ bool administrator(HANDLE token) {
            CheckTokenMembership(token, sid, &member) && member;
 }
 bool sameListener(const Settings& a, const Settings& b) {
-    return a.address == b.address && a.port == b.port && a.password.value == b.password.value &&
-           a.viewOnly == b.viewOnly && a.clipboard == b.clipboard && a.encrypted == b.encrypted &&
-           a.identity.key == b.identity.key;
+    return a.address == b.address && a.port == b.port && a.webPort == b.webPort &&
+           a.password.value == b.password.value && a.viewOnly == b.viewOnly && a.clipboard == b.clipboard &&
+           a.encrypted == b.encrypted && a.identity.key == b.identity.key;
 }
 
 enum class Role { Network, Desktop, App };
@@ -602,6 +604,7 @@ class Supervisor {
         }
         case FromNetwork::Stats:
             stats.viewers = m.u32();
+            stats.webViewers = std::min(stats.viewers, m.u32());
             stats.bytes = m.u64();
             stats.updates = m.u64();
             break;

@@ -15,7 +15,7 @@ FetchContent_Declare(mbed
   SOURCE_SUBDIR slate-no-subproject)
 FetchContent_MakeAvailable(mbed)
 set(MBED_FILES des platform platform_util constant_time bignum bignum_core ecp ecp_curves ecdh ecdsa aes aesni gcm
-    cipher cipher_wrap md sha256 sha512 asn1parse asn1write base64 oid pk pk_ecc pk_wrap pkparse pkwrite
+    cipher cipher_wrap md sha1 sha256 sha512 asn1parse asn1write base64 oid pk pk_ecc pk_wrap pkparse pkwrite
     x509 x509_create x509_crt x509write x509write_crt ssl_ciphersuites ssl_msg ssl_tls ssl_tls12_server)
 list(TRANSFORM MBED_FILES PREPEND ${mbed_SOURCE_DIR}/library/)
 list(TRANSFORM MBED_FILES APPEND .c)
@@ -49,6 +49,7 @@ if(WIN32)
 endif()
 
 add_library(rfb src/frame.cpp src/encoding.cpp src/server.cpp src/link.cpp src/auth.cpp src/tls.cpp)
+include(cmake/viewer.cmake)
 target_include_directories(rfb PUBLIC src)
 target_link_libraries(rfb PUBLIC Threads::Threads vncauth zlib-ng::zlibstatic)
 if(WIN32)
@@ -124,6 +125,11 @@ if(BUILD_TESTING)
   endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
+    add_test(NAME browser COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/browser.py
+             $<TARGET_FILE:slate_fixture>)
+    add_test(NAME browser_encrypted COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/browser.py
+             $<TARGET_FILE:slate_fixture> split encrypted)
+    set_tests_properties(browser browser_encrypted PROPERTIES TIMEOUT 45)
     add_test(NAME wire COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py $<TARGET_FILE:slate_fixture>)
     foreach(mode encrypted split)
       add_test(NAME wire_${mode} COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/wire.py

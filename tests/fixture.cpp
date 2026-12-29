@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
     // desktop and the server apart, joined only by the link between processes.
     auto last = [&](const char* mode) { return argc > 2 && std::string(argv[argc - 1]) == mode && argc--; };
     const bool encrypted = last("tls"), split = last("split");
+    int webPort = 0;
+    if (argc > 2 && std::string(argv[argc - 1]).starts_with("web=")) webPort = std::stoi(argv[--argc] + 4);
     Observer events;
     events.trace = argc > 2 && std::string(argv[2]) == "trace";
     events.slowLog = argc > 2 && std::string(argv[2]) == "slow-log";
@@ -71,6 +73,7 @@ int main(int argc, char** argv) {
     auto server = [&]() -> Screen& { return split ? static_cast<Screen&>(desktop->link) : local; };
     Settings s;
     s.port = std::stoi(argv[1]);
+    s.webPort = webPort;
     s.password.value = {'T', 'e', 's', 't', '1', '2', '3', '!'};
     s.viewOnly = argc > 2;
     s.clipboard = true;
@@ -192,6 +195,10 @@ int main(int argc, char** argv) {
                     image->blit({x, y, 64, 64}, spot.data(), 64 * 4);
                 }
             server().publish(image->publish());
+        }
+        if (cmd == "counts") {
+            auto stats = listener.stats();
+            events.print(std::to_string(stats.viewers) + " " + std::to_string(stats.webViewers));
         }
         if (cmd == "pause") events.print(server().pause(0ms) ? "paused" : "busy");
         if (cmd == "resume") server().resume();

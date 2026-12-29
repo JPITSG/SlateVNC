@@ -1,6 +1,6 @@
 # <img src="assets/slate.svg" width="36" alt=""> Slate VNC
 
-**Share just the monitors you choose.** Slate VNC is a portable VNC server for Windows 10 and 11 (x64). It combines selected displays into one desktop, keeps their Windows layout, and lets you change the selection while viewers are connected. It runs under your Windows account without an installer or administrator privileges. An optional Windows service adds [access at the sign-in screen](#access-at-the-sign-in-screen).
+**Share just the monitors you choose.** Slate VNC is a portable VNC server for Windows 10 and 11 (x64). It combines selected displays into one desktop, keeps their Windows layout, and lets you change the selection while viewers are connected. Connect with a VNC client or the [built-in web viewer](#connect-from-a-browser). It runs under your Windows account without an installer or administrator privileges. An optional Windows service adds [access at the sign-in screen](#access-at-the-sign-in-screen).
 
 **[Download SlateVNC.exe](https://github.com/JPITSG/SlateVNC/raw/refs/heads/main/dist/SlateVNC.exe)** · [Current version](dist/VERSION) · [Previous builds](dist/) · [SHA-256 checksums](dist/SHA256SUMS)
 
@@ -9,7 +9,7 @@
   <img src="docs/light.png" alt="Slate VNC with two landscape monitors included in a 4480 × 1440 desktop and a portrait monitor kept private">
 </picture>
 
-[Light theme](docs/light.png) · [Dark theme](docs/dark.png) · [Connected viewer](docs/connected.png)
+[Light theme](docs/light.png) · [Dark theme](docs/dark.png) · [Connected viewer](docs/connected.png) · [Browser sign-in](docs/browser.png)
 
 ## Quick start
 
@@ -18,7 +18,7 @@
 
 1. Run `SlateVNC.exe`, then click its icon in the Windows system tray. Check the hidden icons if needed. On first launch, only the primary display is selected and sharing is off.
 2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one. The **Shared view** diagram uses the same numbers, with green monitors for included displays and gray monitors for private ones.
-3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **Port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC changes no firewall rules while it runs in your account.
+3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **VNC port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC changes no firewall rules while it runs in your account.
 4. Set a unique password of exactly eight printable ASCII characters. Leave **View only** enabled for screen sharing. Turn it off only if you trust the viewer to control the signed-in desktop.
 5. Click **Start server**. Connect with a viewer that supports VNC password authentication. For a local test with TigerVNC Viewer, enter `127.0.0.1::5900`.
 
@@ -28,12 +28,29 @@ Upgrading from 1.0.17 or earlier? Those versions saved your profile without the 
 
 Click the eye in **Password · saved** to check your password. Click it again to hide it. The preview closes after 10 seconds or when you leave the window. If you type a replacement, the eye shows the new entry. Disconnect viewers before revealing a password.
 
+## Connect from a browser
+
+1. Stop the server, check **Browser** in **Connection**, and choose a separate port. The default is `5800`. Browser access is off until you enable it.
+2. Check **Encryption** for HTTPS. With encryption off the viewer uses plain HTTP, which leaves the page and session open to interception or changes. Use HTTP only for local testing or through a trusted tunnel.
+3. Click **Start server**, then **Copy link**. Open the link in a current desktop or mobile browser. For example, on the same PC use `https://127.0.0.1:5800/` with encryption on. For another device, bind to the PC’s VPN address first. When listening on all interfaces the link uses loopback, so replace the address with the PC’s reachable address.
+4. For HTTPS, the browser will warn about a self-signed certificate. Compare its SHA-256 fingerprint with **Certificate SHA-256** in **Activity** on the sharing PC. Continue only if they match. If your browser blocks self-signed certificates, use a client that can verify the key.
+5. Enter the same eight-character VNC password. **View only** in the browser can restrict this tab further. The host always decides whether control is allowed.
+
+The viewer loads directly from the executable. It needs no separate server, browser extension or internet connection. Use the toolbar to switch between fit and actual size, enter full screen, save a PNG, send special keys, exchange text or disconnect. On touchscreens, drag to pan at actual size. Text transfer requires **Text clipboard** and remote control. The password stays out of the link. Reconnecting requires entering it again.
+
+<details>
+<summary>Preview the browser viewer</summary>
+
+![Slate VNC web viewer with an HTTPS address, password field, View only and Fit to window options](docs/browser.png)
+
+</details>
+
 ## While sharing
 
 | Task | What to do |
 | --- | --- |
 | Change the shared area | Click **Share** or **Hide** while connected. Gaps between shared monitors appear black. Remote pointer input is limited to shared screens. Some viewers need to reconnect after a resize. |
-| Check connections | Look at the viewer count and **Activity** log. The tray icon flashes red while a viewer is connected. |
+| Check connections | Look at the viewer count and **Activity** log. The tray icon flashes **red** for VNC and **orange** for HTTP or HTTPS. It alternates red and orange when both are connected. Opening the login page alone does not count. |
 | Disconnect viewers | Click **Disconnect all** to leave the server listening, or **Stop server** to stop accepting connections. |
 | Run in the background | Click **X** or press **Esc** to minimize to the system tray. Viewers stay connected. Click the tray icon to reopen the window, or right-click it and choose **Exit** to quit. |
 | Adjust performance | Stop the server to change **GPU capture** or the frame rate limit. Start with the default 60 fps and use full-color Tight in the viewer. Enable CopyRect if the viewer offers it. |
@@ -43,7 +60,7 @@ Click the eye in **Password · saved** to check your password. Click it again to
 
 ![Slate VNC reporting one encrypted local viewer, the encryption key, GDI capture, and the Disconnect all and Stop server controls](docs/connected.png)
 
-This screenshot shows an encrypted loopback connection to the release executable. The screenshots above use sample displays. All three were captured under Wine.
+This screenshot shows a browser connected over HTTPS on loopback to the release executable. The screenshots above use sample displays. All three Windows screenshots were captured under Wine.
 
 </details>
 
@@ -51,7 +68,9 @@ This screenshot shows an encrypted loopback connection to the release executable
 
 Tick **Encryption** in the **Connection** panel to protect the screen, input, clipboard, and sign-in with TLS. Stop the server first if it is running. Slate VNC saves the choice as soon as you make it and keeps it across restarts. It is off by default.
 
-While encryption is on, every viewer must use it. The viewer needs to support VeNCrypt with X.509 certificates and VNC passwords (**X509Vnc**) and let you accept a self-signed certificate. [TigerVNC Viewer](https://tigervnc.org/) works. Viewers without this support cannot connect until you turn encryption off, and **Activity** shows when one tries.
+While encryption is on, every viewer must use it. A native VNC viewer needs to support VeNCrypt with X.509 certificates and VNC passwords (**X509Vnc**) and let you accept a self-signed certificate. [TigerVNC Viewer](https://tigervnc.org/) works. Native clients without this support cannot connect until you turn encryption off, and **Activity** shows when one tries.
+
+The built-in browser viewer uses HTTPS and secure WebSockets instead. See [Connect from a browser](#connect-from-a-browser) for its certificate check.
 
 The first time you connect, TigerVNC warns that the certificate comes from an unknown authority and does not match the host name. Both are expected. Compare the `pin-sha256` value in the warning with **Encryption key pin-sha256** in **Activity** on the sharing PC. If they match, choose **Yes**. Current versions remember the key and warn you if it ever changes.
 
@@ -94,7 +113,7 @@ See the [reference](docs/reference.md) for monitor behavior, settings storage, a
 
 ## Build from source
 
-Use CMake 3.24 or newer. On Windows, install Visual Studio 2022 with **Desktop development with C++**. On Linux, put Ninja and a C++20-capable x86-64 MinGW-w64 POSIX toolchain on your `PATH`. The first build downloads Mbed TLS and zlib-ng and checks their pinned SHA-256 hashes.
+Use CMake 3.24 or newer and Node.js 22 with npm on the build machine. On Windows, install Visual Studio 2022 with **Desktop development with C++**. On Linux, put Ninja and a C++20-capable x86-64 MinGW-w64 POSIX toolchain on your `PATH`. The first build downloads Mbed TLS and zlib-ng and checks their pinned SHA-256 hashes. The viewer build uses `npm ci` in the build tree with [locked versions](web/package-lock.json) of noVNC and esbuild. The Windows application needs no Node.js runtime.
 
 Run this command from the repository root.
 
@@ -107,5 +126,7 @@ The build reads [VERSION](VERSION) and writes the Windows x64 release to `dist/S
 ## License
 
 Slate VNC is available under the [MIT License](LICENSE). The executable embeds the project license and notices for Mbed TLS (Apache 2.0), zlib-ng, and the bundled [Inter](assets/fonts/Inter-OFL.txt) and [Cascadia Code](assets/fonts/CascadiaCode-OFL.txt) font subsets. The MinGW builds also include the [winpthreads notices](licenses/winpthreads.txt).
+
+The web viewer bundles the [noVNC 1.7.0 client](https://github.com/novnc/noVNC/tree/v1.7.0) under MPL 2.0. **Open source notices** in the viewer includes the license, source archive link and third-party notices.
 
 The update flow adapts code from [K1 Max Manager](https://github.com/JPITSG/K1MaxManager) under its [MIT license](licenses/keyboard.txt).

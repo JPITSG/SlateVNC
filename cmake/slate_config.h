@@ -26,6 +26,8 @@
 #endif
 #define MBEDTLS_CIPHER_C
 #define MBEDTLS_MD_C
+// RFC 6455 WebSocket handshake only.
+#define MBEDTLS_SHA1_C
 #define MBEDTLS_SHA256_C
 #define MBEDTLS_SHA384_C
 #define MBEDTLS_SHA512_C

@@ -81,6 +81,17 @@ Identity createIdentity() {
            [&](Byte* p, size_t n) { return mbedtls_x509write_crt_der(crt, p, n, generator, nullptr); });
     return result;
 }
+std::string certificateHash(const Identity& identity) {
+    Byte digest[32];
+    check(mbedtls_sha256(identity.certificate.data(), identity.certificate.size(), digest, 0));
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string result;
+    for (auto b : digest) {
+        result += hex[b >> 4];
+        result += hex[b & 15];
+    }
+    return result;
+}
 std::string keyPin(const Identity& identity) {
     Key key;
     key.parse(identity.key);
