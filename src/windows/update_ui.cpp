@@ -183,7 +183,7 @@ void Dialog::cancel() {
 }
 
 void Dialog::progress(int percent) {
-    if (!setCaption(L"Checking (" + std::to_wstring(percent) + L"%)…") || !window) return;
+    if (!setCaption(L"Checking " + std::to_wstring(percent) + L"%") || !window) return;
 
     // The controls and layout stay fixed throughout a download.
     constexpr wchar_t detail[] = L"Downloading Slate VNC and checking it against the signed release.";

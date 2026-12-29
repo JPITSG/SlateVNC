@@ -1336,8 +1336,8 @@ struct App final : Events, update::Host {
         auto num = [](int n) { return std::to_wstring(n); };
         hits.clear();
         auto hit = [&](Rect r, int id) { hits.push_back({r, id}); };
-        // Reserve room for the longest percentage, so nothing shifts as it counts up.
-        int updateText = g.width(updates.checking() ? L"Checking (100%)…" : updates.label(), Medium);
+        // Keep the icon, hit area and title bar layout fixed even when a check starts or ends.
+        const int updateText = g.width(L"Checking 100%", Medium);
         auto button = [&](int id, Rect r, Icon ico, const Text& text = L"", bool border = false,
                           bool primary = false, bool enabled = true) {
             bool over = enabled && (hot == id || pressed == id),
