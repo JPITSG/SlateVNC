@@ -294,17 +294,25 @@ struct Options {
         fence = has(Fence);
     }
 };
-Packet sizePacket(Rect screen, bool extended, bool denied = false) {
+Packet sizePacket(Rect screen, bool extended, bool denied = false, const Layout* shared = nullptr) {
     Packet p;
     p.update(1);
     p.rect({int(denied), int(denied), screen.w, screen.h}, extended ? ExtendedSize : DesktopSize);
-    if (extended) {
-        p.u32(1u << 24); // one logical screen
-        p.u32(0);
-        p.u32(0);
-        p.u16(screen.w);
-        p.u16(screen.h);
-        p.u32(0);
+    if (!extended) return p;
+    // Keep one logical screen for native clients and for layouts that cannot
+    // fit the one-byte screen count. Never send Windows device IDs.
+    unsigned count = 1;
+    if (shared && shared->displays.size() > 1 && shared->displays.size() <= 255)
+        count = unsigned(shared->displays.size());
+    p.u32(count << 24);
+    for (unsigned id = 0; id < count; ++id) {
+        Rect r = count == 1 ? screen : shared->local(shared->displays[id].bounds);
+        p.u32(id);
+        p.u16(r.x);
+        p.u16(r.y);
+        p.u16(r.w);
+        p.u16(r.h);
+        p.u32(0); // flags
     }
     return p;
 }
@@ -1151,7 +1159,10 @@ struct Server::Impl {
             Rect next = f->layout.screen();
             bool resized = next != screen;
             if (resized && !options.resize && !options.extended) throw Closed{};
-            if (resized || (full && options.extended)) wire.write(sizePacket(next, options.extended));
+            // Adding/removing a shared monitor can leave the outer size unchanged.
+            bool newLayout = peer.browser && (!previous || f->epoch != previous->epoch);
+            if (resized || ((full || newLayout) && options.extended))
+                wire.write(sizePacket(next, options.extended, false, peer.browser ? &f->layout : nullptr));
             if (resized) {
                 screen = next;
                 region = screen;

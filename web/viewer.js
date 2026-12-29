@@ -1,4 +1,4 @@
-import RFB from '@novnc/novnc';
+import MonitorViewer from './monitors.js';
 
 const $ = id => document.getElementById(id);
 const secure = location.protocol === 'https:';
@@ -65,6 +65,66 @@ function setFit(fit) {
     $('resize').setAttribute('aria-pressed', fit);
     action('resize', 'fit', fit ? 'Show actual size' : 'Fit to window');
 }
+const picker = $('displayPicker'), displayDialog = $('displayDialog');
+const resolution = ({w, h}) => w + ' × ' + h;
+function measure() {
+    if (connected) $('size').textContent = resolution(viewer.viewSize);
+}
+function updatePicker() {
+    if (displayDialog.open) displayDialog.close();
+    const index = viewer.monitors.indexOf(viewer.selected) + 1;
+    picker.hidden = !viewer.monitors.length;
+    picker.dataset.number = index || '';
+    const label = index ? 'Display ' + index : 'All displays';
+    picker.querySelector('span').textContent = label;
+    action('displayPicker', index ? 'monitor' : 'displays', 'Choose display · ' + label);
+    measure();
+}
+picker.onclick = () => {
+    const map = $('arrangement'), list = $('displayList');
+    map.replaceChildren();
+    list.replaceChildren();
+    const {w, h} = viewer.desktopSize;
+    const scale = Math.min(244 / w, 94 / h);
+    map.style.width = w * scale + 'px';
+    map.style.height = h * scale + 'px';
+    for (const [i, screen] of [null, ...viewer.monitors].entries()) {
+        const label = screen ? 'Display ' + i : 'All displays';
+        const choose = () => {
+            viewer.select(screen);
+            updatePicker();
+        };
+        const current = screen === viewer.selected;
+        const row = $('displayOption').content.firstElementChild.cloneNode(true);
+        row.querySelector('span').textContent = label;
+        row.querySelector('small').textContent = resolution(screen ?? {w, h});
+        row.setAttribute('aria-pressed', current);
+        row.onclick = choose;
+        list.append(row);
+        if (!screen) continue;
+        const tile = document.createElement('button');
+        tile.title = label;
+        tile.setAttribute('aria-label', label);
+        tile.tabIndex = -1; // The same choices are keyboard accessible in the list.
+        tile.setAttribute('aria-pressed', current || !viewer.selected);
+        tile.style.left = screen.x * scale + 'px';
+        tile.style.top = screen.y * scale + 'px';
+        tile.style.width = screen.w * scale + 'px';
+        tile.style.height = screen.h * scale + 'px';
+        if (Math.min(screen.w, screen.h) * scale >= 24) tile.textContent = i;
+        tile.onclick = choose;
+        map.append(tile);
+    }
+    const bounds = picker.getBoundingClientRect();
+    displayDialog.style.setProperty('--anchor', (bounds.left + bounds.right) / 2 + 'px');
+    displayDialog.showModal();
+    list.querySelector('[aria-pressed=true]').focus();
+};
+displayDialog.onclick = event => {
+    const box = displayDialog.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right ||
+        event.clientY < box.top || event.clientY > box.bottom) displayDialog.close();
+};
 function updateTime() {
     const elapsed = Math.floor((Date.now() - started) / 1000);
     $('timer').textContent = [Math.floor(elapsed / 3600), Math.floor(elapsed / 60) % 60, elapsed % 60]
@@ -79,10 +139,9 @@ function showSession() {
     setWatch($('watch').checked);
     setFit($('scale').checked);
     const canvas = $('screen').querySelector('canvas');
-    const measure = () => { $('size').textContent = canvas.width + ' × ' + canvas.height; };
     observer = new MutationObserver(measure);
     observer.observe(canvas, {attributes: true, attributeFilter: ['width', 'height']});
-    measure();
+    updatePicker();
     started = Date.now();
     updateTime();
     timer = setInterval(updateTime, 1000);
@@ -126,10 +185,13 @@ $('login').onsubmit = event => {
     const url = (secure ? 'wss://' : 'ws://') + host + '/socket';
     let failed = false;
     try {
-        const session = new RFB($('screen'), url, {credentials, shared: true});
+        const session = new MonitorViewer($('screen'), url, {credentials, shared: true});
         viewer = session;
         session.background = '#0c0d12';
         session.viewOnly = true;
+        session.addEventListener('monitorschange', () => {
+            if (viewer === session) updatePicker();
+        });
         session.addEventListener('desktopname', event => {
             if (viewer !== session) return;
             const policy = event.detail.name.split(' / ');

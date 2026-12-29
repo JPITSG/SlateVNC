@@ -1,5 +1,6 @@
 {
   "name": "slate-vnc-viewer",
+  "type": "module",
   "private": true,
   "dependencies": {
     "@novnc/novnc": "1.7.0"

@@ -129,6 +129,61 @@ def closed(sock):
         pass
 
 
+def test_monitors():
+    desktop = (0, 0, 131, 75)
+    left, right = (0, 0, 50, 75), (81, 15, 50, 60)
+
+    def layout(client, bounds, *screens):
+        assert wire.header(client) == (*bounds, -308)
+        assert wire.read(client, 4) == pack(">Bxxx", len(screens))
+        for i, rect in enumerate(screens):
+            assert wire.read(client, 16) == pack(">IHHHHI", i, *rect, 0)
+
+    def pixels(client, bounds=desktop):
+        assert wire.header(client) == (*bounds, 0)
+        return wire.read(client, bounds[2] * bounds[3] * 4)
+
+    with server() as (native, port, signal, events, counts):
+        with Viewer(port) as first, wire.connect(native) as vnc:
+            for client in (first, vnc):
+                client.sendall(wire.enc(0, -308) + wire.request())
+                layout(client, desktop, desktop)
+                pixels(client)
+                client.sendall(wire.request(1))
+
+            # A new layout with identical outer dimensions and a private middle
+            # display. The native incremental response still begins with pixels.
+            signal("split")
+            layout(first, desktop, left, right)
+            image = pixels(first)
+            assert pixels(vnc) == image
+            stride = desktop[2] * 4
+            for y in range(desktop[3]):
+                expected = b"\xab\x67\x42\0" * 50 + bytes(31 * 4)
+                expected += (b"\x38\x50\xb0\0" if y >= 15 else bytes(4)) * 50
+                assert image[y*stride:(y+1)*stride] == expected
+
+            with Viewer(port) as second:
+                counts(3, 2)
+                second.sendall(wire.enc(0, -308) + wire.request())
+                layout(second, desktop, left, right)
+                assert pixels(second) == image
+                vnc.sendall(wire.request())
+                layout(vnc, desktop, desktop)
+                assert pixels(vnc) == image
+                # Input still addresses the full desktop. Neither viewer can
+                # target the gap, and the second screen has a vertical offset.
+                for client in (first, second):
+                    client.sendall(pack(">BBHH", 5, 0, 60, 32) + pack(">BBHH", 5, 0, 81, 15))
+                    assert events.readline().strip() == "mouse 0 31 35"
+                signal("resize")
+                smaller = (0, 0, 90, 65)
+                for client in (first, second, vnc):
+                    client.sendall(wire.request(1))
+                    layout(client, smaller, smaller)
+                    pixels(client, smaller)
+
+
 def test_browser():
     with server() as (native, port, signal, events, counts):
         # A non-responsive browser must not prevent a restart. Keep its socket
@@ -224,4 +279,5 @@ def test_browser():
 
 if __name__ == "__main__":
     test_browser()
+    test_monitors()
     print("Browser loopback checks passed")

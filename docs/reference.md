@@ -71,6 +71,8 @@ If the service does not run, the title bar shows **Service stopped**. Click **St
 - The HTTP/1.1 endpoint serves only the embedded viewer files. These are public to anyone who can reach the port. No files are read from the PC. The server requires a matching Origin and Host for a binary [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) upgrade at `/socket`. The client connects only to the same host and port. The socket carries standard RFB with VNC authentication. The server accepts no screen requests, keyboard, mouse or clipboard data before authentication. Page requests neither consume nor clear the password attempt limit.
 - **Encryption** switches this listener from HTTP and WS to HTTPS and WSS. There is no plaintext fallback or redirect. The certificate is the same one as for native TLS. Compare the browser certificate’s SHA-256 fingerprint with **Certificate SHA-256** in Activity. The separate `pin-sha256` line is for viewers that display the public key hash.
 - The toolbar shows the current size and elapsed time on larger screens. View only in the browser disables local input and text transfer. Send keys includes Ctrl+Alt+Del, which requires the Windows service to reach the secure desktop. Clipboard exchange is manual, uses Latin-1 text and is limited to 1 MiB. No automatic clipboard reads, stored credentials or automatic reconnects are used. Browser canvas limits can restrict very large desktops.
+- **All displays** appears when more than one monitor is shared. The map shows their relative positions and numbers only the shared monitors, so the numbers can differ from **Identify** on the PC. A new connection or a change to the shared screen arrangement returns to the full view. The picker also works in view-only mode.
+- Selecting a display crops the view locally. Fit, actual size, pointer input and touch panning use that display’s bounds. **Save screenshot** saves the entire selected display at its original resolution, even when panned. Each browser still receives the full shared desktop. Only the sharing PC can make a monitor private. Keyboard focus and the clipboard remain desktop-wide.
 
 ## Encryption
 
@@ -163,7 +165,7 @@ The server implements RFB directly over TCP and optionally over WebSocket. It ac
 | Encodings | Raw, Hextile, Zlib, lossless Tight, ZRLE, CopyRect and solid RRE fills |
 | Pixel formats | 8, 16 and 32 bits per pixel, both byte orders, true color and a server-supplied 256-entry palette |
 | Updates | Full and incremental regions, ContinuousUpdates, Fence, RichCursor and PointerPos |
-| Size | DesktopSize and ExtendedDesktopSize with one logical screen. Client resize requests are declined |
+| Size | DesktopSize and ExtendedDesktopSize. Native VNC keeps one logical screen. Authenticated WebSocket viewers that request ExtendedDesktopSize receive each shared screen’s bounds within the desktop. Client resize requests are declined |
 | Input | Standard keysyms, Unicode keysyms, mouse buttons, vertical and horizontal wheel, classic text clipboard |
 
 Maximum canvas size is 40 million pixels including gaps, with each dimension limited to 65,535 pixels. The server does not provide a proxy to other machines, other VeNCrypt subtypes, proprietary authentication, file transfer or vendor-specific extensions. Compatibility depends on what the viewer requires. See the [RFB protocol specification](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst) and [validation notes](testing.md).

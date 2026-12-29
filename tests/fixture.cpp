@@ -118,15 +118,26 @@ int main(int argc, char** argv) {
             create(131, 75);
         }
         if (cmd == "resize") create(90, 65);
-        if (cmd == "split") {
+        if (cmd == "split" || cmd == "monitors") {
             // Same outer bounds as the initial desktop. The middle monitor
             // and the space above the shorter right monitor are private.
             Layout layout = selectDisplays({{L"a", L"Left", L"1", {-50, 20, 50, 75}, true},
                                             {L"b", L"Middle", L"2", {0, 20, 31, 75}},
                                             {L"c", L"Right", L"3", {31, 35, 50, 60}}},
                                            {L"a", L"c"});
+            if (cmd == "monitors") {
+                // Larger than a phone viewport for actual-size and panning checks.
+                layout = selectDisplays({{L"a", L"Landscape", L"1", {-1280, 0, 1280, 720}, true},
+                                         {L"c", L"Portrait", L"3", {0, -180, 600, 900}}},
+                                        {L"a", L"c"});
+            }
             server().layout(layout, ++epoch);
             image = std::make_unique<Composer>(layout, epoch);
+            for (const auto& monitor : layout.displays) {
+                auto r = layout.local(monitor.bounds);
+                std::vector<Pixel> color(r.w * r.h, monitor.primary ? 0x4267ab : 0xb05038);
+                image->blit(r, color.data(), r.w * 4);
+            }
             server().publish(image->publish());
         }
         if (cmd == "handover") {

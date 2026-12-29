@@ -18,6 +18,9 @@
     <symbol id="eye" viewBox="0 0 24 24"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="hidden" viewBox="0 0 24 24"><path d="M3 3l18 18M6 6Q3 8 2 12q5 9 14 7m-6-14q7-2 12 7l-2 3M10 10a3 3 0 0 0 4 4"/></symbol>
     <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/></symbol>
+    <symbol id="displays" viewBox="0 0 24 24"><rect x="2" y="3" width="15" height="11" rx="2"/><path d="M20 8h1a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-1M7 14v4H4m13 1v3h-3"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
     <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
     <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></symbol>
     <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2c-2 1-2 1-2 2m0 3v.2"/></symbol>
@@ -119,6 +122,9 @@
       <div class="brand"><svg><use href="#logo"/></svg></div>
       <div class="summary"><strong id="remote"></strong><small><span id="size"></span> · <span id="timer"></span></small></div>
       <div class="spacer"></div>
+      <button id="displayPicker" hidden aria-haspopup="dialog" aria-controls="displayDialog">
+        <svg><use href="#displays"/></svg><span>All displays</span><svg class="chevron"><use href="#down"/></svg>
+      </button>
       <button id="control"><svg><use href="#eye"/></svg><span>View only</span></button>
       <span class="division"></span>
       <button id="keys" title="Send keys" aria-label="Send keys"><svg><use href="#keyboard"/></svg></button>
@@ -132,6 +138,17 @@
     <div id="screen"></div>
   </div>
 
+  <dialog id="displayDialog" aria-labelledby="displayHeading">
+    <div class="displayHeader">
+      <h2 id="displayHeading">Shared displays</h2>
+      <button data-close aria-label="Close"><svg><use href="#close"/></svg></button>
+    </div>
+    <div id="map"><div id="arrangement"></div></div>
+    <div id="displayList"></div>
+    <template id="displayOption">
+      <button><svg><use href="#check"/></svg><span></span><small></small></button>
+    </template>
+  </dialog>
   <dialog id="helpDialog">
     <h2>Connection help</h2>
     <p>Use the eight-character VNC password set on the sharing PC. Ask the person sharing to check the browser link in Activity.</p>

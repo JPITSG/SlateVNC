@@ -124,7 +124,10 @@ nav { background: var(--panel); border-bottom: 1px solid var(--line); gap: 5px; 
 #screen { flex: 1; min-height: 0; overflow: hidden; background: #0c0d12 }
 .summary { margin-left: 9px; display: grid; min-width: 0 }
 .summary strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px }
-.summary small { font-variant-numeric: tabular-nums }
+.summary small { font-variant-numeric: tabular-nums; white-space: nowrap }
+#displayPicker { gap: 7px; border: 1px solid var(--line); position: relative; white-space: nowrap }
+#displayPicker .chevron { width: 14px; height: 14px }
+#displayPicker:not([data-number=""]) { color: var(--accent); background: #ff995b16; border-color: #ff995b55 }
 #control[aria-pressed=true], #resize[aria-pressed=true] { color: var(--accent); background: #ff995b16 }
 #disconnect { color: var(--red); background: #ff888812 }
 #disconnect:hover { color: var(--red); background: #ff888821 }
@@ -133,20 +136,60 @@ dialog::backdrop { background: #08091399; backdrop-filter: blur(5px) }
 dialog p { color: var(--subtle) }
 dialog .primary, dialog label { margin-top: 20px }
 dialog button:not(.primary) { border: 1px solid var(--border) }
+#displayDialog {
+    --width: min(312px, 100vw - 24px);
+    width: var(--width); padding: 10px; border-radius: 16px;
+    margin: 0; top: 66px; left: clamp(12px, var(--anchor) - var(--width) / 2, 100vw - var(--width) - 12px);
+    max-height: calc(100dvh - 78px);
+}
+#displayDialog::backdrop { background: #08091352; backdrop-filter: none }
+.displayHeader { display: flex; align-items: center; justify-content: space-between; padding-left: 9px }
+.displayHeader h2 { font-size: 16px; letter-spacing: -.3px }
+#displayDialog button { border: none }
+.displayHeader svg { width: 16px; height: 16px }
+#map {
+    display: grid; place-items: center; height: 122px; margin: 6px 0 10px;
+    border: 1px solid var(--line); border-radius: 10px;
+    background: radial-gradient(var(--grid) 1px, transparent 1px) center / 8px 8px, var(--input);
+}
+#arrangement { position: relative }
+#arrangement button {
+    position: absolute; padding: 0; min-height: 0; min-width: 0; overflow: hidden;
+    background: var(--panel); box-shadow: inset 0 0 0 2px var(--input), inset 0 0 0 3px var(--border);
+    font-size: 16px; font-weight: 650;
+}
+#arrangement button[aria-pressed=true], #arrangement button:hover {
+    color: var(--accent); background: #ff995b24;
+    box-shadow: inset 0 0 0 2px var(--input), inset 0 0 0 3.5px var(--accent);
+}
+#arrangement button:hover { background: #ff995b45 }
+#displayList { display: grid; gap: 3px }
+#displayList button { width: 100%; justify-content: start; min-height: 43px }
+#displayList button[aria-pressed=true] { color: var(--accent); background: #ff995b16 }
+#displayList button[aria-pressed=false] svg { visibility: hidden }
+#displayList small { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums }
+#displayList button:focus-visible { outline-offset: -2px }
 .keypad { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; margin-top: 20px }
 textarea, #typing { margin: 6px 0 10px; resize: vertical }
 .row { margin-top: 18px; justify-content: flex-end }
 .row button { margin: 0; width: auto; height: 40px; padding: 0 18px }
 @media (max-width: 840px) {
-    nav button span, nav .division { display: none }
+    nav button span, nav .division, #displayPicker .chevron { display: none }
     nav { padding: 7px; gap: 2px }
+    #displayDialog { top: 58px; max-height: calc(100dvh - 70px) }
+    #displayPicker:not([data-number=""])::after {
+        content: attr(data-number); position: absolute; right: 2px; bottom: 1px;
+        color: var(--panel); background: var(--accent); min-width: 13px;
+        border-radius: 5px; font: bold 10px/13px Arial, sans-serif;
+    }
 }
 @media (max-width: 590px) {
     header { height: 62px }
     form, dialog { padding: 24px }
     nav .summary, nav .brand, nav .spacer { display: none }
     nav { justify-content: space-evenly }
-    nav button { padding: 0; min-width: 36px }
+    nav button { padding: 0; min-width: min(36px, 11vw) }
+    #displayDialog { left: calc((100vw - var(--width)) / 2) }
     h1 { font-size: 24px }
 }
 @media (max-width: 405px) {

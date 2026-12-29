@@ -38,6 +38,8 @@ Click the eye in **Password · saved** to check your password. Click it again to
 
 The viewer loads directly from the executable. It needs no separate server, browser extension or internet connection. Use the toolbar to switch between fit and actual size, enter full screen, save a PNG, send special keys, exchange text or disconnect. On touchscreens, drag to pan at actual size. Text transfer requires **Text clipboard** and remote control. The password stays out of the link. Reconnecting requires entering it again.
 
+**Focus on one monitor.** Each connection opens on the full shared desktop. When the PC shares multiple monitors, choose **All displays** in the top toolbar (the overlapping screens icon on phones). Click a numbered screen on the map or pick one by resolution. Use the same button to switch directly to another monitor or return to **All displays**. Screenshots follow your selection. This changes only your tab, and the full share continues to stream.
+
 <details>
 <summary>Preview the browser viewer</summary>
 
