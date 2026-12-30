@@ -1451,7 +1451,7 @@ struct App final : Events, update::Host {
         const int shown = std::clamp(area - fixed - 32, 0, full);
         g.box({(width - area) / 2, 8, area, 28}, 14, t.panel, t.line);
         int x = (width - fixed - shown) / 2;
-        g.dot(x + 3, 22,
+        g.dot(x, 8, 28, Medium,
               stats.webViewers && stats.webViewers == stats.viewers ? RGB(244, 125, 25)
               : stats.viewers                                       ? t.red
               : !running()                                          ? t.muted
@@ -1589,7 +1589,7 @@ struct App final : Events, update::Host {
             g.label({col2, y, col3 - col2 - 8, 68}, dimensions(d.bounds), Heading, t.text);
             g.label({col3, y, col4 - col3 - 8, 68}, num(d.bounds.x) + L", " + num(d.bounds.y), Mono,
                     t.subtle);
-            g.dot(col4 + 3, y + 34, shared ? t.green : t.muted);
+            g.dot(col4, y, 68, Medium, shared ? t.green : t.muted);
             g.label({col4 + 15, y, 100, 68},
                     d.id.empty() ? L"No ID"
                     : shared     ? L"Included"
@@ -1621,7 +1621,7 @@ struct App final : Events, update::Host {
                 text += L" " + status;
                 int size = g.width(text, Small) + 2;
                 right -= size + 15;
-                g.dot(right + 3, bottom + 23, color);
+                g.dot(right, bottom, 46, Small, color);
                 g.label({right + 15, bottom, size, 46}, text, Small, t.subtle);
                 right -= 18;
             };

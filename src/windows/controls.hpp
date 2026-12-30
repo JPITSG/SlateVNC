@@ -76,7 +76,8 @@ struct Draw {
     void box(Rect r, int radius, Color fill, Color edge = CLR_INVALID);
     void line(int x, int y, int w, Color);
     void rule(int x, int y, int h, Color);
-    void dot(int x, int y, Color);
+    // Belongs to a label in the same row. The dot is centered on its capitals.
+    void dot(int x, int y, int h, Font, Color);
     void icon(Icon i, int x, int y, int size, Color);
     void monitor(Rect, int number, bool included);
     void label(Rect r, const Text&, Font, Color, UINT align = DT_LEFT);

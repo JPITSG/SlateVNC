@@ -139,11 +139,24 @@ void Draw::rule(int x, int y, int h, Color c) {
     SetDCBrushColor(dc, c);
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
-void Draw::dot(int x, int y, Color c) {
+void Draw::dot(int x, int y, int h, Font f, Color c) {
+    const int top = px(y), height = px(y + h) - top;
+    float middle = float(top) + float(height) / 2;
+    SelectObject(dc, fonts.font[f]);
+    TEXTMETRICW text{};
+    GLYPHMETRICS capital{};
+    const MAT2 upright{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    if (GetTextMetricsW(dc, &text) &&
+        GetGlyphOutlineW(dc, L'H', GGO_METRICS, &capital, 0, nullptr, &upright) != GDI_ERROR) {
+        const int baseline = top + (height - text.tmHeight) / 2 + text.tmAscent;
+        middle = float(baseline - capital.gmptGlyphOrigin.y) + float(capital.gmBlackBoxY) / 2;
+    }
+    const float size = float(px(7));
     G::Graphics g(dc);
     g.SetSmoothingMode(G::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
     G::SolidBrush b(ink(c));
-    g.FillEllipse(&b, px(x - 3), px(y - 3), px(7), px(7));
+    g.FillEllipse(&b, float(px(x)), middle - size / 2, size, size);
 }
 void Draw::label(Rect r, const Text& value, Font f, Color c, UINT align) {
     RECT rect{px(r.x), px(r.y), px(r.right()), px(r.bottom())};
