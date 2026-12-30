@@ -30,9 +30,9 @@ Click the eye in **Password · saved** to check your password. Click it again to
 
 ## Connect from a browser
 
-1. Stop the server, check **Browser** in **Connection**, and choose a separate port. The default is `5800`. Browser access is off until you enable it.
+1. Choose a separate port beside **Browser** in **Connection** and check the box. The default port is `5800`. Browser access is off until you enable it.
 2. Check **Encryption** for HTTPS. With encryption off the viewer uses plain HTTP, which leaves the page and session open to interception or changes. Use HTTP only for local testing or through a trusted tunnel.
-3. Click **Start server**, then **Copy link**. Open the link in a current desktop or mobile browser. For example, on the same PC use `https://127.0.0.1:5800/` with encryption on. For another device, bind to the PC’s VPN address first. When listening on all interfaces the link uses loopback, so replace the address with the PC’s reachable address.
+3. Click **Start server** if it is not running, then **Copy link**. Open the link in a current desktop or mobile browser. For example, on the same PC use `https://127.0.0.1:5800/` with encryption on. For another device, bind to the PC’s VPN address first. When listening on all interfaces the link uses loopback, so replace the address with the PC’s reachable address.
 4. For HTTPS, the browser will warn about a self-signed certificate. Compare its SHA-256 fingerprint with **Certificate SHA-256** in **Activity** on the sharing PC. Continue only if they match. If your browser blocks self-signed certificates, use a client that can verify the key.
 5. Type the same eight-character VNC password and press **Enter** or select **Connect**. The password field takes focus when the page opens if the browser allows it. **View only** in the browser can restrict this tab further. The host always decides whether control is allowed.
 
@@ -54,8 +54,9 @@ The viewer loads directly from the executable. It needs no separate server, brow
 | Change the shared area | Click **Share** or **Hide** while connected. Gaps between shared monitors appear black. Remote pointer input is limited to shared screens. Some viewers need to reconnect after a resize. |
 | Check connections | Look at the viewer count and **Activity** log. The tray icon flashes **red** for VNC and **orange** for HTTP or HTTPS. It alternates red and orange when both are connected. Opening the login page alone does not count. |
 | Disconnect viewers | Click **Disconnect all** to leave the server listening, or **Stop server** to stop accepting connections. |
+| Change settings | While no viewer is connected, checkboxes and the frame rate limit take effect at once. For the address, ports and password, press **Enter** or click **Apply**. The server keeps running. If someone is connected, disconnect them first. |
 | Run in the background | Click **X** or press **Esc** to minimize to the system tray. Viewers stay connected. Click the tray icon to reopen the window, or right-click it and choose **Exit** to quit. |
-| Adjust performance | Stop the server to change **GPU capture** or the frame rate limit. Start with the default 60 fps and use full-color Tight in the viewer. Enable CopyRect if the viewer offers it. |
+| Adjust performance | Try **GPU capture** and the frame rate limit in **Session**. Start with the default 60 fps and use full-color Tight in the viewer. Enable CopyRect if the viewer offers it. |
 
 <details>
 <summary>See an active encrypted, view-only session</summary>
@@ -68,7 +69,7 @@ This screenshot shows a browser connected over HTTPS on loopback to the release 
 
 ## Encrypted connections
 
-Tick **Encryption** in the **Connection** panel to protect the screen, input, clipboard, and sign-in with TLS. Stop the server first if it is running. Slate VNC saves the choice as soon as you make it and keeps it across restarts. It is off by default.
+Tick **Encryption** in the **Connection** panel to protect the screen, input, clipboard, and sign-in with TLS. If viewers are connected, disconnect them first. Slate VNC saves the choice as soon as you make it and keeps it across restarts. It is off by default.
 
 While encryption is on, every viewer must use it. A native VNC viewer needs to support VeNCrypt with X.509 certificates and VNC passwords (**X509Vnc**) and let you accept a self-signed certificate. [TigerVNC Viewer](https://tigervnc.org/) works. Native clients without this support cannot connect until you turn encryption off, and **Activity** shows when one tries.
 

@@ -45,14 +45,20 @@ struct Network final : Events {
         control.send(m);
     }
     void serve(const Preferences& p) {
-        try {
-            link.server.start(p.settings);
-        } catch (const std::exception& e) {
+        auto refuse = [&](bool again, const std::string& reason) {
             Message m(FromNetwork::Refused);
-            m.u8(dynamic_cast<const BindError*>(&e) != nullptr); // Worth another attempt later.
-            put(m, e.what());
+            m.u8(again); // Worth another attempt later.
+            put(m, reason);
+            m.u8(link.server.running()); // Still with the settings it had.
             control.send(m);
-            return;
+        };
+        try {
+            if (!link.server.running())
+                link.server.start(p.settings);
+            else if (!link.server.change(p.settings))
+                return refuse(false, viewersRemain);
+        } catch (const std::exception& e) {
+            return refuse(dynamic_cast<const BindError*>(&e) != nullptr, e.what());
         }
         control.send(Message(FromNetwork::Listening));
         watcher = std::jthread(

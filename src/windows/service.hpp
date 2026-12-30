@@ -44,9 +44,11 @@ struct State {
     Phase phase{};
     Stats stats;
     View view;
-    std::string problem; // Why the server did not start.
+    std::string problem; // Why the server did not start or did not take new settings.
     bool operator==(const State&) const = default;
 };
+
+inline constexpr char viewersRemain[] = "Someone is connected. Disconnect viewers first.";
 
 template <typename Buffer> void wipe(Buffer& buffer) {
     SecureZeroMemory(buffer.data(), buffer.size() * sizeof(*buffer.data()));

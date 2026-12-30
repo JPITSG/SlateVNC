@@ -1,5 +1,6 @@
 #pragma once
 #include "server.hpp"
+#include <algorithm>
 #include <stdexcept>
 #include <string_view>
 
@@ -35,6 +36,12 @@ inline TrayColor trayColor(const Stats& stats, bool blink) {
     return stats.webViewers ? TrayColor::Orange : TrayColor::Red;
 }
 
+// Whether both serve viewers in the same way.
+inline bool sameListener(const Settings& a, const Settings& b) {
+    return a.address == b.address && a.port == b.port && a.webPort == b.webPort &&
+           a.password.value == b.password.value && a.viewOnly == b.viewOnly && a.clipboard == b.clipboard &&
+           a.encrypted == b.encrypted && a.identity.key == b.identity.key;
+}
 inline bool loopback(const Settings& s) {
     return s.address == "::1" || s.address.rfind("127.", 0) == 0;
 }
@@ -55,6 +62,15 @@ inline std::vector<std::wstring> announcement(const Settings& s) {
         const auto pin = keyPin(s.identity);
         lines.push_back(L"Encryption key pin-sha256  ·  " + std::wstring(pin.begin(), pin.end()));
     }
+    return lines;
+}
+// What the activity log says after a change while the server runs.
+inline std::vector<std::wstring> announcement(const Settings& before, const Settings& now) {
+    auto lines = announcement(now);
+    const auto known = announcement(before);
+    std::erase_if(lines, [&](auto& line) { return std::count(known.begin(), known.end(), line) != 0; });
+    if (before.webPort && !now.webPort) lines.push_back(L"Browser access is off");
+    if (before.password.value != now.password.value) lines.push_back(L"The VNC password has changed");
     return lines;
 }
 

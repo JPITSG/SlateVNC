@@ -117,11 +117,6 @@ bool administrator(HANDLE token) {
     return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
            CheckTokenMembership(token, sid, &member) && member;
 }
-bool sameListener(const Settings& a, const Settings& b) {
-    return a.address == b.address && a.port == b.port && a.webPort == b.webPort &&
-           a.password.value == b.password.value && a.viewOnly == b.viewOnly && a.clipboard == b.clipboard &&
-           a.encrypted == b.encrypted && a.identity.key == b.identity.key;
-}
 
 enum class Role { Network, Desktop, App };
 // Another process and the thread that reads what it sends.
@@ -172,8 +167,9 @@ class Supervisor {
 
     const Text owner = setup::owner();
     Preferences prefs;
-    bool known = false;          // Whether the settings are complete.
-    std::atomic<bool> settled{}; // Whether that is certain.
+    std::optional<Preferences> earlier; // Used until the running server has taken the new ones.
+    bool known = false;                 // Whether the settings are complete.
+    std::atomic<bool> settled{};        // Whether that is certain.
     bool listening = false, removing = false;
     bool manual = false; // Someone is waiting for the server to start.
     unsigned attempts = 0;
@@ -402,6 +398,7 @@ class Supervisor {
         attempts = 0;
         nextAttempt = {};
         stats = {};
+        earlier.reset();
     }
     // Copies a handle into another process and returns its value there.
     static std::uint64_t give(HANDLE handle, const Peer& peer, DWORD access = 0) {
@@ -594,12 +591,19 @@ class Supervisor {
             manual = false;
             attempts = 0;
             problem.clear();
-            for (auto& line : announcement(prefs.settings))
+            for (auto& line :
+                 earlier ? announcement(earlier->settings, prefs.settings) : announcement(prefs.settings))
                 log(line);
+            earlier.reset();
             break;
         case FromNetwork::Refused: {
             const bool again = m.flag();
-            refused(again, m.text());
+            const auto reason = m.text();
+            const bool running = m.flag();
+            if (earlier)
+                restore(running, reason);
+            else
+                refused(again, reason);
             break;
         }
         case FromNetwork::Stats:
@@ -634,6 +638,22 @@ class Supervisor {
         manual = prefs.serverEnabled = false;
         save(prefs);
         introduce(nullptr);
+    }
+    // The server could not take the new settings. Continue with the earlier ones.
+    void restore(bool running, const std::string& reason) {
+        prefs = std::move(*earlier);
+        if (!running) forgetListener(); // It lost its ports. Try to get them back.
+        earlier.reset();
+        manual = false;
+        store();
+        problem = reason + (running ? " Nothing has changed." : "");
+        log(widen(problem));
+        show();
+        introduce(nullptr);
+    }
+    bool store() {
+        encryption(prefs.settings.encrypted);
+        return save(prefs) && (prefs.settings.identity.key.empty() || save(prefs.settings.identity));
     }
     void fromDesktop(Peer& peer, Reader& m) {
         if (&peer != desktop) return;
@@ -712,26 +732,36 @@ class Supervisor {
         Preferences next;
         const bool someone = m.flag();
         if (!readPreferences(m, next)) return;
-        encryption(next.settings.encrypted);
         // Viewers remember the key, so it stays the same.
         if (!prefs.settings.identity.key.empty()) next.settings.identity = prefs.settings.identity;
         const bool same = known && sameListener(prefs.settings, next.settings);
         const bool starting = next.serverEnabled && !(same && wanted());
         const bool stopping = wanted() && !next.serverEnabled;
-        prefs = std::move(next);
+        if (starting && stats.viewers) {
+            // Whoever changed this did not know yet that someone has connected.
+            problem = viewersRemain;
+            return introduce(&peer);
+        }
+        // A running server takes new settings without a restart.
+        const bool changing = starting && listening && !earlier;
+        auto before = std::exchange(prefs, std::move(next));
         known = true;
         problem.clear();
-        if (!save(prefs) || (!prefs.settings.identity.key.empty() && !save(prefs.settings.identity)))
-            problem = "Windows could not save the settings";
+        if (!store()) problem = "Windows could not save the settings";
         if (starting) {
-            retire(network);
-            retire(desktop);
-            forgetListener();
-            networkRestart = {};
             manual = someone;
             if (!loopback(prefs.settings) && !setup::allowConnections(update::module()))
                 log(L"Windows Firewall did not accept a rule for Slate VNC. Viewers may be unable to "
                     L"connect");
+            if (changing) {
+                earlier = std::move(before);
+                serve();
+            } else {
+                retire(network);
+                retire(desktop);
+                forgetListener();
+                networkRestart = {};
+            }
         }
         if (stopping) log(L"Server stopped");
         show();

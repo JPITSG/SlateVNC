@@ -338,6 +338,7 @@ struct Server::Impl {
 #endif
     std::thread acceptor;
     std::atomic<bool> closing{true};
+    bool changing = false; // Admits no viewer until the new settings apply. Guarded by state.
     std::atomic<bool> awaitingLayout{};
     std::atomic<bool> awaitingSlot{};
     std::atomic<unsigned> viewers{};
@@ -441,7 +442,11 @@ struct Server::Impl {
     void configured() {
         if (awaitingLayout.exchange(false)) awaitingLayout.notify_one();
     }
-    void stop() {
+    static void release(Socket& socket) {
+        if (socket != invalid) closeSocket(std::exchange(socket, invalid));
+    }
+    // Ends every connection and thread. New connections can wait at listeners that stay open.
+    void halt(bool keepListeners) {
         {
             std::lock_guard lock(peersLock);
             closing = true;
@@ -454,17 +459,14 @@ struct Server::Impl {
 #ifdef _WIN32
             if (incoming[0]) WSASetEvent(incoming[0]);
 #elif defined(__linux__)
-            shutdown(listener, SHUT_RDWR);
+            // This ends the listener too. One that stays notices within 100 ms.
+            if (!keepListeners) shutdown(listener, SHUT_RDWR);
 #endif
             acceptor.join();
         }
-        if (listener != invalid) {
-            closeSocket(listener);
-            listener = invalid;
-        }
-        if (webListener != invalid) {
-            closeSocket(webListener);
-            webListener = invalid;
+        if (!keepListeners) {
+            release(listener);
+            release(webListener);
         }
         drop();
         for (auto& slot : slots) {
@@ -475,6 +477,9 @@ struct Server::Impl {
                 slot.writer.join();
             }
         }
+    }
+    void stop() {
+        halt(false);
 #ifdef _WIN32
         for (auto& event : incoming)
             if (event) WSACloseEvent(std::exchange(event, WSA_INVALID_EVENT));
@@ -482,10 +487,11 @@ struct Server::Impl {
         config = Settings{};
         secure.reset();
         std::lock_guard lock(state);
+        changing = false;
         frame.reset();
         clip.clear();
     }
-    void bindPort(Socket& target, const std::string& address, int port) {
+    static Socket bindPort(const std::string& address, int port, bool browser) {
         sockaddr_storage addr{};
         int family = address.find(':') == std::string::npos ? AF_INET : AF_INET6;
         addr.ss_family = static_cast<unsigned short>(family);
@@ -498,7 +504,7 @@ struct Server::Impl {
         if (inet_pton(family, address.c_str(),
                       family == AF_INET ? (void*)&v4.sin_addr : (void*)&v6.sin6_addr) != 1)
             throw std::runtime_error("Enter an IPv4 or IPv6 address");
-        target = socket(family, SOCK_STREAM, IPPROTO_TCP);
+        Socket target = socket(family, SOCK_STREAM, IPPROTO_TCP);
         if (target == invalid) throw std::runtime_error("Cannot create TCP listener");
 #ifdef _WIN32
         option(target, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
@@ -508,37 +514,124 @@ struct Server::Impl {
         if (family == AF_INET6) option(target, IPPROTO_IPV6, IPV6_V6ONLY, 1);
         if (bind(target, reinterpret_cast<sockaddr*>(&addr), family == AF_INET ? sizeof(v4) : sizeof(v6)) ||
             listen(target, 8) || !setNonBlocking(target)) {
-            if (target == webListener) throw BindError("Browser port unavailable. Check the port and retry.");
-            throw BindError("Address or port unavailable. Check your adapter or retry shortly.");
+            closeSocket(target);
+            throw BindError(browser ? "Browser port unavailable. Check the port and retry."
+                                    : "Address or port unavailable. Check your adapter or retry shortly.");
         }
+        return target;
     }
-    void start(const Settings& s, Start when) {
-        if (!closing) throw std::runtime_error("Server already running");
+    static void validate(const Settings& s) {
         if (!s.password.valid()) throw std::runtime_error("Set an eight-character VNC password");
         if (s.port < 1 || s.port > 65535) throw std::runtime_error("Port must be 1 to 65535");
         if (s.webPort < 0 || s.webPort > 65535 || s.webPort == s.port)
             throw std::runtime_error("Choose a separate browser port between 1 and 65535");
+    }
+    void start(const Settings& s, Start when) {
+        if (!closing) throw std::runtime_error("Server already running");
+        validate(s);
         if (s.encrypted) secure = std::make_unique<TlsServer>(s.identity);
         config = s;
         try {
-            bindPort(listener, s.address, s.port);
-            if (s.webPort) bindPort(webListener, s.address, s.webPort);
+            listener = bindPort(s.address, s.port, false);
+            if (s.webPort) webListener = bindPort(s.address, s.webPort, true);
         } catch (...) {
             stop();
             throw;
         }
-#ifdef _WIN32
-        auto watch = [](Socket socket, WSAEVENT& event) {
-            event = WSACreateEvent();
-            if (event && WSAEventSelect(socket, event, FD_ACCEPT))
-                WSACloseEvent(std::exchange(event, WSA_INVALID_EVENT));
-        };
-        watch(listener, incoming[0]);
-        if (s.webPort) watch(webListener, incoming[1]);
-#endif
         bytes = 0;
         updates = 0;
         awaitingLayout = when == Start::AfterLayout;
+        run();
+    }
+    // Replaces the listeners whose address or port differs. If that fails, the old ones serve on.
+    void rebind(const Settings& s) {
+        struct Port {
+            Socket& socket;
+            int before, after;
+            bool changes;
+            Socket fresh = invalid;
+        };
+        const bool moved = s.address != config.address;
+        Port ports[]{{listener, config.port, s.port, moved || config.port != s.port},
+                     {webListener, config.webPort, s.webPort, moved || config.webPort != s.webPort}};
+        auto open = [&] {
+            try {
+                for (auto& p : ports)
+                    if (p.changes && p.after) p.fresh = bindPort(s.address, p.after, &p != ports);
+            } catch (...) {
+                for (auto& p : ports)
+                    release(p.fresh);
+                throw;
+            }
+        };
+        try {
+            open();
+        } catch (const BindError&) {
+            // The old listeners can be what is in the way, for instance when
+            // the two ports trade places or one address includes the other.
+            if (std::none_of(std::begin(ports), std::end(ports), [&](auto& p) {
+                    return p.changes && p.before && (p.before == s.port || p.before == s.webPort);
+                }))
+                throw;
+            for (auto& p : ports)
+                if (p.changes) release(p.socket);
+            try {
+                open();
+            } catch (...) {
+                for (auto& p : ports)
+                    if (p.changes && p.before) p.socket = bindPort(config.address, p.before, &p != ports);
+                throw;
+            }
+        }
+        for (auto& p : ports) {
+            if (!p.changes) continue;
+            release(p.socket);
+            p.socket = p.fresh;
+        }
+    }
+    bool change(const Settings& s) {
+        if (closing) throw std::runtime_error("Server not running");
+        validate(s);
+        auto next = s.encrypted ? std::make_unique<TlsServer>(s.identity) : nullptr;
+        {
+            std::lock_guard lock(state);
+            if (viewers) return false;
+            changing = true;
+        }
+        halt(true); // Only connections without a password remain.
+        std::exception_ptr problem;
+        try {
+            rebind(s);
+            config = s;
+            secure = std::move(next);
+        } catch (...) {
+            problem = std::current_exception();
+        }
+        if (listener == invalid || (config.webPort && webListener == invalid))
+            stop();
+        else
+            run();
+        if (problem) std::rethrow_exception(problem);
+        return true;
+    }
+    // Admits viewers with the current settings and listeners.
+    void run() {
+#ifdef _WIN32
+        // Selecting again also reports a connection that arrived in the meantime.
+        auto watch = [](Socket socket, WSAEVENT& event) {
+            const auto before =
+                std::exchange(event, socket == invalid ? WSA_INVALID_EVENT : WSACreateEvent());
+            if (event && WSAEventSelect(socket, event, FD_ACCEPT))
+                WSACloseEvent(std::exchange(event, WSA_INVALID_EVENT));
+            if (before) WSACloseEvent(before);
+        };
+        watch(listener, incoming[0]);
+        watch(webListener, incoming[1]);
+#endif
+        {
+            std::lock_guard lock(state);
+            changing = false;
+        }
         closing = false;
         try {
             startSlot(slots.front());
@@ -869,13 +962,14 @@ struct Server::Impl {
             authenticate(peer, wire);
             // Overlap capture with ClientInit. Only a verified viewer is
             // counted, and the writer still waits for initialization.
-            authenticated = true;
             {
                 std::lock_guard guard(state);
+                if (changing) throw Closed{};
                 lastWaited = Clock::now();
                 ++viewers;
                 if (peer.browser) ++webViewers;
             }
+            authenticated = true;
             events.connected();
             events.log("Connected from " + peer.name +
                        (peer.browser ? (secure ? " via HTTPS" : " via HTTP") : "") +
@@ -1228,6 +1322,9 @@ Server::Server(Events& e, bool patient) : impl(std::make_unique<Impl>(e, patient
 Server::~Server() = default;
 void Server::start(const Settings& s, Start when) {
     impl->start(s, when);
+}
+bool Server::change(const Settings& s) {
+    return impl->change(s);
 }
 void Server::stop() {
     impl->stop();

@@ -280,7 +280,119 @@ def test_browser():
             counts(0, 0)
 
 
+def refuses(port):
+    try:
+        with wire.dial(port):
+            return False
+    except ConnectionError:
+        return True
+
+
+def test_settings():
+    """Changes the settings of a running server, which keeps its listeners where it can."""
+    with server() as (native, port, signal, events, counts), socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        taken = other.getsockname()[1]
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+
+        def change(settings):
+            signal("set " + settings, wait=False)
+            answer = events.readline().strip()
+            assert events.readline().strip() == "ok"
+            return answer
+
+        def serves(native, web):
+            with wire.connect(native) as vnc, Viewer(web) as viewer:
+                viewer.pixels()
+                vnc.sendall(wire.enc(0) + wire.request(0, 0, 0, 1, 1))
+                assert wire.header(vnc) == (0, 0, 1, 1, 0)
+                assert wire.read(vnc, 4) == wire.pixel(0, 0) + b"\0"
+            counts(0, 0)
+
+        # Nothing changes for a viewer, whichever way it is connected.
+        for connect, web in ((lambda: Viewer(port), 1), (lambda: wire.connect(native), 0)):
+            with connect() as viewer:
+                counts(1, web)
+                assert change(f"port={free} password=Changed1") == "busy"
+                if web:
+                    viewer.pixels()
+            counts(0, 0)
+        assert refuses(free)
+        serves(native, port)
+
+        # Someone who has not entered the password yet does not hold it up.
+        with wire.dial(native) as early:
+            assert wire.read(early, 12) == wire.VERSION
+            assert change("view=1") == "changed"
+            closed(early)
+        with Viewer(port, view_only=True):
+            counts(1, 1)
+        counts(0, 0)
+        # The browser port was in use a moment ago. It stays open, so it cannot be lost.
+        assert change("view=0 password=Changed1") == "changed"
+        with wire.connect(native, wrong=True):
+            pass
+        assert change("password=Test123!") == "changed"
+        serves(native, port)
+
+        # A port that something else uses leaves the server as it was.
+        for settings, message in ((f"port={taken}", "Address or port"), (f"web={taken}", "Browser port"),
+                                  (f"port={free} web={taken}", "Browser port"), ("address=203.0.113.1", "Address"),
+                                  (f"web={native}", "Choose a separate"), ("password=short\x01\x02\x03", "Set an")):
+            assert change(settings).startswith("kept " + message), settings
+            assert refuses(free)
+        serves(native, port)
+
+        # Move, trade places, use another loopback address and go back.
+        assert change(f"port={free}") == "changed"
+        assert refuses(native)
+        serves(free, port)
+        assert change(f"port={port} web={free}") == "changed"
+        serves(port, free)
+        assert change("address=127.0.0.2") == "changed"
+        assert refuses(port) and refuses(free)
+        with wire.dial(port, host="127.0.0.2") as vnc:
+            assert wire.read(vnc, 12) == wire.VERSION
+        assert change(f"address=127.0.0.1 web={native}") == "changed"
+        assert refuses(free)
+        serves(port, native)
+        # Losing one port of a trade brings both old ones back.
+        assert change(f"port={native} web={taken}").startswith("kept Browser port")
+        serves(port, native)
+        assert change("web=0") == "changed"
+        assert refuses(native)
+        with wire.connect(port):
+            counts(1, 0)
+        counts(0, 0)
+        assert change(f"web={native}") == "changed"
+        serves(port, native)
+
+        if wire.ENCRYPTED:
+            assert change("tls=0") == "changed"
+            with wire.dial(port) as vnc:
+                wire.greet(vnc)
+                assert wire.read(vnc, 2) == b"\x01\x02"
+            assert change("tls=1") == "changed"
+            serves(port, native)
+
+        # New connections during a change wait for it instead of failing.
+        for i in range(12):
+            signal(f"set view={i % 2}", wait=False)
+            with wire.dial(port) as vnc:
+                try:
+                    assert wire.read(vnc, 12) == wire.VERSION
+                except (AssertionError, ConnectionError):
+                    pass  # It came first, and had to make way.
+            assert [events.readline().strip() for _ in range(2)] == ["changed", "ok"]
+            wire.connect(port).close()  # This also clears the failed attempt.
+            counts(0, 0)
+
+
 if __name__ == "__main__":
     test_browser()
+    test_settings()
     test_monitors()
     print("Browser loopback checks passed")

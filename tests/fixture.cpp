@@ -117,6 +117,28 @@ int main(int argc, char** argv) {
             listener.start(s);
             create(131, 75);
         }
+        if (cmd.starts_with("set ")) {
+            // Changes the settings of the running server, for instance "set port=5901 tls=0".
+            Settings next = s;
+            std::istringstream list(cmd.substr(4));
+            for (std::string item; list >> item;) {
+                const auto split = item.find('=');
+                const auto name = item.substr(0, split), value = item.substr(split + 1);
+                if (name == "address") next.address = value;
+                if (name == "port") next.port = std::stoi(value);
+                if (name == "web") next.webPort = std::stoi(value);
+                if (name == "view") next.viewOnly = value == "1";
+                if (name == "tls") next.encrypted = value == "1";
+                if (name == "password") std::copy_n(value.begin(), 8, next.password.value.begin());
+            }
+            try {
+                const bool done = listener.change(next);
+                if (done) s = next;
+                events.print(done ? "changed" : "busy");
+            } catch (const std::exception& e) {
+                events.print(std::string(listener.running() ? "kept " : "stopped ") + e.what());
+            }
+        }
         if (cmd == "resize") create(90, 65);
         if (cmd == "split" || cmd == "monitors") {
             // Same outer bounds as the initial desktop. The middle monitor

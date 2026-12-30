@@ -67,6 +67,11 @@ class Server final : public Screen {
     // connections until layout() confirms the selection for this start.
     enum class Start { Immediate, AfterLayout };
     void start(const Settings&, Start = Start::Immediate);
+    // Replaces the settings of a running server. Returns false and changes
+    // nothing while a viewer is connected. Listeners stay open unless their
+    // address or port differs. After an exception the old settings still
+    // apply, or the server has stopped if it lost its own ports.
+    bool change(const Settings&);
     void stop();
     Stats stats() const;
     void copy(std::string latin1);

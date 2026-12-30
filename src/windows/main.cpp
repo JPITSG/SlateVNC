@@ -39,6 +39,7 @@ enum Action {
     Encryption,
     Browser,
     CopyUrl,
+    Apply,
     ViewOnly,
     Clipboard,
     GPU,
@@ -178,7 +179,7 @@ struct App final : Events, update::Host {
     std::mutex pendingLock;
     std::deque<UiEvent> pending;
     std::deque<std::pair<Text, Text>> history;
-    int hot{}, pressed{}, focus{}, firstRow{}, maxRows = 3, logOffset = 0, logRows = 1;
+    int hot{}, pressed{}, focus{}, blamed{}, firstRow{}, maxRows = 3, logOffset = 0, logRows = 1;
     int width = 1080, height = 724;
     bool night = false, startup = false, trayAdded = false, blink = false, locked = false, failed = false;
     bool changes = false, initialized = false, settingFields = false, hideWhenTrayReady = false;
@@ -211,7 +212,16 @@ struct App final : Events, update::Host {
     bool serverEnabled() const { return phase() != Phase::Stopped; }
     // Another account may have set up the service.
     bool mayChange() const { return !managed || (client.connected() && controller); }
-    bool editable() const { return mayChange() && !serverEnabled(); }
+    // Viewers rely on the settings, so these can only change while nobody is connected.
+    bool editable() const { return mayChange() && (!serverEnabled() || (running() && !stats.viewers)); }
+    // Whether the fields hold something that the running server does not use yet.
+    bool unapplied() const {
+        const auto& s = prefs.settings;
+        return running() &&
+               (field(edits[0]) != widen(s.address) || field(edits[1]) != std::to_wstring(s.port) ||
+                (s.webPort && field(edits[3]) != std::to_wstring(s.webPort)) ||
+                GetWindowTextLengthW(edits[2]));
+    }
     // Whether viewers can see the desktop at the moment.
     bool sharing() const { return managed ? remote.view.available : !locked && selected.valid(); }
     unsigned viewers() const override { return managed ? remote.stats.viewers : server.stats().viewers; }
@@ -277,6 +287,7 @@ struct App final : Events, update::Host {
     void message(const Text& text, bool error = false) {
         hint = text;
         failed = error;
+        blamed = hot;
         if (!text.empty()) record(text);
         redraw();
     }
@@ -358,7 +369,9 @@ struct App final : Events, update::Host {
         auto now = managed ? remote.stats : server.stats();
         if (now.viewers) maskPassword();
         if (stats.viewers != now.viewers || stats.webViewers != now.webViewers) {
+            const bool turn = !stats.viewers != !now.viewers;
             stats = now;
+            if (turn) editState();
             blink = stats.viewers != 0;
             notification();
             redraw();
@@ -572,7 +585,6 @@ struct App final : Events, update::Host {
         SetWindowTextW(edits[1], std::to_wstring(prefs.settings.port).c_str());
         SetWindowTextW(edits[3],
                        std::to_wstring(prefs.settings.webPort ? prefs.settings.webPort : 5800).c_str());
-        EnableWindow(edits[3], prefs.settings.webPort != 0);
         theme();
         activateLayout();
         record(L"Slate VNC " SLATE_VERSION L"  ·  " + std::to_wstring(active.size()) +
@@ -638,29 +650,19 @@ struct App final : Events, update::Host {
         if (fieldBrush) DeleteObject(fieldBrush);
     }
 
-    void start(bool resume = false) {
-        maskPassword();
-#ifdef SLATE_UI_TEST
-        (void)resume;
-        return;
-#else
-        if (running() || !mayChange()) return;
-        auto ip = field(edits[0]), port = field(edits[1]);
-        Preferences next = prefs;
-        auto& s = next.settings;
+    // Reads the fields. Says what is wrong if they are not complete.
+    bool read(Settings& s) {
+        auto refuse = [&](const wchar_t* reason) {
+            message(reason, true);
+            return false;
+        };
+        const auto ip = field(edits[0]), port = field(edits[1]);
         if (ip.empty() || ip.find_first_not_of(L"0123456789ABCDEFabcdef.:") != Text::npos)
-            return message(L"Choose an adapter or enter a numeric IPv4 or IPv6 address.", true);
+            return refuse(L"Choose an adapter or enter a numeric IPv4 or IPv6 address.");
         s.address.assign(ip.begin(), ip.end());
         s.port = _wtoi(port.c_str());
-        if (port.empty() || s.port < 1 || s.port > 65535)
-            return message(L"Enter a port between 1 and 65535.", true);
-        if (s.webPort) {
-            const auto browserPort = field(edits[3]);
-            s.webPort = _wtoi(browserPort.c_str());
-            if (browserPort.find_first_not_of(L"0123456789") != Text::npos || s.webPort < 1 ||
-                s.webPort > 65535 || s.webPort == s.port)
-                return message(L"Choose a separate browser port between 1 and 65535.", true);
-        }
+        if (port.empty() || s.port < 1 || s.port > 65535) return refuse(L"Enter a port between 1 and 65535.");
+        if (s.webPort && !readBrowserPort(s)) return false;
         if (GetWindowTextLengthW(edits[2])) {
             wchar_t value[65]{};
             bool ok = GetWindowTextW(edits[2], value, 65) == 8;
@@ -669,10 +671,123 @@ struct App final : Events, update::Host {
                 s.password.value[i] = Byte(value[i]);
             }
             SecureZeroMemory(value, sizeof(value));
-            if (!ok)
-                return message(L"Use exactly eight printable ASCII characters for the VNC password.", true);
+            if (!ok) return refuse(L"Use exactly eight printable ASCII characters for the VNC password.");
         }
-        if (!s.password.valid()) return message(L"Enter an eight-character VNC password.", true);
+        return s.password.valid() || refuse(L"Enter an eight-character VNC password.");
+    }
+    bool readBrowserPort(Settings& s) {
+        const auto port = field(edits[3]);
+        s.webPort = _wtoi(port.c_str());
+        const bool ok = port.find_first_not_of(L"0123456789") == Text::npos && s.webPort >= 1 &&
+                        s.webPort <= 65535 && s.webPort != s.port;
+        if (!ok) message(L"Choose a separate browser port between 1 and 65535.", true);
+        return ok;
+    }
+    // Asks before the network can reach the server in a new way.
+    bool confirmed(const Settings& s) {
+        if (loopback(s)) return true;
+        const Text warning =
+            s.encrypted ? L"Encryption protects the connection, but anyone who can reach the server can "
+                          L"still try to guess the eight-character VNC password."
+                        : L"Encryption is off. Others on the network could read screen, keyboard and "
+                          L"clipboard data or tamper with an HTTP viewer.";
+        return MessageBoxW(hwnd,
+                           (warning + L"\n\nUse a trusted private network or VPN. Never forward these ports "
+                                      L"to the internet.\n\nStart listening on the selected address?")
+                               .c_str(),
+                           L"Network access", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES;
+    }
+    void createKey(Settings& s) {
+        if (!s.encrypted || !s.identity.key.empty() || (managed && keyed) || load(s.identity)) return;
+        s.identity = createIdentity();
+        if (!save(s.identity))
+            throw std::runtime_error("Windows could not protect and save the encryption key");
+        record(L"Created an encryption key for this PC");
+    }
+    // Gives a running server new settings. It keeps the old ones if that fails.
+    bool apply(Preferences next) {
+#ifdef SLATE_UI_TEST
+        prefs = std::move(next);
+        return true;
+#else
+        const auto before = prefs.settings;
+        auto& s = next.settings;
+        const bool exposed = s.address != before.address || (before.encrypted && !s.encrypted) ||
+                             (s.webPort && !before.webPort);
+        if (exposed && !confirmed(s)) return false;
+        // Someone may have connected or stopped the server while the question was open.
+        updateStats();
+        if (!running() || !editable()) {
+            message(L"The settings have not changed. Try again.", true);
+            return false;
+        }
+        const bool switches = s.encrypted != before.encrypted;
+        try {
+            createKey(s);
+            if (switches && !encryption(s.encrypted))
+                throw std::runtime_error(
+                    "Windows could not save the encryption setting. It has not changed.");
+            if (managed) {
+                if (!store(next, true))
+                    throw std::runtime_error("The Slate VNC service did not answer. Try again.");
+                remote.problem.clear(); // The service reports if it cannot use them.
+            } else if (!sameListener(before, s) && !server.change(s))
+                throw std::runtime_error(service::viewersRemain);
+        } catch (const std::exception& e) {
+            if (switches) encryption(before.encrypted);
+            editState();
+            notification();
+            const bool port = dynamic_cast<const BindError*>(&e) != nullptr;
+            message(widen(e.what()) + (!port       ? L""
+                                       : running() ? L" Nothing has changed."
+                                                   : L" The server has stopped."),
+                    true);
+            return false;
+        }
+        const bool saved = managed || save(next);
+        prefs = std::move(next);
+        changes = !saved || unapplied();
+        quiet();
+        editState();
+        activateLayout();
+        if (!managed) // The service says so itself.
+            for (auto& line : announcement(before, prefs.settings))
+                record(line);
+        if (!saved) message(L"Changed for this session only. Windows could not save the settings.", true);
+        return true;
+#endif
+    }
+    // Uses what someone has typed while the server runs.
+    void applyFields() {
+        auto next = prefs;
+        if (!editable() || !unapplied() || !read(next.settings) || !apply(std::move(next))) return;
+        const bool saved = !changes;
+        showSettings();
+        changes = !saved;
+        if (focus == Apply) focus = 0;
+    }
+    // Stopped, the server uses a changed option when it starts.
+    template <typename Change> bool option(Change change) {
+        if (!editable()) return false;
+        if (serverEnabled()) {
+            auto next = prefs;
+            change(next);
+            return apply(std::move(next));
+        }
+        change(prefs);
+        changed();
+        return true;
+    }
+    void start(bool resume = false) {
+        maskPassword();
+#ifdef SLATE_UI_TEST
+        (void)resume;
+        return;
+#else
+        if (running() || !mayChange()) return;
+        Preferences next = prefs;
+        auto& s = next.settings;
+        if (!read(s)) return;
         if (!selected.valid() && (!resume || prefs.selected.empty())) {
             if (retries) {
                 cancelRetry();
@@ -682,29 +797,11 @@ struct App final : Events, update::Host {
             return message(L"Select at least one display and keep the shared view under 40 megapixels.",
                            true);
         }
-        if (!loopback(s) && !resume && (changes || !prefs.settings.password.valid())) {
-            const Text warning =
-                s.encrypted ? L"Encryption protects the connection, but anyone who can reach the server can "
-                              L"still try to guess the eight-character VNC password."
-                            : L"Encryption is off. Others on the network could read screen, keyboard and "
-                              L"clipboard data or tamper with an HTTP viewer.";
-            if (MessageBoxW(hwnd,
-                            (warning +
-                             L"\n\nUse a trusted private network or VPN. Never forward these ports to the "
-                             L"internet.\n\nStart listening on the selected address?")
-                                .c_str(),
-                            L"Network access", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
-                return;
-        }
+        if (!resume && (changes || !prefs.settings.password.valid()) && !confirmed(s)) return;
         try {
             // Check authentication before opening the listener.
             response(challenge(), s.password);
-            if (s.encrypted && s.identity.key.empty() && !(managed && keyed) && !load(s.identity)) {
-                s.identity = createIdentity();
-                if (!save(s.identity))
-                    throw std::runtime_error("Windows could not protect and save the encryption key");
-                record(L"Created an encryption key for this PC");
-            }
+            createKey(s);
             if (managed) {
                 next.serverEnabled = true;
                 if (!store(next, true))
@@ -860,8 +957,8 @@ struct App final : Events, update::Host {
         SetWindowTextW(edits[1], std::to_wstring(prefs.settings.port).c_str());
         SetWindowTextW(edits[3],
                        std::to_wstring(prefs.settings.webPort ? prefs.settings.webPort : 5800).c_str());
-        EnableWindow(edits[3], prefs.settings.webPort != 0);
         SetWindowTextW(edits[2], L"");
+        SendMessageW(edits[2], EM_EMPTYUNDOBUFFER, 0, 0);
         settingFields = false;
         changes = false;
         editState();
@@ -952,7 +1049,7 @@ struct App final : Events, update::Host {
         const bool visible = remote.phase != next.phase || remote.view != next.view,
                    news = !next.problem.empty() && remote.problem != next.problem,
                    counted = remote.stats != next.stats;
-        if (next.problem.empty() && !remote.problem.empty()) hint.clear();
+        if (next.problem.empty() && !remote.problem.empty()) quiet();
         remote = std::move(next);
         if (counted) sampled = GetTickCount64();
         if (switching == true) { // The log of the service is complete by now.
@@ -961,8 +1058,10 @@ struct App final : Events, update::Host {
         }
         if (news) {
             hint = widen(remote.problem);
-            failed = remote.phase == Phase::Stopped;
-            if (failed && starting) show();
+            blamed = hot;
+            const bool gone = remote.phase == Phase::Stopped;
+            failed = gone || remote.phase == Phase::Listening; // Otherwise it tries again.
+            if (gone && starting) show();
         }
         if (remote.phase == Phase::Stopped || remote.phase == Phase::Listening) starting = false;
         updateStats();
@@ -1056,11 +1155,10 @@ struct App final : Events, update::Host {
         int result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, pos.x, pos.y, 0, hwnd, nullptr);
         DestroyMenu(menu);
         if (result) {
-            if (action == Addresses)
+            if (action == Fps)
+                option([&](Preferences& p) { p.fps = limits[result - 1]; });
+            else if (editable()) // Changes the field, which counts as typing.
                 SetWindowTextW(edits[0], widen(ips[result - 1]).c_str());
-            else
-                prefs.fps = limits[result - 1];
-            changed();
         }
     }
 
@@ -1075,8 +1173,9 @@ struct App final : Events, update::Host {
             record(d.name + (prefs.selected.count(d.id) ? L" added to the shared view"
                                                         : L" removed from the shared view"));
             if (serverEnabled()) {
-                changes = !store(prefs);
-                if (changes)
+                const bool stored = store(prefs);
+                changes = !stored || unapplied();
+                if (!stored)
                     message(L"Selection changed for this session only. Windows could not save it.", true);
             }
             return;
@@ -1115,7 +1214,9 @@ struct App final : Events, update::Host {
             MessageBoxW(
                 hwnd,
                 L"Choose displays, then set an eight-character VNC password and start the server. "
-                L"Settings are saved when you start. Display changes apply immediately while running.\n\n"
+                L"Settings are saved when you start. While the server runs, display changes apply at once. "
+                L"Other settings can change while nobody is connected. After typing an address, port or "
+                L"password, press Enter or click Apply.\n\n"
                 L"Connect your viewer to the bind address and port. For all interfaces, use this PC’s "
                 L"network address. "
                 L"Use a VPN or SSH tunnel on untrusted networks.\n\n"
@@ -1151,8 +1252,9 @@ struct App final : Events, update::Host {
             });
             changed();
             if (serverEnabled()) {
-                changes = !store(prefs);
-                if (changes) message(L"Could not save the selection.", true);
+                const bool stored = store(prefs);
+                changes = !stored || unapplied();
+                if (!stored) message(L"Could not save the selection.", true);
             }
             break;
         case Addresses:
@@ -1160,12 +1262,16 @@ struct App final : Events, update::Host {
             if (editable()) popup(id);
             break;
         case Browser:
-            if (editable()) {
-                auto& port = prefs.settings.webPort;
-                port = port ? 0 : 5800;
-                EnableWindow(edits[3], port != 0);
-                changed();
-            }
+            // The field can be wrong while the server is stopped. Starting checks it.
+            if (auto s = prefs.settings; !s.webPort && editable() && serverEnabled() && !readBrowserPort(s))
+                break;
+            option([&](Preferences& p) {
+                p.settings.webPort = p.settings.webPort ? 0 : std::max(1, _wtoi(field(edits[3]).c_str()));
+            });
+            InvalidateRect(edits[3], nullptr, FALSE);
+            break;
+        case Apply:
+            applyFields();
             break;
         case CopyUrl:
             if (running() && prefs.settings.webPort) {
@@ -1175,9 +1281,11 @@ struct App final : Events, update::Host {
                     message(L"Could not copy the browser link.", true);
             }
             break;
-        case Encryption:
-            if (editable()) {
-                bool& on = prefs.settings.encrypted;
+        case Encryption: {
+            bool& on = prefs.settings.encrypted;
+            if (editable() && serverEnabled()) {
+                if (!option([](Preferences& p) { p.settings.encrypted = !p.settings.encrypted; })) break;
+            } else if (editable()) {
 #ifndef SLATE_UI_TEST
                 if (!encryption(!on)) {
                     message(L"Windows could not save the encryption setting. It has not changed.", true);
@@ -1187,27 +1295,20 @@ struct App final : Events, update::Host {
                 on = !on;
                 client.send(service::FromApp::Encrypt, on);
                 if (!on) changed(); // Ask again before an open connection reaches the network.
-                message(on ? L"Encryption is on. Only viewers that support TLS can connect."
-                           : L"Encryption is off. Viewers connect without protection.");
-            }
+            } else
+                break;
+            message(on ? L"Encryption is on. Only viewers that support TLS can connect."
+                       : L"Encryption is off. Viewers connect without protection.");
             break;
+        }
         case ViewOnly:
-            if (editable()) {
-                prefs.settings.viewOnly = !prefs.settings.viewOnly;
-                changed();
-            }
+            option([](Preferences& p) { p.settings.viewOnly = !p.settings.viewOnly; });
             break;
         case Clipboard:
-            if (editable()) {
-                prefs.settings.clipboard = !prefs.settings.clipboard;
-                changed();
-            }
+            option([](Preferences& p) { p.settings.clipboard = !p.settings.clipboard; });
             break;
         case GPU:
-            if (editable()) {
-                prefs.acceleration = !prefs.acceleration;
-                changed();
-            }
+            option([](Preferences& p) { p.acceleration = !p.acceleration; });
             break;
         case Startup:
 #ifndef SLATE_UI_TEST
@@ -1258,10 +1359,11 @@ struct App final : Events, update::Host {
 
     int displayRows() const { return std::min(maxRows, std::max(1, int(active.size()))); }
     Rect fieldArea(int index) const {
-        int mid = width * 54 / 100, port = mid - 275, y = 100 + 68 * displayRows() + 60 + 69;
+        // The browser port and Copy link continue the columns of the VNC port and the password.
+        int mid = width * 54 / 100, port = mid - 275, y = 100 + 68 * displayRows() + 60 + 62;
         return index == 0   ? Rect{37, y, port - 47, 33}
                : index == 1 ? Rect{port, y, 80, 33}
-               : index == 3 ? Rect{mid - 203, y + 46, 70, 31}
+               : index == 3 ? Rect{port, y + 46, 80, 33}
                             : Rect{mid - 185, y, 161, 33};
     }
     // Follow the window size and the number of displays. The caller repaints.
@@ -1381,6 +1483,8 @@ struct App final : Events, update::Host {
             return L"Copy the activity log";
         case ClearLog:
             return L"Clear the activity log";
+        case Apply:
+            return L"Use the new settings now. The server keeps running.";
         default:
             return {};
         }
@@ -1531,20 +1635,22 @@ struct App final : Events, update::Host {
         g.box({mid + 7, y, w - mid - 27, 154}, 10, t.base, t.line);
         g.label({37, y + 9, 159, 28}, L"Connection", Strong, t.text);
         bool onEye = hot == RevealPassword || (focus == RevealPassword && GetFocus() == hwnd);
-        g.label({mid - 238, y + 9, 214, 28},
+        const bool typed = unapplied(), applies = typed && editable();
+        g.label({mid - 238, y + 9, applies ? 132 : 214, 28},
                 passwordVisible          ? L"Password hides after 10 seconds"
                 : onEye && stats.viewers ? L"Disconnect viewers to reveal"
                 : onEye                  ? L"Show password"
                 : !mayChange()           ? L"Read only"
-                : serverEnabled()        ? L"Stop the server to edit"
-                                         : L"VNC authentication",
+                : editable()             ? L""
+                : running()              ? L"Disconnect viewers to edit"
+                                         : L"Stop the server to edit",
                 Small, t.muted, DT_RIGHT);
         auto edit = [&](int index, const Text& title) {
             HWND e = edits[index];
             Rect r = fieldArea(index);
-            if (index != 3) g.label({r.x, y + 44, r.w, 20}, title, Small, t.subtle);
+            if (index != 3) g.label({r.x, y + 39, r.w, 20}, title, Small, t.subtle);
             g.box(r, 7, t.base, GetFocus() == e ? t.focus : t.edge);
-            if (editable() && IsWindowEnabled(e)) hit(r, Address + index);
+            if (editable()) hit(r, Address + index);
             if (index == 0)
                 button(Addresses, {r.right() - 32, r.y + 2, 29, 29}, Chevron, L"", false, false, editable());
             if (index == 2) {
@@ -1561,29 +1667,32 @@ struct App final : Events, update::Host {
                 : GetWindowTextLengthW(edits[2]) ? L"Password  ·  new"
                                                  : L"Password  ·  saved");
         const bool encrypted = prefs.settings.encrypted;
-        int lock = 37 + 24 + g.width(L"Encryption", Small) + 20;
-        check(Encryption, 37, y + 120, lock - 37 - 10, L"Encryption", encrypted, editable());
-        g.icon(Lock, lock, y + 124, 15, encrypted ? t.green : t.muted);
+        const int encryptionWidth = 24 + g.width(L"Encryption", Small) + 8;
+        check(Encryption, 37, y + 113, encryptionWidth, L"Encryption", encrypted, editable());
         const bool web = prefs.settings.webPort != 0;
-        int webX = std::max(lock + 26, mid - 350);
-        check(Browser, webX, y + 120, mid - 207 - webX, encrypted ? L"Browser · HTTPS" : L"Browser · HTTP",
-              web, editable());
+        // The check box belongs to the port beside it. A small window has no room for the scheme.
+        const int room = fieldArea(3).x - 8 - (37 + encryptionWidth + 6);
+        Text browser = encrypted ? L"Browser · HTTPS" : L"Browser · HTTP";
+        if (24 + g.width(browser, Small) + 4 > room) browser = L"Browser";
+        const int browserWidth = 24 + g.width(browser, Small) + 4;
+        check(Browser, fieldArea(3).x - 8 - browserWidth, y + 113, browserWidth, browser, web, editable());
         edit(3, L"");
-        button(CopyUrl, {mid - 125, y + 115, 101, 31}, Copy, L"Copy link", false, false, web && running());
+        button(CopyUrl, {mid - 185, y + 108, 161, 33}, Copy, L"Copy link", true, false, web && running());
+        if (applies) button(Apply, {mid - 100, y + 9, 76, 28}, Check, L"Apply", true, true);
         int rx = mid + 24, dx = rx + (w - mid - 54) / 2;
         g.label({rx, y + 9, 70, 28}, L"Session", Strong, t.text);
         g.label({rx + 70, y + 9, w - 161 - rx - 70, 28},
                 prefs.settings.viewOnly ? L"Viewers can only watch" : L"Viewers can control this PC", Small,
                 prefs.settings.viewOnly ? t.muted : t.amber, DT_RIGHT);
         button(Fps, {w - 149, y + 9, 112, 28}, Speed, num(prefs.fps) + L" fps", true, false, editable());
-        check(ViewOnly, rx, y + 50, dx - rx - 4, L"View only", prefs.settings.viewOnly, editable());
-        check(Clipboard, dx, y + 50, w - dx - 29, L"Text clipboard", prefs.settings.clipboard, editable());
-        check(GPU, rx, y + 85, dx - rx - 4, L"GPU capture", prefs.acceleration, editable());
-        check(Startup, dx, y + 85, w - dx - 29, L"Start at sign-in", startup || managed, !managed);
+        check(ViewOnly, rx, y + 45, dx - rx - 4, L"View only", prefs.settings.viewOnly, editable());
+        check(Clipboard, dx, y + 45, w - dx - 29, L"Text clipboard", prefs.settings.clipboard, editable());
+        check(GPU, rx, y + 79, dx - rx - 4, L"GPU capture", prefs.acceleration, editable());
+        check(Startup, dx, y + 79, w - dx - 29, L"Start at sign-in", startup || managed, !managed);
         const Text signIn = L"Allow access at the sign-in screen";
         const int signInWidth = 24 + g.width(signIn, Small) + 8;
-        check(SignIn, rx, y + 120, signInWidth, signIn, managed, !approval.valid());
-        g.label({rx + signInWidth, y + 120, w - 37 - rx - signInWidth, 24},
+        check(SignIn, rx, y + 113, signInWidth, signIn, managed, !approval.valid());
+        g.label({rx + signInWidth, y + 113, w - 37 - rx - signInWidth, 24},
                 approval.valid() ? L"Waiting for approval"
                 : managed        ? L"Windows service"
                                  : L"",
@@ -1624,14 +1733,19 @@ struct App final : Events, update::Host {
             g.label({logText, line.y, w - 37 - logText, rowHeight}, row.second, Mono, t.subtle);
         }
         g.line(0, h - 62, w, t.line);
-        Text note = explanation(hot ? hot : GetFocus() == hwnd && hint.empty() ? focus : 0);
+        Text note;
+        // An error stays until the pointer moves to another control with a hint.
+        if (!failed || (hot && hot != blamed)) {
+            const HWND field = GetFocus();
+            note = explanation(hot ? hot : field == hwnd && hint.empty() ? focus : 0);
+            if (web && running() && (hot == CopyUrl || (!failed && focus == CopyUrl)))
+                note = browserUrl(prefs.settings);
+            else if (editable() && (hot == Browser || (!failed && (focus == Browser || field == edits[3]))))
+                note = encrypted ? L"HTTPS uses its own port and the same VNC password."
+                                 : L"HTTP is unencrypted. Turn on Encryption to use HTTPS.";
+        }
         const bool error = failed && note.empty();
         if (note.empty()) note = hint;
-        if (web && running() && (hot == CopyUrl || focus == CopyUrl))
-            note = browserUrl(prefs.settings);
-        else if (editable() && (hot == Browser || focus == Browser || GetFocus() == edits[3]))
-            note = encrypted ? L"HTTPS uses its own port and the same VNC password."
-                             : L"HTTP is unencrypted. Turn on Encryption to use HTTPS.";
         if (note.empty()) {
             if (managed && !client.connected())
                 note = stopped ? L"The Slate VNC service is not running. Click Start server to repair it."
@@ -1640,6 +1754,9 @@ struct App final : Events, update::Host {
                 note = L"Starting the server";
             else if (phase() == Phase::Waiting)
                 note = L"Waiting for the address and ports.";
+            else if (typed)
+                note = applies ? L"Press Enter or click Apply to use the new settings."
+                               : L"Disconnect viewers to apply the new settings.";
             else if (running())
                 note = locked && !managed ? L"Session locked"
                        : !sharing()
@@ -1800,7 +1917,8 @@ struct App final : Events, update::Host {
             return 1;
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC:
-            SetTextColor((HDC)wp, palette().text);
+            SetTextColor((HDC)wp,
+                         (HWND)lp == edits[3] && !prefs.settings.webPort ? palette().muted : palette().text);
             SetBkColor((HDC)wp, palette().base);
             return (LRESULT)fieldBrush;
         case WM_COMMAND:
@@ -1988,7 +2106,9 @@ struct App final : Events, update::Host {
                     if (!(msg.lParam & (1L << 30))) {
                         if (GetFocus() == hwnd && focus)
                             action(focus);
-                        else if (editable() && msg.wParam == VK_RETURN)
+                        else if (msg.wParam == VK_RETURN && serverEnabled())
+                            applyFields();
+                        else if (msg.wParam == VK_RETURN && editable())
                             start();
                     }
                     continue;

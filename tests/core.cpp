@@ -498,6 +498,27 @@ int main() {
         CHECK(!parseProfile(L"2\n::1\n5910\n90\n0112\na\nTest123!", empty));
         CHECK(!parseProfile(L"2\n::1\n5910\n90\n0111\na\nshort", empty));
         CHECK(!empty.serverEnabled && !empty.settings.password.valid());
+        // The activity log names only what a change affects, never the password.
+        using Lines = std::vector<std::wstring>;
+        const Settings before = p.settings;
+        auto now = before;
+        CHECK(sameListener(before, now) && announcement(before, now).empty());
+        now.webPort = 5801;
+        CHECK(!sameListener(before, now));
+        CHECK(announcement(before, now) == Lines{L"Browser  ·  http://[::1]:5801/"});
+        now.webPort = 0;
+        CHECK(!sameListener(before, now));
+        CHECK(announcement(before, now) == Lines{L"Browser access is off"});
+        now = before;
+        now.password.value[0] = 'C';
+        CHECK(!sameListener(before, now));
+        CHECK(announcement(before, now) == Lines{L"The VNC password has changed"});
+        now = before;
+        now.viewOnly = !now.viewOnly;
+        CHECK(!sameListener(before, now) && announcement(before, now).size() == 1);
+        now = before;
+        now.identity = createIdentity();
+        CHECK(!sameListener(before, now));
     }
     {
         auto unusable = [](const Identity& identity) {

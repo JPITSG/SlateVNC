@@ -375,6 +375,42 @@ def main():
         viewer = view()
         viewer.update()
 
+    def watch(host="127.0.0.1"):
+        """Connects a viewer and waits until the service has counted it."""
+        viewer = view(host)
+        client.phase(LISTENING, "viewers=1")
+        viewer.update()
+        return viewer
+
+    def dismiss(viewer):
+        viewer.close()
+        client.phase(LISTENING, "viewers=0")
+
+    with step("Change while listening"):
+        # Viewers keep what they connected to. Without any, the same processes
+        # take the new settings, or keep the earlier ones if they cannot.
+        client.phase(LISTENING, "viewers=1")
+        before, other = roles(), free_port()
+        client.ask(f"configure 127.0.0.1 {other} Test123! sc", "configured")
+        client.expect("state .* problem=Someone is connected")
+        viewer.update()
+        dismiss(viewer)
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            client.ask(f"configure 127.0.0.1 {taken.getsockname()[1]} Test123! sc", "configured")
+            client.expect("state .* problem=Address or port unavailable.* Nothing has changed")
+            dismiss(watch())
+        former, port = port, other
+        client.ask(f"configure 127.0.0.1 {port} Test123! sc", "configured")
+        client.expect(f"log Listening on 127.0.0.1:{port} ")
+        viewer = watch()
+        assert roles() == before
+        port = former
+        assert not attempt()
+        port = other
+        dismiss(viewer)
+
     if not EMULATED:
         with step("Lose the service"):
             kill(service, "--service")
@@ -390,13 +426,12 @@ def main():
                 client.phase(STOPPED)
                 configure("sc", host=host)
                 client.phase(LISTENING, ".* available=1")
-            view(host).update()
+            dismiss(watch(host))
             assert firewall_rules() == 1
 
     with step("View only"):
-        configure("sv")
-        client.phase(STARTING)
-        client.phase(LISTENING, ".* available=1")
+        configure("sv", restart=False)
+        client.expect(f"log Listening on 127.0.0.1:{port} .* View only")
         viewer = view()
         viewer.update()
         if seated:
@@ -408,7 +443,7 @@ def main():
     with step("Without a selected display"):
         # Nothing is shared unless someone selects it. Viewers wait a while,
         # because some displays disappear from Windows while they sleep.
-        configure("svo")
+        configure("svo", restart=False)
         client.phase(LISTENING, ".* available=0")
         viewer = Viewer(port, start=False)
         assert viewer.waits(10)

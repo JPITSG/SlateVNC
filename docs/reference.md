@@ -14,9 +14,17 @@
 - **Text clipboard** is off by default. It shares new local text with viewers, and accepts incoming text when remote control is allowed. Classic CutText uses Latin-1. Unsupported outgoing characters become question marks. Messages are limited to 1 MiB.
 - In your account, the server disconnects viewers on session lock or loss of the interactive desktop. It cannot operate at the sign-in screen or through a secure UAC prompt, and Windows may block input to elevated processes under [User Interface Privilege Isolation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput). [Access at the sign-in screen](#access-at-the-sign-in-screen) lifts these limits.
 
+## Changing settings
+
+- You can change the settings in **Connection** and **Session** while the server is stopped, or while it is listening and no viewer is connected. A connected viewer locks them until it leaves. Someone who has not finished signing in does not count. Those connections are closed when a change takes effect.
+- While listening, a checkbox or a new frame rate limit takes effect and is saved at once. A typed or selected address, port or password waits until you press **Enter** or click **Apply**. A browser port typed while **Browser** is off is used when you check the box. While stopped, all of them except **Encryption** are saved by **Start server**.
+- The server keeps running and a port that stays the same is never closed, so nobody else can take it. If a new address or port is not available, the server keeps listening with the earlier settings and tells you.
+- As on a start, Slate VNC asks first when a change makes the server reachable from the network in a new way. These are a new address other than loopback, **Browser** turned on and **Encryption** turned off.
+- **Activity** records a new address, port, password, encryption or access mode, without showing the password.
+
 ## Tray and storage
 
-Use the eye inside **Password · saved** to preview the saved password without changing it. The preview works while stopped or listening with no viewers. The field stays empty for reuse of the saved password. If you type a replacement, the eye shows that entry and **Start server** saves it on success. Clear the entry to check the saved value again.
+Use the eye inside **Password · saved** to preview the saved password without changing it. The preview works while stopped or listening with no viewers. The field stays empty for reuse of the saved password. If you type a replacement, the eye shows that entry. **Start server** or **Apply** saves it on success. Clear the entry to check the saved value again.
 
 Click the eye again to hide the password. It also hides after 10 seconds, on focus loss, when the window is hidden or minimized, and on session lock. If a viewer connects during a preview, Slate VNC hides the password before starting capture. The preview is unavailable while a viewer is connected.
 
@@ -66,7 +74,7 @@ If the service does not run, the title bar shows **Service stopped**. Click **St
 
 ## Browser viewer
 
-- Turning on **Browser** adds a second TCP listener on the selected bind address. It uses the same server, selected displays, six connection slots, password and per-address limit as native clients. If either bind fails, both listeners close. Port zero in the internal settings means disabled. Old profiles keep browser access off. A profile saved with a browser port needs 1.0.41 or later.
+- Turning on **Browser** adds a second TCP listener on the selected bind address. It uses the same server, selected displays, six connection slots, password and per-address limit as native clients. If either bind fails on a start, both listeners close. If one fails while [changing settings](#changing-settings), the earlier listeners stay. Port zero in the internal settings means disabled. Old profiles keep browser access off. A profile saved with a browser port needs 1.0.41 or later.
 - **Copy link** copies the browser URL without a password. IPv6 addresses use brackets. With a wildcard bind the link uses the corresponding loopback address. For other devices use the actual address on the private network or VPN.
 - The HTTP/1.1 endpoint serves only the embedded viewer files. These are public to anyone who can reach the port. No files are read from the PC. The server requires a matching Origin and Host for a binary [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) upgrade at `/socket`. The client connects only to the same host and port. The socket carries standard RFB with VNC authentication. The server accepts no screen requests, keyboard, mouse or clipboard data before authentication. Page requests neither consume nor clear the password attempt limit.
 - **Encryption** switches this listener from HTTP and WS to HTTPS and WSS. There is no plaintext fallback or redirect. The certificate is the same one as for native TLS. Compare the browser certificate’s SHA-256 fingerprint with **Certificate SHA-256** in Activity. The separate `pin-sha256` line is for viewers that display the public key hash.
@@ -76,7 +84,7 @@ If the service does not run, the title bar shows **Service stopped**. Click **St
 
 ## Encryption
 
-- **Encryption** is off by default and can be changed while the server is stopped. Slate VNC saves it immediately, without waiting for **Start server**. If it cannot save the change, it keeps the previous setting and tells you.
+- **Encryption** is off by default and can be changed while no viewer is connected. Slate VNC saves it immediately, without waiting for **Start server**. If it cannot save the change, it keeps the previous setting and tells you.
 - While encryption is on, the native VNC port offers only VeNCrypt 0.2 (security type 19) with X509Vnc (subtype 261). TLS starts before the password exchange. A viewer cannot ask for an unencrypted connection, and RFB 3.3 viewers are refused because that version has no way to negotiate it. If the saved setting or key cannot be read, or the key cannot be saved, the server never falls back to an open connection.
 - The connection uses TLS 1.2 with an ephemeral P-256 key exchange and AES-GCM with 128-bit or 256-bit keys. Older TLS versions, other ciphers, renegotiation and session resumption are not available.
 - The first encrypted start creates a P-256 key and a self-signed certificate for this Windows account. The certificate names only “Slate VNC” and has fixed dates from 2020 to 2049, so it reveals nothing about the PC and does not expire. **Activity** shows the key's `pin-sha256` each time an encrypted server starts. Viewers that remember a key keep recognizing the PC until that key is deleted or becomes unreadable. A new one is then created and logged.
