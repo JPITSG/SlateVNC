@@ -19,6 +19,7 @@ constexpr Theme dark{RGB(12, 12, 14),    RGB(18, 18, 21),    RGB(38, 38, 43),   
 enum Icon {
     None,
     Monitor,
+    Number,
     LayoutIcon,
     Refresh,
     Help,
@@ -74,6 +75,7 @@ struct Draw {
     int px(int logical) const { return fonts.px(logical); }
     void box(Rect r, int radius, Color fill, Color edge = CLR_INVALID);
     void line(int x, int y, int w, Color);
+    void rule(int x, int y, int h, Color);
     void dot(int x, int y, Color);
     void icon(Icon i, int x, int y, int size, Color);
     void monitor(Rect, int number, bool included);

@@ -17,7 +17,7 @@
 > Use a VPN or SSH tunnel for remote access. Slate VNC always requires a password, but [classic VNC authentication](https://www.rfc-editor.org/rfc/rfc6143.html#section-7.2.2) leaves screen, input, and clipboard traffic unencrypted unless you turn on [Encryption](#encrypted-connections). Never expose the listening port directly to the internet, even with encryption.
 
 1. Run `SlateVNC.exe`, then click its icon in the Windows system tray. Check the hidden icons if needed. On first launch, only the primary display is selected and sharing is off.
-2. Click **Identify** to number your screens. Choose **Share** or **Hide** for each one. The **Shared view** diagram uses the same numbers, with green monitors for included displays and gray monitors for private ones.
+2. Click **Identify**, the numbered monitor in the title bar, to number your screens. Pointing at an icon explains it at the bottom of the window. Choose **Share** or **Hide** for each one. The **Shared view** diagram uses the same numbers, with green monitors for included displays and gray monitors for private ones.
 3. For a test on the same PC, keep **Bind address** at `127.0.0.1` and **VNC port** at `5900`. For a VPN connection, choose the PC’s VPN adapter address. Slate VNC changes no firewall rules while it runs in your account.
 4. Set a unique password of exactly eight printable ASCII characters. Leave **View only** enabled for screen sharing. Turn it off only if you trust the viewer to control the signed-in desktop.
 5. Click **Start server**. Connect with a viewer that supports VNC password authentication. For a local test with TigerVNC Viewer, enter `127.0.0.1::5900`.
@@ -95,11 +95,11 @@ An unfamiliar monitor stays private. If the last selected monitor disappears or 
 
 ## App updates
 
-Choose **App updates** in the title bar to compare your version with the latest signed build on GitHub. By default, Slate VNC checks at startup and every hour. It downloads an update in the background and waits until the desktop is unlocked and viewers have disconnected before offering it. Installation always requires your approval.
+Click the version number in the title bar to open **App updates** and compare your version with the latest signed build on GitHub. By default, Slate VNC checks at startup and every hour. It downloads an update in the background and waits until the desktop is unlocked and viewers have disconnected before offering it. Installation always requires your approval.
 
 - **Install and restart** replaces the executable and restarts Slate VNC in the tray with your saved settings and server state. Select **Reopen App updates after restart** to see the result. Slate VNC remembers this choice.
 - **Ignore this version** skips automatic offers for that version. A manual check still offers it and can **Reinstall and restart** the current version. Slate VNC refuses downgrades.
-- **Stop check** cancels a download. You can also click the red checking indicator in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
+- **Stop check** cancels a download. You can also click the red progress that replaces the version number in the title bar. Clear **Check automatically at startup and every hour** for manual checks only.
 - **Check installation** checks the running copy without installing anything. If a check fails, the dialog explains why and shows **What to do**. Use **Copy details** to share the versions and the explanation. If an automatic download fails, click **Check failed** in the title bar to see the reason.
 
 Keep the filename `SlateVNC.exe` and launch it normally. Slate VNC updates under your account when you can safely replace the file. Only `Program Files\SlateVNC` installations can request Windows administrator approval. If your own administrator account owns the folder or executable, approve the update with that same account. With access at the sign-in screen, the service installs updates without asking for approval in Windows. **Check installation** tells you which permissions are needed. See [update verification and recovery](docs/reference.md#update-verification-and-recovery).

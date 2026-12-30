@@ -167,7 +167,7 @@ void Dialog::start(bool automaticCheck) {
     } catch (const std::exception&) {
         request.reset();
         unreadFailure = automaticCheck;
-        setCaption(automaticCheck ? L"Check failed" : L"App updates");
+        setCaption(automaticCheck ? L"Check failed" : L"");
         fail({L"Could not start the update check", L"Slate VNC could not start the background download task.",
               L"Wait a moment and click Check now. If the problem persists, restart Slate VNC."});
         return;
@@ -207,7 +207,7 @@ void Dialog::poll() {
             return;
         }
         worker.get();
-        setCaption(L"App updates");
+        setCaption({});
         if (request->cancel)
             status(L"Check cancelled", L"The download was discarded.");
         else if (request->error) {
@@ -244,7 +244,7 @@ void Dialog::click() {
     }
     if (unreadFailure) {
         unreadFailure = false;
-        setCaption(L"App updates");
+        setCaption({});
     } else if (!pending)
         start(false);
     show();

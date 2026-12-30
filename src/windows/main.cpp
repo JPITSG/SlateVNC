@@ -1331,19 +1331,76 @@ struct App final : Events, update::Host {
         }
     }
 
+    // Draws the server state and its address in the middle of the title bar.
+    // Returns whether the address had to be shortened.
+    bool paintStatus(Draw& g, int room) const {
+        const auto& t = g.t;
+        const Text state = status();
+        Text detail;
+        if (serverEnabled())
+            detail = endpoint();
+        else if (!managed || client.connected())
+            detail = L"Not sharing";
+        const bool lock = serverEnabled() && prefs.settings.encrypted;
+        const int stateWidth = g.width(state, Medium) + 1, full = g.width(detail, Mono) + 1;
+        const int divider = detail.empty() ? 0 : 25;
+        const int fixed = 15 + stateWidth + divider + (lock ? 22 : 0);
+        const int area = std::min(room, std::max(280, fixed + full + 32));
+        const int shown = std::clamp(area - fixed - 32, 0, full);
+        g.box({(width - area) / 2, 8, area, 28}, 14, t.panel, t.line);
+        int x = (width - fixed - shown) / 2;
+        g.dot(x + 3, 22,
+              stats.webViewers && stats.webViewers == stats.viewers ? RGB(244, 125, 25)
+              : stats.viewers                                       ? t.red
+              : !running()                                          ? t.muted
+              : sharing()                                           ? t.green
+                                                                    : t.amber);
+        x += 15;
+        g.label({x, 8, stateWidth, 28}, state, Medium, t.text);
+        x += stateWidth;
+        if (divider) g.rule(x + 12, 15, 14, t.edge);
+        x += divider;
+        g.label({x, 8, shown, 28}, detail, Mono, t.subtle);
+        if (lock) g.icon(Lock, x + shown + 8, 15, 14, t.green);
+        return shown < full;
+    }
+    // The footer explains buttons without a label.
+    Text explanation(int id) const {
+        switch (id) {
+        case AppUpdates:
+            return updates.checking() ? L"App updates  ·  Stop the check" : L"App updates";
+        case Identify:
+            return L"Identify  ·  Show each display’s number on its screen";
+        case RefreshButton:
+            return L"Rescan displays  ·  F5";
+        case HelpButton:
+            return L"Help";
+        case ThemeButton:
+            return night ? L"Switch to the light theme" : L"Switch to the dark theme";
+        case CopyLog:
+            return L"Copy the activity log";
+        case ClearLog:
+            return L"Clear the activity log";
+        default:
+            return {};
+        }
+    }
+
     void paint(Draw& g) {
         const auto& t = g.t;
         auto num = [](int n) { return std::to_wstring(n); };
         hits.clear();
         auto hit = [&](Rect r, int id) { hits.push_back({r, id}); };
-        // Keep the icon, hit area and title bar layout fixed even when a check starts or ends.
-        const int updateText = g.width(L"Checking 100%", Medium);
+        // The version opens App updates. A check takes its place without moving the icon.
+        const bool versionShown = updates.label().empty();
+        const Text updateText = versionShown ? SLATE_VERSION : updates.label();
         auto button = [&](int id, Rect r, Icon ico, const Text& text = L"", bool border = false,
                           bool primary = false, bool enabled = true) {
             bool over = enabled && (hot == id || pressed == id),
                  activeFocus = focus == id && GetFocus() == hwnd;
             Color fill = primary ? t.button : over ? t.hover : border ? t.base : CLR_INVALID;
-            Color ink = enabled ? (primary ? t.onButton : t.text) : t.muted;
+            const Font font = id == AppUpdates && versionShown ? Tag : Medium;
+            Color ink = enabled ? (primary ? t.onButton : font == Tag ? t.subtle : t.text) : t.muted;
             if (id == AppUpdates && updates.checking()) ink = t.red;
             if (id == CloseButton && over) {
                 fill = RGB(202, 40, 44);
@@ -1358,10 +1415,10 @@ struct App final : Events, update::Host {
                       : border && !primary ? t.edge
                                            : CLR_INVALID);
             int size = primary ? 17 : 16, gap = text.empty() ? 0 : 7;
-            int left = r.x + (r.w - size - gap - (id == AppUpdates ? updateText : g.width(text, Medium))) / 2;
+            int left = r.x + (id == AppUpdates ? 9 : (r.w - size - gap - g.width(text, font)) / 2);
             g.icon(ico, left, r.y + (r.h - size) / 2, size, ink);
             if (!text.empty())
-                g.label({left + size + gap, r.y, r.right() - left - size - gap, r.h}, text, Medium, ink);
+                g.label({left + size + gap, r.y, r.right() - left - size - gap, r.h}, text, font, ink);
             if (enabled) hit(r, id);
         };
         auto check = [&](int id, int x, int y, int w, const Text& label, bool on, bool enabled) {
@@ -1373,33 +1430,23 @@ struct App final : Events, update::Host {
             if (enabled) hit({x, y, w, 24}, id);
         };
         int w = width, h = height;
-        auto s = status();
         DrawIconEx(g.dc, px(14), px(13), fonts.icon, px(18), px(18), 0, nullptr, DI_NORMAL);
         g.label({42, 0, 85, 44}, L"Slate VNC", Strong, t.text);
-        int updateWidth = std::max(120, updateText + 40);
-        int rhs = w - 389 - updateWidth;
-        bool compact = rhs - g.width(s, Small) < 345;
-        if (!compact) {
-            g.label({126, 0, 16, 44}, L"/", Heading, t.edge);
-            g.label({145, 0, 124, 44}, L"Server manager", Body, t.subtle);
-        }
-        int tag = compact ? 136 : 264;
-        g.box({tag, 12, 56, 20}, 5, t.base, t.line);
-        g.label({tag, 12, 56, 20}, SLATE_VERSION, Tag, t.muted, DT_CENTER);
-        button(AppUpdates, {w - 372 - updateWidth, 6, updateWidth, 32}, updates.checking() ? Stop : Download,
-               updates.label());
-        button(Identify, {w - 372, 6, 104, 32}, Monitor, L"Identify", false, false,
+        const int updateLeft = 50 + g.width(L"Slate VNC", Strong);
+        const int updateWidth = 41 + g.width(L"Checking 100%", Medium);
+        button(AppUpdates, {updateLeft, 9, versionShown ? 41 + g.width(updateText, Tag) : updateWidth, 26},
+               updates.checking() ? Stop : Download, updateText, true);
+        // The status stays centered and keeps its size, whatever a check shows beside it.
+        const int identifyLeft = w - 304;
+        const bool shortened =
+            paintStatus(g, 2 * std::min(w / 2 - updateLeft - updateWidth, identifyLeft - w / 2) - 16);
+        button(Identify, {identifyLeft, 6, 32, 32}, Number, L"", false, false,
                !active.empty() && (!managed || atConsole()));
-        g.dot(rhs - g.width(s, Small) - 12, 22,
-              stats.webViewers && stats.webViewers == stats.viewers ? RGB(244, 125, 25)
-              : stats.viewers                                       ? t.red
-              : !running()                                          ? t.muted
-              : sharing()                                           ? t.green
-                                                                    : t.amber);
-        g.label({rhs - 130, 0, 130, 44}, s, Small, t.subtle, DT_RIGHT);
-        button(RefreshButton, {w - 252, 6, 32, 32}, Refresh);
-        button(HelpButton, {w - 218, 6, 32, 32}, Help);
-        button(ThemeButton, {w - 184, 6, 32, 32}, night ? Moon : Sun);
+        button(RefreshButton, {w - 270, 6, 32, 32}, Refresh);
+        g.rule(w - 230, 13, 18, t.edge);
+        button(HelpButton, {w - 221, 6, 32, 32}, Help);
+        button(ThemeButton, {w - 187, 6, 32, 32}, night ? Moon : Sun);
+        g.rule(w - 147, 13, 18, t.edge);
         button(MinButton, {w - 138, 0, 46, 43}, Minimize);
         button(MaxButton, {w - 92, 0, 46, 43}, IsZoomed(hwnd) ? Restore : Maximize);
         button(CloseButton, {w - 46, 0, 46, 43}, Close);
@@ -1548,8 +1595,6 @@ struct App final : Events, update::Host {
         g.box({21, y + 1, w - 42, 40}, 9, t.base);
         g.box({21, y + 22, w - 42, 19}, 0, t.base);
         g.label({37, y, 76, 41}, L"Activity", Strong, t.text);
-        button(CopyLog, {104, y + 5, 102, 31}, Copy, L"Copy log", false, false, !history.empty());
-        button(ClearLog, {210, y + 5, 78, 31}, Trash, L"Clear", false, false, !history.empty());
         Text backend = L"Idle";
         if (running()) {
             int n = capture.accelerated;
@@ -1559,8 +1604,11 @@ struct App final : Events, update::Host {
                       : n == int(selected.displays.size()) ? L"DXGI"
                                                            : L"DXGI + GDI";
         }
-        g.label({300, y, w - 337, 41}, (rate.empty() ? L"" : rate + L"  ·  ") + backend + L"  ·  Lossless",
+        g.label({120, y, w - 236, 41}, (rate.empty() ? L"" : rate + L"  ·  ") + backend + L"  ·  Lossless",
                 Mono, t.muted, DT_RIGHT);
+        g.rule(w - 104, y + 12, 18, t.edge);
+        button(CopyLog, {w - 95, y + 5, 32, 31}, Copy, L"", false, false, !history.empty());
+        button(ClearLog, {w - 61, y + 5, 32, 31}, Trash, L"", false, false, !history.empty());
         g.line(21, y + 41, w - 42, t.line);
         // Split the space left over by whole rows evenly above and below them.
         const int rowHeight = 19, logSpace = logHeight - 43;
@@ -1576,7 +1624,9 @@ struct App final : Events, update::Host {
             g.label({logText, line.y, w - 37 - logText, rowHeight}, row.second, Mono, t.subtle);
         }
         g.line(0, h - 62, w, t.line);
-        Text note = hint;
+        Text note = explanation(hot ? hot : GetFocus() == hwnd && hint.empty() ? focus : 0);
+        const bool error = failed && note.empty();
+        if (note.empty()) note = hint;
         if (web && running() && (hot == CopyUrl || focus == CopyUrl))
             note = browserUrl(prefs.settings);
         else if (editable() && (hot == Browser || focus == Browser || GetFocus() == edits[3]))
@@ -1594,8 +1644,8 @@ struct App final : Events, update::Host {
                 note = locked && !managed ? L"Session locked"
                        : !sharing()
                            ? L"Waiting for a selected display"
-                           : endpoint() +
-                                 (prefs.settings.viewOnly ? L"  ·  View only" : L"  ·  Remote control") +
+                           : (shortened ? endpoint() + L"  ·  " : L"") +
+                                 (prefs.settings.viewOnly ? L"View only" : L"Remote control") +
                                  (prefs.settings.encrypted ? L"  ·  Encrypted" : L"");
             else if (!mayChange())
                 note = L"Another account on this PC manages these settings.";
@@ -1605,8 +1655,8 @@ struct App final : Events, update::Host {
                 note = changes ? L"Starting the server saves these settings."
                                : L"Ready to start  ·  " + endpoint();
         }
-        g.icon(Info, 21, h - 39, 16, failed ? t.red : t.muted);
-        g.label({46, h - 62, w - 380, 62}, note, Small, failed ? t.red : t.subtle);
+        g.icon(Info, 21, h - 39, 16, error ? t.red : t.muted);
+        g.label({46, h - 62, w - 380, 62}, note, Small, error ? t.red : t.subtle);
         if (running())
             button(Disconnect, {w - 321, h - 48, 151, 34}, Unplug, L"Disconnect all", true, false,
                    stats.viewers > 0);

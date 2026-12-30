@@ -110,7 +110,7 @@ The helper rechecks access before replacing `SlateVNC.exe` and restarts the app 
 
 ### If an update is blocked
 
-Open **App updates**. If the last automatic check failed, use **Check failed** in the title bar to read the error. **Check now** contacts GitHub again. **Check installation** reports whether the update can run under your account, needs administrator approval or is blocked. This local check writes no files and requests no elevation. File locks, security software or later permission changes can still prevent replacement.
+Click the version number in the title bar to open **App updates**. If the last automatic check failed, it reads **Check failed** and opens the error. **Check now** contacts GitHub again. **Check installation** reports whether the update can run under your account, needs administrator approval or is blocked. This local check writes no files and requests no elevation. File locks, security software or later permission changes can still prevent replacement.
 
 Slate VNC runs those local checks before showing the installation button. After correcting a problem, click **Check installation** again. If a verified download is still available, the installation button will reappear. You must still click it to start the update.
 

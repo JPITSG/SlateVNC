@@ -134,6 +134,11 @@ void Draw::line(int x, int y, int w, Color c) {
     SetDCBrushColor(dc, c);
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
+void Draw::rule(int x, int y, int h, Color c) {
+    RECT r{px(x), px(y), px(x) + std::max(1, px(1)), px(y + h)};
+    SetDCBrushColor(dc, c);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
 void Draw::dot(int x, int y, Color c) {
     G::Graphics g(dc);
     g.SetSmoothingMode(G::SmoothingModeAntiAlias);
@@ -203,6 +208,11 @@ void Draw::icon(Icon i, int x, int y, int size, Color c) {
         rect(2, 4, 20, 13);
         lines({{12, 17}, {12, 21}});
         lines({{8, 21}, {16, 21}});
+        break;
+    case Number:
+        rect(2, 3, 20, 15);
+        lines({{8, 22}, {16, 22}});
+        lines({{10, 8}, {13, 6}, {13, 14}});
         break;
     case LayoutIcon:
         rect(2, 5, 11, 9);

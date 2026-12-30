@@ -26,7 +26,7 @@ class Dialog {
     bool automatic = true, pending = false, ready = false, newer = false, reopen = false, applying = false;
     bool blocked = false, unreadFailure = false, composing = false;
     int footer{}, actionTop{};
-    Text ignored, available, heading, message, advice, caption = L"App updates";
+    Text ignored, available, heading, message, advice, caption;
     enum class Tone { Normal, Error, Success } tone{};
     const Theme& palette() const { return night ? dark : light; }
     bool setCaption(Text label);
@@ -57,6 +57,7 @@ class Dialog {
     void undone(DWORD error);
     void leave(); // Closes the app, starting with this dialog.
     bool checking() const { return worker.valid(); }
+    // What the title bar shows in place of the version, if anything.
     const Text& label() const { return caption; }
     HWND handle() const { return window; }
     void click();
