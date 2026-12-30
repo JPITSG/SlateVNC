@@ -139,16 +139,22 @@ void Draw::rule(int x, int y, int h, Color c) {
     SetDCBrushColor(dc, c);
     FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
+// DrawText could do this too, but how it rounds is not documented.
+int Draw::textTop(int top, int bottom) const {
+    TEXTMETRICW text{};
+    GetTextMetricsW(dc, &text);
+    return top + (bottom - top - text.tmHeight) / 2;
+}
 void Draw::dot(int x, int y, int h, Font f, Color c) {
-    const int top = px(y), height = px(y + h) - top;
-    float middle = float(top) + float(height) / 2;
+    const int top = px(y), bottom = px(y + h);
+    float middle = float(top + bottom) / 2;
     SelectObject(dc, fonts.font[f]);
     TEXTMETRICW text{};
     GLYPHMETRICS capital{};
     const MAT2 upright{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
     if (GetTextMetricsW(dc, &text) &&
         GetGlyphOutlineW(dc, L'H', GGO_METRICS, &capital, 0, nullptr, &upright) != GDI_ERROR) {
-        const int baseline = top + (height - text.tmHeight) / 2 + text.tmAscent;
+        const int baseline = textTop(top, bottom) + text.tmAscent;
         middle = float(baseline - capital.gmptGlyphOrigin.y) + float(capital.gmBlackBoxY) / 2;
     }
     const float size = float(px(7));
@@ -162,8 +168,9 @@ void Draw::label(Rect r, const Text& value, Font f, Color c, UINT align) {
     RECT rect{px(r.x), px(r.y), px(r.right()), px(r.bottom())};
     SelectObject(dc, fonts.font[f]);
     SetTextColor(dc, c);
+    rect.top = textTop(rect.top, rect.bottom);
     DrawTextW(dc, value.c_str(), int(value.size()), &rect,
-              DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | align);
+              DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | align);
 }
 int Draw::width(const Text& value, Font f) {
     SIZE s{};

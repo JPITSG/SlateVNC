@@ -82,5 +82,9 @@ struct Draw {
     void monitor(Rect, int number, bool included);
     void label(Rect r, const Text&, Font, Color, UINT align = DT_LEFT);
     int width(const Text&, Font);
+
+  private:
+    // The top of a line of text in the middle of this row, in pixels. Uses the selected font.
+    int textTop(int top, int bottom) const;
 };
 } // namespace slate
