@@ -123,9 +123,12 @@ class Viewer(wire.Channel):
 
 
 def closed(sock):
+    # With OpenSSL 3, a TLS client answers the end of the connection with an
+    # alert. Sending it can fail as reset, aborted or a broken pipe. A server
+    # that keeps the connection open still fails here, with a timeout.
     try:
         assert not sock.recv(1)
-    except ConnectionResetError:
+    except ConnectionError:
         pass
 
 
@@ -198,7 +201,7 @@ def test_browser():
                 # A TLS alert or a closed socket, never a clear HTTP response.
                 try:
                     assert sock.recv(1) in (b"", b"\x15")
-                except ConnectionResetError:
+                except ConnectionError:
                     pass
         for _ in range(6):
             assert b"viewer.js" in fetch(port, "/")
@@ -241,7 +244,7 @@ def test_browser():
             try:
                 while viewer.sock.recv(65536):
                     pass
-            except ConnectionResetError:
+            except ConnectionError:
                 pass
             counts(0, 0)
 
